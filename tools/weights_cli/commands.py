@@ -118,14 +118,19 @@ def kld(cfg, args, result):
     if resident and str(path) != status["model_dir"]:
         raise ValueError(f"Resident forge-host has a different model loaded: {status['model_dir']}")
     python = "python3" if cfg.is_remote else sys.executable
+    selection = dict(names=args.case, all_positions=args.all_positions)
+    if args.suite == "agent":
+        python = cfg.weights.python or python
+        selection.update(suite="agent", model_dir=str(path), eval_tail=args.eval_tail)
     command = shlex.join(
         [python, "-m", "tools.weights_cli._kld", str(cfg.resolve_golden_dir(path))]
     )
-    selection = dict(names=args.case, all_positions=args.all_positions)
     reply = ex.run(command, input_text=json.dumps(selection), check=True)
     cases = json.loads(reply.stdout)
     request = dict(
         command="kld",
+        ref_kv_format=args.ref_kv_format,
+        cand_kv_format=args.cand_kv_format,
         so_ref=forge.candidate_path(args.ref),
         so_cand=forge.candidate_path(args.cand),
         cases=cases,
@@ -162,7 +167,7 @@ def human_format(result):
         lines = [f"weights kld OK  {data['ref']} → {data['cand']}"]
         ref, cand = data["ref_sha256"][:12], data["cand_sha256"][:12]
         lines.append(f"  SHA-256  ref {ref}  cand {cand}")
-        if data["same_binary"]:
+        if data["same_binary"] and data.get("ref_kv_format") == data.get("cand_kv_format"):
             lines.append(f"WARNING: ref and cand are identical binaries ({ref})")
         for row in [*data["cases"], dict(data, name="total")]:
             lines.append(

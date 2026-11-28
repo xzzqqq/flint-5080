@@ -46,10 +46,10 @@ unsigned Count(const Json& q, const char* name, unsigned fallback, unsigned lo, 
 }
 }  // namespace
 
-std::optional<ForwardModule> Replay::Load(const fs::path& path) {
+std::optional<ForwardModule> Replay::Load(const fs::path& path, const KvStateArenaView* kv) {
   return std::make_optional<ForwardModule>(path, config_.state_dir / "loaded",
-                                           weights_ ? &weights_->view() : nullptr, kv_->view(),
-                                           scratch_->view(), stream_);
+                                           weights_ ? &weights_->view() : nullptr,
+                                           kv ? *kv : kv_->view(), scratch_->view(), stream_);
 }
 
 Replay::Replay(DaemonConfig cfg) : config_(std::move(cfg)) {
@@ -102,6 +102,8 @@ Replay::Replay(DaemonConfig cfg) : config_(std::move(cfg)) {
                   fs::copy_options::overwrite_existing);
     fs::rename(baseline.string() + ".tmp", baseline);
   }
+  // Warm up with the startup binary. A frozen candidate can belong to an older ABI.
+  const auto warmup_module = config_.baseline;
   config_.baseline = baseline;
   CheckCuda(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
   try {
@@ -116,7 +118,7 @@ Replay::Replay(DaemonConfig cfg) : config_(std::move(cfg)) {
       spec.is_decode = 1;
       spec.reset_kv = 1;
       {
-        auto a = Load(config_.baseline), b = Load(config_.baseline);
+        auto a = Load(warmup_module), b = Load(warmup_module);
         ForwardOptions opts{.use_cuda_graph = 1, .return_logits = 1};
         a->Run(spec, opts);
         b->Run(spec, opts);
@@ -297,13 +299,22 @@ Object Replay::Kld(const Json& q) {
   if (!weights_) throw std::runtime_error("KLD requires a loaded model");
   const unsigned limit = std::min(capacity_, kLogitRows);
   const auto chunk = Count(q, "chunk_size", limit, 1, limit);
-  ForwardOptions options{.use_cuda_graph = q.get("use_cuda_graph", false), .return_logits = 1};
+  const auto ref_format = q.get<std::string>("ref_kv_format", "bf16");
+  const auto cand_format = q.get<std::string>("cand_kv_format", "bf16");
+  auto parse_format = [](const std::string& format) {
+    if (format == "bf16") return FLINT_KV_BF16;
+    if (format == "nvfp4") return FLINT_KV_NVFP4;
+    throw std::invalid_argument("unknown full KV format: " + format);
+  };
+  const auto ref_kv = parse_format(ref_format), cand_kv = parse_format(cand_format);
+  ForwardOptions options{.use_cuda_graph = q.get("use_cuda_graph", false)};
   struct Case {
     std::string name;
     std::vector<int> ids;
     unsigned eval_start;
     std::vector<float> reference;
     KldAccumulator metrics;
+    double elapsed_ms{};
   };
   std::vector<Case> cases;
   for (const auto& item : q.at("cases").as<Array>()) {
@@ -322,35 +333,40 @@ Object Replay::Kld(const Json& q) {
   auto ref = q.at("so_ref").as<std::string>(), cand = q.at("so_cand").as<std::string>();
   // Load each DSO once. Only evaluated reference rows survive the module switch.
   for (bool reference : {true, false}) {
-    auto module = Load(reference ? ref : cand);
+    auto view = kv_->view();
+    view.full_kv_format = reference ? ref_kv : cand_kv;
+    auto module = Load(reference ? ref : cand, &view);
     for (auto& c : cases) {
+      auto case_start = Clock::now();
       if (reference) c.reference.resize((c.ids.size() - c.eval_start) * vocab_);
       ResetKv();
       for (unsigned pos = 0; pos < c.ids.size();) {
-        unsigned rows = std::min<size_t>(chunk, c.ids.size() - pos);
+        bool evaluate = pos >= c.eval_start;
+        unsigned rows = evaluate ? std::min<size_t>(chunk, c.ids.size() - pos)
+                                 : std::min({256u, capacity_, c.eval_start - pos});
         CheckCuda(cudaMemcpyAsync(ids_, c.ids.data() + pos, rows * sizeof(int),
                                   cudaMemcpyHostToDevice, stream_));
-        auto spec = Spec(0, model::kNumLogicalVisits, rows, pos, true, true);
-        spec.all_token_logits = 1;
+        auto spec = Spec(0, model::kNumLogicalVisits, rows, pos, true, evaluate);
+        spec.all_token_logits = options.return_logits = evaluate;
         module->Run(spec, options);
-        unsigned first = std::max(pos, c.eval_start);
-        if (first < pos + rows) {
+        if (evaluate) {
           auto values = std::span(c.reference)
-                            .subspan(size_t(first - c.eval_start) * vocab_,
-                                     size_t(pos + rows - first) * vocab_);
-          const float* src = logits_ + size_t(first - pos) * vocab_;
+                            .subspan(size_t(pos - c.eval_start) * vocab_, size_t(rows) * vocab_);
           if (reference)
-            CheckCuda(cudaMemcpy(values.data(), src, values.size_bytes(), cudaMemcpyDeviceToHost));
+            CheckCuda(
+                cudaMemcpy(values.data(), logits_, values.size_bytes(), cudaMemcpyDeviceToHost));
           else
-            AccumulateKld(values, Read(src, values.size()), vocab_, c.metrics);
+            AccumulateKld(values, Read(logits_, values.size()), vocab_, c.metrics);
         }
         pos += rows;
       }
       if (!reference) std::vector<float>().swap(c.reference);
+      c.elapsed_ms += std::chrono::duration<double, std::milli>(Clock::now() - case_start).count();
     }
   }
   auto report = [](const KldSummary& s) -> Object {
-    return {{"num_positions", s.num_positions},
+    return {{"nonfinite_logits", false},  // AccumulateKld rejects any NaN or infinity.
+            {"num_positions", s.num_positions},
             {"mean_kl", s.mean_kl},
             {"p95_kl", s.p95_kl},
             {"max_kl", s.max_kl},
@@ -363,6 +379,8 @@ Object Replay::Kld(const Json& q) {
     auto row = report(c.metrics.Summary());
     row["name"] = c.name;
     row["eval_start"] = c.eval_start;
+    row["token_count"] = c.ids.size();
+    row["elapsed_ms"] = c.elapsed_ms;
     per_case.emplace_back(std::move(row));
     total.position_kl.insert(total.position_kl.end(), c.metrics.position_kl.begin(),
                              c.metrics.position_kl.end());
@@ -370,6 +388,8 @@ Object Replay::Kld(const Json& q) {
     total.max_abs_logit_diff = std::max(total.max_abs_logit_diff, c.metrics.max_abs_logit_diff);
   }
   auto reply = report(total.Summary());
+  reply["ref_kv_format"] = ref_format;
+  reply["cand_kv_format"] = cand_format;
   reply["ref"] = ref;
   reply["cand"] = cand;
   reply["chunk_size"] = chunk;

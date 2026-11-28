@@ -75,7 +75,6 @@ namespace {
 void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsView& l,
                     const KvStateArenaView& cache, AttentionBatch b, bool full, int chunk_offset) {
   int t = b.tokens;
-  auto [ck, cv, cap] = VisitKvCache(cache, b.visit);
   auto s = g.stream();
   ScratchWorkspace ws(scratch);
   auto q = ws.Take<uint16_t>(size_t(t) * model::kQDim),
@@ -124,18 +123,29 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
                      model::kRelExtent, model::kRelDim, FLINT_BF16, FLINT_BF16, false);
   RunParityRowMatmul(g, ws.rest, b.q, l.attn_sink_proj, sink, t, model::kNumQHeads,
                      model::kHiddenSize, FLINT_BF16, FLINT_BF16, true);
-  int splits = flint_attention_splits(cap);
+  int splits = flint_attention_splits(full ? cache.max_full_seq_len : cache.swa_window);
   // Partials are dead before the output projections reuse this workspace.
   ScratchWorkspace attention_ws(ws.rest);
   float* partials = splits == 1 ? nullptr
                                 : attention_ws.Take<float>(size_t(splits) * t * model::kNumQHeads *
                                                            FLINT_ATTENTION_PARTIAL);
-  CheckCuda(flint_attention_forward({q, ck, cv, bias, sink, gated, partials, t, b.position, cap,
-                                     !full, b.d_pos, k, v, chunk_offset},
-                                    s));
-  // Commit only after every query has consumed the old SWA window.
-  CheckCuda(
-      flint_kv_cache_write({k, v, ck, cv, t, b.position, cap, !full, b.d_pos, chunk_offset}, s));
+  if (full && cache.full_kv_format == FLINT_KV_NVFP4) {
+    auto [ck, cv, sk, sv, cap] =
+        VisitFullKvNvfp4(cache.full_kv, cache.max_full_seq_len, b.visit.kv_slot_idx);
+    CheckCuda(flint_kv_cache_write_nvfp4(
+        {k, v, ck, cv, sk, sv, t, b.position, cap, b.d_pos, chunk_offset}, s));
+    CheckCuda(flint_attention_forward_nvfp4(
+        {q, ck, cv, sk, sv, bias, sink, gated, partials, t, b.position, cap, b.d_pos, chunk_offset},
+        s));
+  } else {
+    auto [ck, cv, cap] = VisitKvCache(cache, b.visit);
+    CheckCuda(flint_attention_forward({q, ck, cv, bias, sink, gated, partials, t, b.position, cap,
+                                       !full, b.d_pos, k, v, chunk_offset},
+                                      s));
+    // Commit only after every query has consumed the old SWA window.
+    CheckCuda(
+        flint_kv_cache_write({k, v, ck, cv, t, b.position, cap, !full, b.d_pos, chunk_offset}, s));
+  }
   RunExl3Linear(g, ws.rest, l.o_gate_proj, b.q, gate, t);
   CheckCuda(flint_gated_mul_sigmoid({gated, gate, gated, t * model::kQDim}, s));
   RunExl3Linear(g, ws.rest, l.o_proj, gated, b.y, t);

@@ -309,23 +309,30 @@ WeightsArena WeightsArena::Load(const std::filesystem::path& dir, cudaStream_t s
   return result;
 }
 
-uint32_t KvStateArena::MaxFullSeqLenForBudget(const ModelConfig& c, size_t budget,
-                                              bool with_draft) {
-  auto l = ComputeKvArenaSizes(c, with_draft);
+uint32_t KvStateArena::MaxFullSeqLenForBudget(const ModelConfig& c, size_t budget, bool with_draft,
+                                              FlintKvFormat full_kv_format) {
+  auto l = ComputeKvArenaSizes(c, with_draft, full_kv_format);
   if (budget < l.Fixed()) return 0;
-  return std::min<size_t>(UINT32_MAX, (budget - l.Fixed()) / l.per_token);
+  size_t available = budget - l.Fixed();
+  uint32_t tokens = std::min<size_t>(UINT32_MAX, available / l.per_token);
+  // The unpadded byte rate gives an upper bound. Only the last few rows can overlap padding.
+  while (l.FullBytes(tokens) > available) --tokens;
+  return tokens;
 }
-KvStateArena KvStateArena::Allocate(const ModelConfig& c, uint32_t tokens, bool with_draft) {
+KvStateArena KvStateArena::Allocate(const ModelConfig& c, uint32_t tokens, bool with_draft,
+                                    FlintKvFormat full_kv_format) {
   if (!tokens) throw std::invalid_argument("empty full KV context");
-  auto l = ComputeKvArenaSizes(c, with_draft);
+  auto l = ComputeKvArenaSizes(c, with_draft, full_kv_format);
   KvStateArena result;
   auto& v = result.view_;
-  v.arena_bytes = l.Fixed() + tokens * l.per_token;
+  v.full_kv_format = full_kv_format;
+  size_t full_bytes = l.FullBytes(tokens);
+  v.arena_bytes = l.Fixed() + full_bytes;
   result.allocation_ = AllocateDeviceBuffer(v.arena_bytes);
   auto* base = static_cast<std::byte*>(result.allocation_.get());
   v.arena_base = v.swa_kv = base;
   v.full_kv = base + l.swa;
-  auto* conv = base + l.swa + tokens * l.per_token;
+  auto* conv = base + l.swa + full_bytes;
   v.kv_conv_state = reinterpret_cast<float*>(conv);
   v.sublayer_conv_state = reinterpret_cast<float*>(conv + l.kv_conv);
   if (with_draft) {

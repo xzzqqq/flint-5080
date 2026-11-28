@@ -8,11 +8,30 @@
 #include "common/cuda_check.h"
 #include "loader/model_constants.h"
 namespace flint {
+inline constexpr int kNvfp4BlockSize = 16;
+inline constexpr float kNvfp4ScaleShift = 16.0f;
+inline constexpr float kNvfp4InvScaleShift = 0.0625f;
+inline constexpr size_t kNvfp4DataBytesPerToken = model::kKvDim / 2;
+inline constexpr size_t kNvfp4ScaleBytesPerToken = model::kKvDim / kNvfp4BlockSize;
+
+inline constexpr size_t Nvfp4PlaneBytes(uint32_t capacity, size_t bytes_per_token) {
+  return (capacity * bytes_per_token + 255) & ~size_t(255);
+}
+inline constexpr size_t Nvfp4FullVisitBytes(uint32_t capacity) {
+  return 2 * (Nvfp4PlaneBytes(capacity, kNvfp4DataBytesPerToken) +
+              Nvfp4PlaneBytes(capacity, kNvfp4ScaleBytesPerToken));
+}
 struct KvArenaSizes {
   size_t swa, per_token, kv_conv, sublayer_conv, draft_swa;
+  FlintKvFormat full_kv_format = FLINT_KV_BF16;
+  size_t FullBytes(uint32_t tokens) const {
+    return full_kv_format == FLINT_KV_NVFP4 ? model::kNumFullVisits * Nvfp4FullVisitBytes(tokens)
+                                            : tokens * per_token;
+  }
   size_t Fixed() const { return swa + kv_conv + sublayer_conv + draft_swa; }
 };
-inline KvArenaSizes ComputeKvArenaSizes(const ModelConfig& c, bool with_draft = false) {
+inline KvArenaSizes ComputeKvArenaSizes(const ModelConfig& c, bool with_draft = false,
+                                        FlintKvFormat full_kv_format = FLINT_KV_BF16) {
   if (c.num_key_value_heads != model::kNumKvHeads || c.head_dim != model::kHeadDim ||
       c.hidden_size != model::kHiddenSize || c.sconv_kernel_size != model::kSconvKernelSize ||
       c.sliding_window_size != model::kSlidingWindow)
@@ -22,29 +41,24 @@ inline KvArenaSizes ComputeKvArenaSizes(const ModelConfig& c, bool with_draft = 
   size_t state = model::kNumLogicalVisits * 2 * (c.sconv_kernel_size - 1) * sizeof(float);
   if (with_draft && !c.has_draft) throw std::invalid_argument("missing Draft config");
   size_t draft_pair = with_draft ? kv_pair : 0;
+  if (full_kv_format != FLINT_KV_BF16 && full_kv_format != FLINT_KV_NVFP4)
+    throw std::invalid_argument("unsupported full KV format");
+  size_t full_pair = full_kv_format == FLINT_KV_NVFP4
+                         ? 2 * (kNvfp4DataBytesPerToken + kNvfp4ScaleBytesPerToken)
+                         : kv_pair;
   return {
-      model::kNumSwaVisits * c.sliding_window_size * kv_pair, model::kNumFullVisits * kv_pair,
-      state * channels, state * c.hidden_size,
-      c.draft.num_hidden_layers * (c.draft.sliding_window_size + c.draft.block_size) * draft_pair};
+      model::kNumSwaVisits * c.sliding_window_size * kv_pair,
+      model::kNumFullVisits * full_pair,
+      state * channels,
+      state * c.hidden_size,
+      c.draft.num_hidden_layers * (c.draft.sliding_window_size + c.draft.block_size) * draft_pair,
+      full_kv_format};
 }
-
-inline constexpr int kNvfp4BlockSize = 16;
-inline constexpr float kNvfp4ScaleShift = 16.0f;
-inline constexpr float kNvfp4InvScaleShift = 0.0625f;
-inline constexpr size_t kNvfp4DataBytesPerToken = model::kKvDim / 2;
-inline constexpr size_t kNvfp4ScaleBytesPerToken = model::kKvDim / kNvfp4BlockSize;
 
 struct Nvfp4VisitPointers {
   uint8_t *k, *v, *scale_k, *scale_v;
   int capacity;
 };
-inline constexpr size_t Nvfp4PlaneBytes(uint32_t capacity, size_t bytes_per_token) {
-  return (capacity * bytes_per_token + 255) & ~size_t(255);
-}
-inline constexpr size_t Nvfp4FullVisitBytes(uint32_t capacity) {
-  return 2 * (Nvfp4PlaneBytes(capacity, kNvfp4DataBytesPerToken) +
-              Nvfp4PlaneBytes(capacity, kNvfp4ScaleBytesPerToken));
-}
 inline Nvfp4VisitPointers VisitFullKvNvfp4(void* full_kv_base, uint32_t capacity,
                                            uint32_t kv_slot_idx) {
   auto* k = static_cast<uint8_t*>(full_kv_base) + kv_slot_idx * Nvfp4FullVisitBytes(capacity);
@@ -58,6 +72,8 @@ struct KvVisitPointers {
   int capacity;
 };
 inline KvVisitPointers VisitKvCache(const KvStateArenaView& kv, const VisitPlanEntry& visit) {
+  if (visit.is_full_attention && kv.full_kv_format != FLINT_KV_BF16)
+    throw std::invalid_argument("BF16 KV access requires a BF16 visit");
   auto capacity = visit.is_full_attention ? kv.max_full_seq_len : kv.swa_window;
   size_t plane = size_t(capacity) * kv.num_kv_heads * kv.head_dim;
   auto k = static_cast<uint16_t*>(visit.is_full_attention ? kv.full_kv : kv.swa_kv) +

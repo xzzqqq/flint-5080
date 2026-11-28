@@ -208,6 +208,21 @@ ModelConfig TestConfig(const fs::path& path) {
               KvStateArena::MaxFullSeqLenForBudget(draft, sizes.Fixed() + 32 * sizes.per_token,
                                                    true) == 32,
           "Draft KV budget");
+  auto packed = ComputeKvArenaSizes(config, false, FLINT_KV_NVFP4);
+  auto capacity = [&](size_t full_budget) {
+    return KvStateArena::MaxFullSeqLenForBudget(config, packed.Fixed() + full_budget, false,
+                                                FLINT_KV_NVFP4);
+  };
+  Require(packed.FullBytes(131072) == (1152ull << 20) && capacity(1152ull << 20) == 131072 &&
+              capacity(1596ull << 20) > 180000,
+          "NVFP4 full KV budgets");
+  // Five rows occupy 2560 data bytes and 512 aligned scale bytes per K or V plane pair.
+  Require(packed.FullBytes(5) == 8 * 2 * (2560 + 512), "NVFP4 per-plane alignment");
+  for (uint32_t tokens : {1u, 2u, 3u, 4u, 5u, 131073u}) {
+    size_t bytes = packed.FullBytes(tokens);
+    Require(capacity(bytes) == tokens && capacity(bytes - 1) == tokens - 1,
+            "NVFP4 inverse budget with plane padding");
+  }
   auto plan = BuildVisitPlan(config);
   unsigned swa = 0, full = 0;
   for (unsigned i = 0; i < plan.size(); ++i) {
@@ -297,6 +312,16 @@ void TestArenas(const ModelConfig& config) {
       Require(std::all_of(buffer.begin(), buffer.begin() + n, [](auto x) { return x == 0; }),
               "KV reset");
     }
+  }
+  {
+    auto kv = KvStateArena::Allocate(config, 5, false, FLINT_KV_NVFP4);
+    const auto& v = kv.view();
+    const auto sizes = ComputeKvArenaSizes(config, false, FLINT_KV_NVFP4);
+    auto last = VisitFullKvNvfp4(v.full_kv, 5, v.num_full_visits - 1);
+    Require(v.full_kv_format == FLINT_KV_NVFP4 &&
+                v.arena_bytes == sizes.Fixed() + sizes.FullBytes(5) &&
+                last.scale_v + 512 == reinterpret_cast<uint8_t*>(v.kv_conv_state),
+            "NVFP4 allocation and last scale plane");
   }
   Require(FreeBytes() == before, "unit arena VRAM leak");
 }

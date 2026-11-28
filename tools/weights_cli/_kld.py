@@ -1,4 +1,4 @@
-"""Prepare teacher-forcing sequences on the execution host using only the standard library."""
+"""Prepare teacher-forcing sequences on the execution host."""
 
 import json
 import struct
@@ -54,9 +54,38 @@ def sequences(golden_dir, cases, names, all_positions):
     return selected
 
 
+def agent_sequences(model_dir, names, eval_tail, all_positions):
+    from transformers import AutoTokenizer
+
+    from tools.bench_cli.workloads import load_workloads, requests_for
+
+    from ._chat_golden import hf_inputs
+
+    cases = load_workloads(Path("workloads/bench_cases.json"), ["agent"])["agent"]
+    by_name = {case["id"]: case for case in cases}
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+    selected = []
+    for name in names or by_name:
+        if name not in by_name:
+            raise ValueError(f"Unknown agent case {name!r}")
+        (body,) = requests_for("agent", by_name[name], 1, False)
+        inputs = hf_inputs(
+            {k: body[k] for k in ("messages", "tools", "reasoning_effort") if k in body}
+        )
+        ids = tokenizer.apply_chat_template(**inputs, tokenize=True, return_dict=False)
+        start = 0 if all_positions else max(0, len(ids) - eval_tail)
+        selected.append(dict(name=name, token_ids=ids, eval_start=start))
+    return selected
+
+
 if __name__ == "__main__":
     try:
-        cases = json.loads(Path("workloads/golden_cases.json").read_text())["cases"]
-        print(json.dumps(sequences(Path(sys.argv[1]), cases, **json.load(sys.stdin))))
+        selection = json.load(sys.stdin)
+        if selection.pop("suite", "golden") == "agent":
+            result = agent_sequences(**selection)
+        else:
+            cases = json.loads(Path("workloads/golden_cases.json").read_text())["cases"]
+            result = sequences(Path(sys.argv[1]), cases, **selection)
+        print(json.dumps(result))
     except (OSError, ValueError) as exc:
         sys.exit(str(exc))

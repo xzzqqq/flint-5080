@@ -59,7 +59,8 @@ class Replay {
   Object MeasureSpeculative(const Json&, const std::string&, const Measurement&);
   Object Kld(const Json& request);
   Object Measure(const Json& request, const std::string& command);
-  [[nodiscard]] std::optional<ForwardModule> Load(const std::filesystem::path& path);
+  [[nodiscard]] std::optional<ForwardModule> Load(const std::filesystem::path& path,
+                                                  const KvStateArenaView* kv = nullptr);
   Recording Record(const std::vector<int>& ids, unsigned begin, unsigned end, unsigned step);
   ForwardRunSpec Spec(unsigned begin, unsigned end, unsigned length, unsigned position, bool embed,
                       bool head, unsigned blocks = 0);

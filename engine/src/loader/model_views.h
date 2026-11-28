@@ -101,6 +101,8 @@ typedef struct VisitPlanEntry {
   int8_t draft_tap_idx;
 } VisitPlanEntry;
 
+enum FlintKvFormat { FLINT_KV_BF16 = 0, FLINT_KV_NVFP4 = 1 };
+
 typedef struct KvStateArenaView {
   void* arena_base;
   size_t arena_bytes;
@@ -110,6 +112,7 @@ typedef struct KvStateArenaView {
   void *swa_kv, *full_kv;
   float *kv_conv_state, *sublayer_conv_state;
   uint8_t has_draft_kv;
+  uint8_t full_kv_format;
   uint32_t draft_swa_window;
   void* draft_swa_kv;
 } KvStateArenaView;

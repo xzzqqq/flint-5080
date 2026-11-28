@@ -56,9 +56,11 @@ class WeightsArena : public detail::DeviceArena<ModelWeightsView> {
 class KvStateArena : public detail::DeviceArena<KvStateArenaView> {
  public:
   static KvStateArena Allocate(const ModelConfig& config, uint32_t max_full_seq_len,
-                               bool with_draft = false);
+                               bool with_draft = false,
+                               FlintKvFormat full_kv_format = FLINT_KV_BF16);
   static uint32_t MaxFullSeqLenForBudget(const ModelConfig& config, size_t budget_bytes,
-                                         bool with_draft = false);
+                                         bool with_draft = false,
+                                         FlintKvFormat full_kv_format = FLINT_KV_BF16);
   void Reset(cudaStream_t stream = nullptr);
 
  private:
