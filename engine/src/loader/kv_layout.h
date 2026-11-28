@@ -28,6 +28,31 @@ inline KvArenaSizes ComputeKvArenaSizes(const ModelConfig& c, bool with_draft = 
       c.draft.num_hidden_layers * (c.draft.sliding_window_size + c.draft.block_size) * draft_pair};
 }
 
+inline constexpr int kNvfp4BlockSize = 16;
+inline constexpr float kNvfp4ScaleShift = 16.0f;
+inline constexpr float kNvfp4InvScaleShift = 0.0625f;
+inline constexpr size_t kNvfp4DataBytesPerToken = model::kKvDim / 2;
+inline constexpr size_t kNvfp4ScaleBytesPerToken = model::kKvDim / kNvfp4BlockSize;
+
+struct Nvfp4VisitPointers {
+  uint8_t *k, *v, *scale_k, *scale_v;
+  int capacity;
+};
+inline constexpr size_t Nvfp4PlaneBytes(uint32_t capacity, size_t bytes_per_token) {
+  return (capacity * bytes_per_token + 255) & ~size_t(255);
+}
+inline constexpr size_t Nvfp4FullVisitBytes(uint32_t capacity) {
+  return 2 * (Nvfp4PlaneBytes(capacity, kNvfp4DataBytesPerToken) +
+              Nvfp4PlaneBytes(capacity, kNvfp4ScaleBytesPerToken));
+}
+inline Nvfp4VisitPointers VisitFullKvNvfp4(void* full_kv_base, uint32_t capacity,
+                                           uint32_t kv_slot_idx) {
+  auto* k = static_cast<uint8_t*>(full_kv_base) + kv_slot_idx * Nvfp4FullVisitBytes(capacity);
+  const size_t data = Nvfp4PlaneBytes(capacity, kNvfp4DataBytesPerToken);
+  const size_t scales = Nvfp4PlaneBytes(capacity, kNvfp4ScaleBytesPerToken);
+  return {k, k + data, k + 2 * data, k + 2 * data + scales, static_cast<int>(capacity)};
+}
+
 struct KvVisitPointers {
   uint16_t *k, *v;
   int capacity;

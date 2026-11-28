@@ -1,4 +1,5 @@
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <math_constants.h>
 
 #include "attention_ops.h"
@@ -51,16 +52,81 @@ __global__ void Cache(CacheParams p) {
     static_cast<B*>(p.cache_v)[dest] = static_cast<const B*>(p.v)[src];
   }
 }
+// Eight lanes encode a block, one byte per lane. PTX packs its first operand high.
+__device__ uint8_t PackPair(float even, float odd) {
+  uint16_t result;
+  asm("{ .reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b, %1, %2; mov.b16 %0, {b, 0}; }"
+      : "=h"(result)
+      : "f"(odd), "f"(even));
+  return result;
+}
+__device__ __nv_bfloat162 DecodePair(uint8_t byte, float scale) {
+  uint32_t pair;
+  asm("{ .reg .b8 b, unused; mov.b16 {b, unused}, %1; cvt.rn.f16x2.e2m1x2 %0, b; }"
+      : "=r"(pair)
+      : "h"(uint16_t(byte)));
+  float2 f = __half22float2(__half2_raw{uint16_t(pair), uint16_t(pair >> 16)});
+  return __floats2bfloat162_rn(f.x * scale, f.y * scale);
+}
+__device__ float DecodeScale(uint8_t bits) {
+  __nv_fp8_e4m3 s;
+  s.__x = bits;
+  return float(s);
+}
+__global__ void CacheNvfp4(Nvfp4CacheParams p) {
+  int token = blockIdx.x;
+  int slot = Position(p.position, p.d_pos, p.pos_offset) + token;
+  bool value = blockIdx.y;
+  auto* input = static_cast<const __nv_bfloat162*>(value ? p.v : p.k);
+  auto* cache = static_cast<uint8_t*>(value ? p.cache_v : p.cache_k) + size_t(slot) * 512;
+  auto* scales = static_cast<uint8_t*>(value ? p.scale_v : p.scale_k) + size_t(slot) * 64;
+  for (int i = threadIdx.x; i < 512; i += blockDim.x) {
+    float2 x = __bfloat1622float2(input[size_t(token) * 512 + i]);
+    float peak = fmaxf(fabsf(x.x), fabsf(x.y));
+#pragma unroll
+    for (int d = 4; d; d /= 2) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d, 8));
+    __nv_fp8_e4m3 encoded((peak / 6.f) * 16.f);
+    if ((i % 8) == 0) scales[i / 8] = encoded.__x;
+    if (encoded.__x) {
+      float inv = 16.f / float(encoded);
+      cache[i] = PackPair(x.x * inv, x.y * inv);
+    } else {
+      cache[i] = 0;  // Canonical positive zero for all-zero and underflowed blocks.
+    }
+  }
+}
+// A warp expands one 64-byte head, four adjacent channels per lane. Lanes in
+// each group of eight share a vector load, and all lanes share the scale vector.
+__device__ void LoadNvfp4Head(const void* cache, const void* scales, size_t head, int lane,
+                              B* out) {
+  uint4 bytes;
+  // Keep the load 128 bits wide even though each lane consumes a single word.
+  asm("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+      : "=r"(bytes.x), "=r"(bytes.y), "=r"(bytes.z), "=r"(bytes.w)
+      : "l"(static_cast<const uint4*>(cache) + head * 4 + lane / 8));
+  uint2 block_scales = static_cast<const uint2*>(scales)[head];
+  unsigned word = lane & 4 ? (lane & 2 ? bytes.w : bytes.z) : (lane & 2 ? bytes.y : bytes.x);
+  unsigned packed = word >> ((lane & 1) * 16);
+  unsigned scale_word = lane < 16 ? block_scales.x : block_scales.y;
+  float scale = DecodeScale(scale_word >> ((lane / 4 % 4) * 8)) * 0.0625f;
+  auto* dst = reinterpret_cast<__nv_bfloat162*>(out) + lane * 2;
+  dst[0] = DecodePair(packed, scale);
+  dst[1] = DecodePair(packed >> 8, scale);
+}
+__global__ void DequantNvfp4(const void* cache, const void* scales, B* out) {
+  size_t head = size_t(blockIdx.x) * 8 + threadIdx.x / 32;
+  LoadNvfp4Head(cache, scales, head, threadIdx.x % 32, out + head * 128);
+}
 // One warp owns (query token, Q head) and four consecutive output channels per lane.
 // The CTA stages eight keys of one KV head for all its query warps.
 constexpr int kKeyTile = 8, kQueryTile = 8;
 struct alignas(8) Channels {
   B x[4];
 };
-enum class Mode { Target, Draft, Prewritten };
+enum class Mode { Target, Draft, Prewritten, Nvfp4 };
 
-template <Mode mode>
-__global__ void Flash(AttentionParams p, int first) {
+template <Mode mode, class Params>
+__global__ void Flash(Params p, int first) {
   constexpr bool draft = mode == Mode::Draft;
   constexpr bool prewritten = mode == Mode::Prewritten;
   __shared__ __align__(16) B keys[kKeyTile][128], values[kKeyTile][128];
@@ -73,14 +139,16 @@ __global__ void Flash(AttentionParams p, int first) {
   int tile_end = base + min(tile + kQueryTile, p.tokens);
   // The draft ring reserves an extra block so new keys cannot overwrite live history.
   int window = draft ? p.capacity - p.tokens : p.capacity;
-  int tile_begin = p.sliding ? max(0, base + tile + 1 - window) : (draft ? first : 0);
+  bool sliding = false;
+  if constexpr (mode != Mode::Nvfp4) sliding = p.sliding;
+  int tile_begin = sliding ? max(0, base + tile + 1 - window) : (draft ? first : 0);
   // Assign absolute key tiles to splits. Every causal row then reduces its
   // prefix in the same order, including partial and wrapped verify blocks.
   int first_tile = tile_begin / kKeyTile;
   int start = (first_tile + (split - first_tile % splits + splits) % splits) * kKeyTile;
   int end = tile_end;
   int pos = base + row;
-  int begin = p.sliding ? max(0, pos + 1 - window) : tile_begin;
+  int begin = sliding ? max(0, pos + 1 - window) : tile_begin;
 
   bool active = row < p.tokens;
   float peak = !draft && split == 0 && active ? Get(p.sink, query) : -CUDART_INF_F;
@@ -97,16 +165,24 @@ __global__ void Flash(AttentionParams p, int first) {
   for (int pass = 0; pass < (prewritten ? 2 : 1); ++pass) {
     for (int key_tile = start; key_tile < end; key_tile += kKeyTile * splits) {
       int count = min(kKeyTile, end - key_tile);
-      for (int i = threadIdx.x; i < count * 16; i += blockDim.x) {
-        int j = i / 16, key = key_tile + j;
-        bool fresh = mode == Mode::Target && key >= base;
-        int slot = fresh ? key - base : key % p.capacity;
-        size_t vec = (size_t(slot) * 8 + kv_head) * 16 + i % 16;
-        reinterpret_cast<uint4*>(keys[j])[i % 16] =
-            static_cast<const uint4*>(fresh ? p.k_new : p.cache_k)[vec];
-        if (!prewritten || pass)
-          reinterpret_cast<uint4*>(values[j])[i % 16] =
-              static_cast<const uint4*>(fresh ? p.v_new : p.cache_v)[vec];
+      if constexpr (mode == Mode::Nvfp4) {
+        for (int j = warp; j < count; j += blockDim.x / 32) {
+          size_t h = size_t(key_tile + j) * 8 + kv_head;
+          LoadNvfp4Head(p.cache_k, p.scale_k, h, lane, keys[j]);
+          LoadNvfp4Head(p.cache_v, p.scale_v, h, lane, values[j]);
+        }
+      } else {
+        for (int i = threadIdx.x; i < count * 16; i += blockDim.x) {
+          int j = i / 16, key = key_tile + j;
+          bool fresh = mode == Mode::Target && key >= base;
+          int slot = fresh ? key - base : key % p.capacity;
+          size_t vec = (size_t(slot) * 8 + kv_head) * 16 + i % 16;
+          reinterpret_cast<uint4*>(keys[j])[i % 16] =
+              static_cast<const uint4*>(fresh ? p.k_new : p.cache_k)[vec];
+          if (!prewritten || pass)
+            reinterpret_cast<uint4*>(values[j])[i % 16] =
+                static_cast<const uint4*>(fresh ? p.v_new : p.cache_v)[vec];
+        }
       }
       __syncthreads();
       if (active) {
@@ -171,11 +247,11 @@ __global__ void Flash(AttentionParams p, int first) {
   }
 }
 
-__global__ void Combine(AttentionParams p, int splits) {
+__global__ void Combine(const float* scores, void* y, int tokens, int splits) {
   __shared__ float scales[32], denominator;
   int c = threadIdx.x, query = blockIdx.y * gridDim.x + blockIdx.x;
-  const float* part = p.scores + query * FLINT_ATTENTION_PARTIAL;
-  size_t stride = size_t(p.tokens) * gridDim.x * FLINT_ATTENTION_PARTIAL;
+  const float* part = scores + query * FLINT_ATTENTION_PARTIAL;
+  size_t stride = size_t(tokens) * gridDim.x * FLINT_ATTENTION_PARTIAL;
   if (c < 32) {
     float peak = c < splits ? part[c * stride] : -CUDART_INF_F;
     float largest = peak;
@@ -192,11 +268,11 @@ __global__ void Combine(AttentionParams p, int splits) {
   float sum = 0.f;
   for (int s = 0; s < splits; ++s)
     if (scales[s]) sum = fmaf(scales[s], part[s * stride + 2 + c], sum);
-  Put(p.y, query * 128 + c, sum / denominator);
+  Put(y, query * 128 + c, sum / denominator);
 }
 
-template <Mode mode>
-int LaunchFlash(AttentionParams p, int first, int splits, void* stream) {
+template <Mode mode, class Params>
+int LaunchFlash(Params p, int first, int splits, void* stream) {
   auto s = static_cast<cudaStream_t>(stream);
   int rows = p.tokens < kQueryTile ? p.tokens : kQueryTile;
   dim3 grid(8, (p.tokens + kQueryTile - 1) / kQueryTile, splits);
@@ -204,7 +280,7 @@ int LaunchFlash(AttentionParams p, int first, int splits, void* stream) {
   Flash<mode><<<grid, rows * group * 32, 0, s>>>(p, first);
   auto status = cudaGetLastError();
   if (status || splits == 1) return status;
-  Combine<<<dim3(8 * group, p.tokens), 128, 0, s>>>(p, splits);
+  Combine<<<dim3(8 * group, p.tokens), 128, 0, s>>>(p.scores, p.y, p.tokens, splits);
   return cudaGetLastError();
 }
 __global__ void Gate(GateMulParams p) {
@@ -245,4 +321,26 @@ int flint_attention_forward(AttentionParams p, void* s) {
 int flint_gated_mul_sigmoid(GateMulParams p, void* s) {
   Gate<<<(p.count + 255) / 256, 256, 0, static_cast<cudaStream_t>(s)>>>(p);
   return cudaGetLastError();
+}
+
+int flint_kv_cache_write_nvfp4(Nvfp4CacheParams p, void* s) {
+  if (!p.k || !p.v || !p.cache_k || !p.cache_v || !p.scale_k || !p.scale_v || p.tokens < 1 ||
+      p.capacity < 1 || p.position < 0 || p.position > p.capacity - p.tokens)
+    return cudaErrorInvalidValue;
+  CacheNvfp4<<<dim3(p.tokens, 2), 128, 0, static_cast<cudaStream_t>(s)>>>(p);
+  return cudaGetLastError();
+}
+int flint_kv_cache_dequant_nvfp4(const void* cache, const void* scale, void* out_bf16, int tokens,
+                                 void* s) {
+  if (!cache || !scale || !out_bf16 || tokens < 1) return cudaErrorInvalidValue;
+  DequantNvfp4<<<tokens, 256, 0, static_cast<cudaStream_t>(s)>>>(cache, scale,
+                                                                 static_cast<B*>(out_bf16));
+  return cudaGetLastError();
+}
+int flint_attention_forward_nvfp4(Nvfp4AttentionParams p, void* s) {
+  if (!p.q || !p.cache_k || !p.cache_v || !p.scale_k || !p.scale_v || !p.rel || !p.sink || !p.y ||
+      !p.scores || p.tokens < 1 || p.capacity < 1 || p.position < 0 ||
+      p.position > p.capacity - p.tokens)
+    return cudaErrorInvalidValue;
+  return LaunchFlash<Mode::Nvfp4>(p, 0, flint_attention_splits(p.capacity), s);
 }

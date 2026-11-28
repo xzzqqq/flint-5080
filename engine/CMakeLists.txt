@@ -142,3 +142,7 @@ add_executable(dflash2_tests tests/test_dflash2_golden.cpp)
 target_include_directories(dflash2_tests PRIVATE src)
 target_link_libraries(dflash2_tests PRIVATE engine CUDA::cudart CUDA::cublas)
 add_test(NAME dflash2_tests COMMAND dflash2_tests)
+
+add_executable(nvfp4_kv_tests tests/test_nvfp4_kv.cpp)
+target_link_libraries(nvfp4_kv_tests PRIVATE engine_ops engine_loader)
+add_test(NAME nvfp4_kv_tests COMMAND nvfp4_kv_tests)
