@@ -78,6 +78,7 @@ KldSummary KldAccumulator::Summary() const {
   return {n,
           top1_matches,
           std::accumulate(sorted.begin(), sorted.end(), 0.0) / n,
+          (sorted[(n - 1) / 2] + sorted[n / 2]) / 2,
           sorted[n - 1 - n / 20],
           sorted.back(),
           max_abs_logit_diff};

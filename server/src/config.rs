@@ -4,6 +4,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{fs, io::ErrorKind, path::PathBuf, time::Duration};
 
+#[derive(Clone, Copy, clap::ValueEnum, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FullKvFormat {
+    Bf16,
+    Nvfp4,
+}
+
 #[derive(Args, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Options {
@@ -26,6 +33,8 @@ pub struct Options {
     pub prefill_chunk_size: Option<u32>,
     #[arg(long)]
     pub prefix_cache_slots: Option<u32>,
+    #[arg(long, value_enum)]
+    pub full_kv_format: Option<FullKvFormat>,
     #[arg(long)]
     pub spec_verify_len: Option<u32>,
     /// MiB to keep free when sizing the engine KV arena.
@@ -52,6 +61,7 @@ pub struct Config {
     pub max_context: u32,
     pub prefill_chunk_size: u32,
     pub prefix_cache_slots: u32,
+    pub full_kv_format: Option<FullKvFormat>,
     pub spec_verify_len: u32,
     pub vram_reserve_mib: Option<u32>,
     pub use_cuda_graph: bool,
@@ -107,6 +117,7 @@ impl Options {
         }
         Ok(Config {
             spec_verify_len,
+            full_kv_format: self.full_kv_format.or(file.full_kv_format),
             vram_reserve_mib: self.vram_reserve_mib.or(file.vram_reserve_mib),
             bind: self
                 .bind
@@ -146,6 +157,9 @@ impl Config {
         let mut config = json!({"model_dir": self.model_dir, "draft_model_dir": self.draft_dir.as_deref().unwrap_or(std::path::Path::new("")), "max_context": self.max_context,
             "prefill_chunk_size": self.prefill_chunk_size, "prefix_cache_slots": self.prefix_cache_slots,
             "spec_verify_len": self.spec_verify_len, "use_speculative": self.use_speculative, "use_cuda_graph": self.use_cuda_graph});
+        if let Some(format) = self.full_kv_format {
+            config["full_kv_format"] = json!(format);
+        }
         if let Some(mib) = self.vram_reserve_mib {
             config["vram_reserve_bytes"] = json!(u64::from(mib) << 20);
         }

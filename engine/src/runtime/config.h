@@ -7,6 +7,7 @@ struct RuntimeConfig {
   std::string model_dir, draft_model_dir;
   uint32_t max_context = 0, prefill_chunk_size = 256;
   size_t scratch_bytes = 450ull << 20, vram_reserve_bytes = 512ull << 20;
+  FlintKvFormat full_kv_format = FLINT_KV_BF16;
   uint32_t prefix_cache_slots = 3;
   uint32_t spec_verify_len = 8;
   bool use_cuda_graph = true;
@@ -27,6 +28,12 @@ struct RuntimeConfig {
     };
     read("model_dir", c.model_dir);
     read("draft_model_dir", c.draft_model_dir);
+    std::string format = "bf16";
+    read("full_kv_format", format);
+    if (format == "nvfp4")
+      c.full_kv_format = FLINT_KV_NVFP4;
+    else if (format != "bf16")
+      throw std::invalid_argument("full_kv_format must be bf16 or nvfp4");
     read("max_context", c.max_context);
     read("prefill_chunk_size", c.prefill_chunk_size);
     read("scratch_bytes", c.scratch_bytes);

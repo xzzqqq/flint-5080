@@ -54,7 +54,7 @@ def sequences(golden_dir, cases, names, all_positions):
     return selected
 
 
-def agent_sequences(model_dir, names, eval_tail, all_positions):
+def agent_sequences(model_dir, names, eval_tail, all_positions, continuation=0):
     from transformers import AutoTokenizer
 
     from tools.bench_cli.workloads import load_workloads, requests_for
@@ -74,7 +74,10 @@ def agent_sequences(model_dir, names, eval_tail, all_positions):
         )
         ids = tokenizer.apply_chat_template(**inputs, tokenize=True, return_dict=False)
         start = 0 if all_positions else max(0, len(ids) - eval_tail)
-        selected.append(dict(name=name, token_ids=ids, eval_start=start))
+        case = dict(name=name, token_ids=ids, eval_start=start)
+        if continuation:
+            case.update(continuation_tokens=continuation, eval_start=len(ids) - 1)
+        selected.append(case)
     return selected
 
 

@@ -47,6 +47,12 @@ def build_parser():
     kld.add_argument("--cand-kv-format", choices=("bf16", "nvfp4"), default="bf16")
     kld.add_argument("--suite", choices=("golden", "agent"), default="golden")
     kld.add_argument("--eval-tail", type=positive, default=256, help="Agent positions to evaluate.")
+    kld.add_argument(
+        "--continuation",
+        type=positive,
+        default=0,
+        help="Evaluate up to N greedy reference tokens after an agent prompt.",
+    )
     kld.add_argument("--case", action="append", default=[], help="Select a named case.")
     kld.add_argument("--all-positions", action="store_true", help="Include prompt positions.")
     kld.add_argument("--chunk-size", type=positive, help="Teacher-forcing rows per forward (1–8).")

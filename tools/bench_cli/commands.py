@@ -38,11 +38,16 @@ async def performance(send, suite, case, args, overrides):
         responses = [await send(body | overrides) for body in bodies]
         if not warmup:
             for response in responses:
-                rows.append(
-                    dict(
-                        round=number, metrics=response.metrics, finish_reason=response.finish_reason
-                    )
+                row = dict(
+                    round=number, metrics=response.metrics, finish_reason=response.finish_reason
                 )
+                if args.include_outputs:
+                    row["output"] = dict(
+                        content=response.content,
+                        reasoning_content=response.reasoning_content,
+                        tool_calls=response.tool_calls,
+                    )
+                rows.append(row)
     return dict(samples=rows, summary=summarize(r["metrics"] for r in rows))
 
 
@@ -128,6 +133,8 @@ def run_remote(cfg, args, root, result):
         cmd.extend(["--" + key.replace("_", "-"), str(value)])
     for case in args.case or []:
         cmd.extend(["--case", case])
+    if args.include_outputs:
+        cmd.append("--include-outputs")
     if args.tag:
         cmd.extend(["--tag", args.tag])
     if args.model:

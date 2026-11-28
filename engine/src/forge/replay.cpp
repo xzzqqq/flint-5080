@@ -315,17 +315,26 @@ Object Replay::Kld(const Json& q) {
     std::vector<float> reference;
     KldAccumulator metrics;
     double elapsed_ms{};
+    unsigned continuation_tokens{};
+    int last_generated{-1};
   };
   std::vector<Case> cases;
   for (const auto& item : q.at("cases").as<Array>()) {
-    Case c{item.at("name").as<std::string>(), {}, item.at("eval_start").number<unsigned>(), {}, {}};
+    Case c{};
+    c.name = item.at("name").as<std::string>();
+    c.continuation_tokens = item.get<unsigned>("continuation_tokens", 0);
     for (const auto& id : item.at("token_ids").as<Array>()) {
       int token = id.number<int>();
       if (token < 0 || unsigned(token) >= model_config_.vocab_size)
         throw std::invalid_argument("invalid KLD token id");
       c.ids.push_back(token);
     }
-    if (c.ids.size() > config_.kv_seq_len || c.eval_start >= c.ids.size())
+    if (c.ids.empty()) throw std::invalid_argument("empty KLD prompt");
+    c.eval_start =
+        c.continuation_tokens ? c.ids.size() - 1 : item.at("eval_start").number<unsigned>();
+    if (c.ids.size() + size_t(c.continuation_tokens ? c.continuation_tokens - 1 : 0) >
+            config_.kv_seq_len ||
+        c.eval_start >= c.ids.size())
       throw std::invalid_argument("invalid KLD sequence length or eval_start");
     cases.push_back(std::move(c));
   }
@@ -338,7 +347,8 @@ Object Replay::Kld(const Json& q) {
     auto module = Load(reference ? ref : cand, &view);
     for (auto& c : cases) {
       auto case_start = Clock::now();
-      if (reference) c.reference.resize((c.ids.size() - c.eval_start) * vocab_);
+      bool generating = reference && c.continuation_tokens;
+      if (reference && !generating) c.reference.resize((c.ids.size() - c.eval_start) * vocab_);
       ResetKv();
       for (unsigned pos = 0; pos < c.ids.size();) {
         bool evaluate = pos >= c.eval_start;
@@ -348,8 +358,17 @@ Object Replay::Kld(const Json& q) {
                                   cudaMemcpyHostToDevice, stream_));
         auto spec = Spec(0, model::kNumLogicalVisits, rows, pos, true, evaluate);
         spec.all_token_logits = options.return_logits = evaluate;
-        module->Run(spec, options);
+        auto result = module->Run(spec, options);
         if (evaluate) {
+          if (generating) {
+            // The last prompt row predicts generated[0]. Feed every nonterminal
+            // prediction back into the reference and preserve it for teacher forcing.
+            c.reference.resize(c.reference.size() + vocab_);
+            c.last_generated = result.next_token_id;
+            if (unsigned(c.last_generated) != model_config_.eos_token_id &&
+                pos - c.eval_start + 1 < c.continuation_tokens)
+              c.ids.push_back(c.last_generated);
+          }
           auto values = std::span(c.reference)
                             .subspan(size_t(pos - c.eval_start) * vocab_, size_t(rows) * vocab_);
           if (reference)
@@ -368,6 +387,7 @@ Object Replay::Kld(const Json& q) {
     return {{"nonfinite_logits", false},  // AccumulateKld rejects any NaN or infinity.
             {"num_positions", s.num_positions},
             {"mean_kl", s.mean_kl},
+            {"median_kl", s.median_kl},
             {"p95_kl", s.p95_kl},
             {"max_kl", s.max_kl},
             {"top1_match_rate", double(s.top1_matches) / s.num_positions},
@@ -377,6 +397,12 @@ Object Replay::Kld(const Json& q) {
   KldAccumulator total;
   for (const auto& c : cases) {
     auto row = report(c.metrics.Summary());
+    if (c.continuation_tokens) {
+      Array generated;
+      for (size_t i = c.eval_start + 1; i < c.ids.size(); ++i) generated.emplace_back(c.ids[i]);
+      generated.emplace_back(c.last_generated);
+      row["generated_ids"] = std::move(generated);
+    }
     row["name"] = c.name;
     row["eval_start"] = c.eval_start;
     row["token_count"] = c.ids.size();

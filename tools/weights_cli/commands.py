@@ -118,10 +118,17 @@ def kld(cfg, args, result):
     if resident and str(path) != status["model_dir"]:
         raise ValueError(f"Resident forge-host has a different model loaded: {status['model_dir']}")
     python = "python3" if cfg.is_remote else sys.executable
+    if args.continuation and (args.suite != "agent" or args.all_positions):
+        raise ValueError("--continuation requires --suite agent and excludes --all-positions")
     selection = dict(names=args.case, all_positions=args.all_positions)
     if args.suite == "agent":
         python = cfg.weights.python or python
-        selection.update(suite="agent", model_dir=str(path), eval_tail=args.eval_tail)
+        selection.update(
+            suite="agent",
+            model_dir=str(path),
+            eval_tail=args.eval_tail,
+            continuation=args.continuation,
+        )
     command = shlex.join(
         [python, "-m", "tools.weights_cli._kld", str(cfg.resolve_golden_dir(path))]
     )
@@ -147,7 +154,7 @@ def kld(cfg, args, result):
             draft_dir="",
             reset_baseline=False,
             no_build=args.no_build,
-            kv_seq_len=max(len(case["token_ids"]) for case in cases),
+            kv_seq_len=max(len(case["token_ids"]) for case in cases) + args.continuation,
             scratch_mb=None,
         )
         forge.start(cfg, start_args, ex, GpuLeaseManager(cfg, ex), {}, transient=True)

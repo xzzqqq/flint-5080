@@ -32,6 +32,11 @@ def build_parser():
     run.add_argument("--url", help="Base URL (defaults to http://<server.bind> or 127.0.0.1:8080).")
     run.add_argument("--api-key", help="Bearer token (defaults to FLINT_API_KEY).")
     run.add_argument("--case", action="append", help="Run only this case ID (repeatable).")
+    run.add_argument(
+        "--include-outputs",
+        action="store_true",
+        help="Record generated reasoning, content, and tool calls in measured performance samples.",
+    )
     run.add_argument("--tag", help="Name this archived run for bench compare.")
     run.add_argument("--model", help="Model ID (defaults to first /v1/models entry).")
     run.add_argument(

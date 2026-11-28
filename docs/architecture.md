@@ -77,7 +77,8 @@ engine 内部不固化特定 op 边界或调度实现，具体 dataflow 见 `eng
 - Forge 在分配双模型 weights 和 scratch 后，按剩余 VRAM 扣除 I/O 和 512 MiB 预留量，再确定 KV 容量；可用 `--kv-seq-len` 显式指定。宿主重启保留 baseline。`forge freeze-baseline [candidate]` 原子替换 baseline 并清空 replay cache，`forge start --reset-baseline` 在启动时重新冻结当前构建。`--context-len N` 将用例循环 pad 至 N 个 token，chunked prefill。重复测量复用 VRAM 中的 Full KV，仅恢复当前步可写的 state。
 - **三层闭环验证**：
   - `forge`（`start/stop/status`、`run`、`ab`、`profile`、`dump`、`ls/rm`）驱动 latency/SOL 测量与交错 A/B；speculative `run` 默认记录整轮 GPU 时间（`round_ms`）、commit 加 context KV 写回时间和端到端时间。`--verify-len` 选择 2–8 行；`--fixed-proposal` 每次请求只从 baseline 生成一次 proposal，所有候选核验同一批 token。`profile --step 1` 和 `dump --step 1` 默认使用固定 proposal，前者输出各 visit 耗时；`profile --nsys` 在执行机汇总 kernel 和 CUDA API，`profile --compare` 在本地比较两份归档。
-  - `weights golden`（`ops`/`e2e`/`dflash2`/`chat` 四级 fixture）锁死语义对齐，`weights kld` 经由常驻 `forge-host`（空闲时自动持锁拉起并回收）以 FP64 计算 teacher-forced KLD，记录两份二进制文件的 SHA-256，digest 相同时提示警告；
+  - `dev serve start/restart --full-kv-format bf16|nvfp4` 选择目标模型 Full Attention 的 KV 存储格式；引擎默认 BF16，并在 `/ready` 报告实际格式和容量。
+  - `weights golden`（`ops`/`e2e`/`dflash2`/`chat` 四级 fixture）锁死语义对齐，`weights kld` 经由常驻 `forge-host`（空闲时自动持锁拉起并回收）以 FP64 计算 teacher-forced KLD，记录两份二进制文件的 SHA-256，digest 和 Full KV 格式均相同时提示警告；对 agent 的 `--continuation N` 从参考模型贪心生成最多 N 个 token（遇 EOS 提前终止），在相同 token 序列上评估候选；
   - `bench` 以黑盒 HTTP 压测与配对统计执行端到端验收。
 
 ---

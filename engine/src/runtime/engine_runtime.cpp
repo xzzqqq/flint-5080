@@ -120,8 +120,8 @@ PrefixCache AllocatePrefixCache(RuntimeConfig& cfg, const ModelConfig& c, bool w
   size_t fixed = ComputeKvArenaSizes(c, with_draft).Fixed();
   if (cfg.prefix_cache_slots > budget / fixed)
     throw std::invalid_argument("prefix_cache_slots exceed free VRAM budget");
-  auto capacity =
-      KvStateArena::MaxFullSeqLenForBudget(c, budget - fixed * cfg.prefix_cache_slots, with_draft);
+  auto capacity = KvStateArena::MaxFullSeqLenForBudget(c, budget - fixed * cfg.prefix_cache_slots,
+                                                       with_draft, cfg.full_kv_format);
   if (!capacity || cfg.max_context > capacity)
     throw std::invalid_argument("max_context exceeds free KV VRAM budget");
   if (!cfg.max_context) cfg.max_context = capacity;
@@ -154,7 +154,7 @@ class ModelExecutor {
         cache_(AllocatePrefixCache(cfg, model_config(), active_)),
         host_ids_(AllocatePinned<int32_t>(rows_)),
         host_logits_(AllocatePinned<float>(kVocab)),
-        kv_(KvStateArena::Allocate(model_config(), cfg.max_context, active_)),
+        kv_(KvStateArena::Allocate(model_config(), cfg.max_context, active_, cfg.full_kv_format)),
         runner_(weights_.view(), kv_.view(), target_scratch_, stream) {
     ScratchWorkspace ws(io_.view());
     ids_ = ws.Take<int32_t>(rows_);
@@ -580,6 +580,7 @@ std::string EngineRuntime::StatsJson() const {
   auto& e = *impl_;
   std::lock_guard lock(e.mutex);
   const auto graphs = e.model ? e.model->graph_stats() : ForwardGraphStats{};
+  const char* full_kv_format = e.config.full_kv_format == FLINT_KV_NVFP4 ? "nvfp4" : "bf16";
   return Encode(Object{{"abi_version", FLINT_ENGINE_ABI_VERSION},
                        {"mode", e.model ? "model" : "smoke"},
                        {"gpu_name", e.gpu.name},
@@ -589,6 +590,7 @@ std::string EngineRuntime::StatsJson() const {
                        {"vram_free_bytes", free},
                        {"vram_reserve_bytes", e.config.vram_reserve_bytes},
                        {"max_context", e.config.max_context},
+                       {"full_kv_format", full_kv_format},
                        {"prefill_chunk_size", e.config.prefill_chunk_size},
                        {"use_cuda_graph", e.config.use_cuda_graph},
                        {"use_speculative", e.config.use_speculative},

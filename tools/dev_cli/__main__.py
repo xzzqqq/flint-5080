@@ -76,6 +76,7 @@ def build_parser() -> argparse.ArgumentParser:
             "request-timeout-sec",
         ):
             action.add_argument("--" + flag, type=int)
+        action.add_argument("--full-kv-format", choices=("bf16", "nvfp4"))
         action.add_argument("--no-cuda-graph", action="store_true")
         action.add_argument("--no-spec", action="store_true")
         action.add_argument(

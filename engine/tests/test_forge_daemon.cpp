@@ -244,6 +244,21 @@ void TestKldRpc(const char* host, const char* forward, const char* model) {
   for (auto key : {"mean_kl", "p95_kl", "max_kl", "max_abs_logit_diff", "unload_loss_bytes"})
     Require(reply.at(key).number<double>() == 0,
             std::string(key) + "=" + std::to_string(reply.at(key).number<double>()));
+  auto generated = f.Call({{"command", "kld"},
+                           {"so_ref", forward},
+                           {"so_cand", forward},
+                           {"chunk_size", 1},
+                           {"cases", Array{Object{{"name", "continuation"},
+                                                  {"token_ids", Array{42, 43}},
+                                                  {"continuation_tokens", 3}}}}});
+  const auto& row = generated.at("cases").as<Array>().front();
+  auto count = row.at("num_positions").number<unsigned>();
+  Require(count >= 1 && count <= 3 && row.at("eval_start").number<unsigned>() == 1 &&
+              row.at("generated_ids").as<Array>().size() == count &&
+              row.at("token_count").number<unsigned>() == count + 1 &&
+              row.at("max_abs_logit_diff").number<double>() == 0 &&
+              row.at("median_kl").number<double>() == 0,
+          "greedy continuation teacher forcing");
   Require(fs::is_empty(f.root / "loaded"), "leftover KLD DSO");
   f.Shutdown();
 }

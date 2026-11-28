@@ -484,6 +484,7 @@ def serve(cfg, args, result):
             "max_context",
             "prefill_chunk_size",
             "prefix_cache_slots",
+            "full_kv_format",
             "spec_verify_len",
             "vram_reserve_mib",
             "request_timeout_sec",

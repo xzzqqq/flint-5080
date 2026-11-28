@@ -44,7 +44,7 @@ Use one warmup and three measured rounds per performance case by default.
 Exclude all warmups from samples, counts and statistics. For each available
 numeric metric report median, arithmetic mean and sample count by case and
 suite. Sum the eight `spec_accept_hist` bins elementwise across measured requests.
-Each performance sample also retains the HTTP `finish_reason`. Bin k counts speculative rounds that emitted k accepted draft tokens. A suite summary pools its measured requests.
+Each performance sample also retains the HTTP `finish_reason`. Use `--include-outputs` to archive the same measured responses’ reasoning, content and tool calls for qualitative comparison. Bin k counts speculative rounds that emitted k accepted draft tokens. A suite summary pools its measured requests.
 
 Request `X-Flint-Telemetry: 1` and streaming `stream_options.include_usage`.
 Use the returned `x_flint_telemetry` as the primary engine measurement.

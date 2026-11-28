@@ -84,18 +84,19 @@ template <class T = uint64_t>
 T Counter(EngineHandle* e, const char* key);
 void ConfigSmoke() {
   auto defaults = RuntimeConfig::Parse("{}");
-  Require(defaults.model_dir.empty() && !defaults.max_context &&
-              defaults.prefill_chunk_size == 256 && defaults.spec_verify_len == 8 &&
-              defaults.use_speculative && defaults.use_cuda_graph &&
-              defaults.prefix_cache_slots == 3 && defaults.scratch_bytes == (450ull << 20) &&
-              defaults.vram_reserve_bytes == (512ull << 20),
-          "config defaults");
+  Require(
+      defaults.model_dir.empty() && !defaults.max_context && defaults.prefill_chunk_size == 256 &&
+          defaults.spec_verify_len == 8 && defaults.use_speculative && defaults.use_cuda_graph &&
+          defaults.full_kv_format == FLINT_KV_BF16 && defaults.prefix_cache_slots == 3 &&
+          defaults.scratch_bytes == (450ull << 20) && defaults.vram_reserve_bytes == (512ull << 20),
+      "config defaults");
   for (const char* bad :
        {"", "null", "[]", "{}x", "{\"model_dir\":true}", "{\"max_context\":-1}",
         "{\"max_context\":4294967296}", "{\"prefix_cache_slots\":1.2}",
         "{\"vram_reserve_bytes\":\"0\"}", "{\"use_cuda_graph\":1}", "{\"prefill_chunk_size\":0}",
-        "{\"spec_verify_len\":0}", "{\"spec_verify_len\":1}", "{\"spec_verify_len\":9}",
-        "{\"prefill_chunk_size\":2049}", "{\"scratch_bytes\":67108863}"}) {
+        R"({"full_kv_format":"fp16"})", "{\"spec_verify_len\":0}", "{\"spec_verify_len\":1}",
+        "{\"spec_verify_len\":9}", "{\"prefill_chunk_size\":2049}",
+        "{\"scratch_bytes\":67108863}"}) {
     char* error = nullptr;
     Engine unexpected(engine_create(bad, &error), engine_destroy);
     std::unique_ptr<char, decltype(&engine_string_free)> diagnostic(error, engine_string_free);

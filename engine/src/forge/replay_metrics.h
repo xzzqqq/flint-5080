@@ -17,7 +17,7 @@ inline constexpr double kRtx5080SolDivisor = kRtx5080PeakBandwidthGbs / 100.0;
 
 struct KldSummary {
   size_t num_positions, top1_matches;
-  double mean_kl, p95_kl, max_kl, max_abs_logit_diff;
+  double mean_kl, median_kl, p95_kl, max_kl, max_abs_logit_diff;
 };
 struct KldAccumulator {
   std::vector<double> position_kl;
