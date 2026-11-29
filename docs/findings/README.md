@@ -3,6 +3,7 @@
 Dated, evidence-backed notes from RTX 5080 experiments, numerical error analyses,
 and rejected dead ends. Naming convention: `YYYY-MM-DD-<short-topic>.md`.
 
+- [2026-11-30 · NVFP4 Full Attention optimization](2026-11-30-nvfp4-full-attention-opt.md) — `sm_120a` Tensor Core decode/prefill kernels (Scheme B), `BLOCK_T=64` block-major KV layout, Scheme C native FP4 MMA (`m16n8k64`) gain-vs-KLD experiment, and 128K/agent HTTP acceptance.
 - [2026-11-28 · NVFP4 Target Full KV rollout](2026-11-28-nvfp4-full-kv.md) — 128K NVFP4 Full KV layout, 4-tier numerical verification (op/kernel alignment, long-context KLD, DFlash 2/canary regression, 128K retrieval), and VRAM ledger.
 - [2026-11-28 · Verify width study](2026-11-28-verify-width-study.md) — width 4/6/8 HTTP and Forge measurements, the width-8 default decision, and final matched acceptance.
 - [2026-11-27 · GPU speculative verification](2026-11-27-gpu-spec-verify.md) — stochastic HTTP round latency, CPU sampler parity and warmed teardown measurements.
