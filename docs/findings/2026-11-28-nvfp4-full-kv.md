@@ -232,3 +232,47 @@ Agent suite throughput and round latency were within 5% of baseline. Flask cross
 Agent records: `20261128T080626.729473Z-bench-run-264397de` (BF16), `20261129T102853.916063Z-bench-run-0f283cd3` (`@tier3-nvfp4-agent`, outputs included), `20261129T102854.053314Z-bench-compare-a2aee131` (comparison), `20261128T135144.330345Z-bench-run-86c79d64` (Tier 2 output capture).
 
 The server stopped cleanly (`20261129T103011.912822Z-dev-serve-abab3a96`). Final status reported a free GPU lease, no compute processes and 0/16,303 MiB in use (`20261129T103015.093866Z-dev-status-47cdd031`).
+
+## Tier 4 · Extreme-context retrieval, live continuation and the 128K limit (2026-11-29)
+
+**The 12/12 answer-recall gate failed.** On one RTX 5080 over loopback at `71041f1`, the unflagged server reported NVFP4 Full KV, zero prefix-cache slots, a 536,870,912-byte reserve, 181,596 tokens of context and active DFlash 2 at width 8. Every request used greedy decoding and `reasoning_effort="none"`. The execution host's HF tokenizer and model chat template supplied the prompt counts. Server usage agreed on every admitted request.
+
+The haystack combined 156 source and documentation files with all four SWE-bench transcripts. After deduplication, its 471,523 tokens used 9,652 vocabulary IDs. All **471,460 overlapping 64-token windows** were distinct. Each prompt had a fresh config string, numeric threshold and function return string. The table scores exact values in the final answer. **R** means the value appeared verbatim only in `reasoning_content`. The distance is measured from the function definition to the query.
+
+| Prompt tokens | 10% config | 50% threshold | 85% return | Tokens to query at 85% | Answer recall |
+|---:|:---:|:---:|:---:|---:|---:|
+| 32,768 | ✓ | ✓ | ✓ | 4,757 | 3/3 |
+| 65,536 | R | R | R | 9,675 | 0/3 |
+| 98,304 | R | R | R | 14,606 | 0/3 |
+| 131,000 | R | R | R | 19,503 | 0/3 |
+
+All 12 values appeared in reasoning. At 32K the model also returned the three correct lines in `content`. The other three requests exhausted the 256-token budget with `content: null`, giving **3/12** in final answers. Exact messages, needle values and token offsets are in the [raw default-server record](../../.runs/20261129T122702Z-tier4/default.json).
+
+| Request | Cached tokens | Prefill ms | Decode tokens | Rounds | Accepted/rnd | ms/rnd | Server decode tok/s | Finish |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 32K | 0 | 107,096.63 | 208 | 55 | 2.782 | 49.48 | 76.07 | stop |
+| 64K | 0 | 250,677.57 | 256 | 58 | 3.414 | 60.96 | 72.12 | length |
+| 96K | 0 | 430,199.41 | 256 | 65 | 2.938 | 72.17 | 54.36 | length |
+| 128K | 0 | 645,524.47 | 256 | 65 | 2.938 | 83.59 | 46.93 | length |
+| 128K Turn 2 | 131,255 | 297.98 | 64 | 14 | 3.571 | 83.21 | 54.08 | length |
+
+**128K live reuse passed. Follow-up recall failed.** The next request replayed the complete assistant message, including reasoning. It reused 131,255 of 131,291 prompt tokens and reduced Turn-2 prefill by **2,166×** relative to cold Turn 1. Free VRAM stayed at 498,991,104 bytes across the pair. DFlash accepted 50 draft tokens in 14 rounds. Its reasoning identified the requested config symbol but reached the 64-token limit before emitting the key in either field.
+
+**16K cold-versus-continued parity passed on two Turn-2 questions.** Each trial started with the same 16,384-token prompt and replayed the actual Turn-1 assistant message. Within each trial, the continued and cold Turn-2 payloads were identical. Both pairs produced byte-identical reasoning text and null final content at the 64-token limit. In the second trial the unrelated flush message was `Z` (one user token, 14 tokens with the chat template) with a one-token output budget. The arithmetic trial had different acceptance histograms across the pair, with identical text, total acceptance and round count. Exact assistant messages and histograms are in the [first trial](../../.runs/20261129T122702Z-tier4/default.json) and [single-token flush trial](../../.runs/20261129T122702Z-tier4/parity.json).
+
+| 16K trial and turn | Prompt tokens | Cached tokens | Prefill ms | Accepted/rnd | ms/rnd |
+|---|---:|---:|---:|---:|---:|
+| Acknowledgement, Turn 1 | 16,384 | 0 | 48,979.73 | 1.214 | 43.64 |
+| Acknowledgement, continued | 16,438 | 16,415 | 109.67 | 2.765 | 43.62 |
+| Acknowledgement, cold | 16,438 | 0 | 49,182.34 | 2.765 | 43.35 |
+| Arithmetic, Turn 1 | 16,384 | 0 | 49,068.51 | 1.214 | 44.33 |
+| Arithmetic, continued | 16,435 | 16,415 | 103.37 | 3.923 | 42.96 |
+| Arithmetic, cold | 16,435 | 0 | 49,169.87 | 3.923 | 43.04 |
+
+**128K boundary.** With only `--max-context 131072` overridden, the first 131,060-token prompt prefilled in 646,080.30 ms. It returned HTTP 200 and `finish_reason="length"` after 13 generated tokens. The exact reasoning text was “The user is asking me to count upwards from one”, with null final content. **The strict HTTP total-token gate failed by one** (131,073 vs 131,072). The decode loop emits the first prediction from prefill, then consumes the 12 remaining KV positions. Its last prediction is an unconsumed token. The acceptance histogram and two graph launches accounted for both rounds at width 8, so this request covered the cap without exercising shortened eager verification. [Boundary requests, responses and readiness snapshots](../../.runs/20261129T122702Z-tier4/boundary.json)
+
+A 131,073-token input returned HTTP 400 with `context_length_exceeded`. Both subsequent 16-token canaries returned HTTP 200. **The zero-drift gate from startup failed.** Free VRAM fell from 981,336,064 to 964,558,848 bytes (16 MiB) during the first request, which recorded one graph capture. It stayed at 964,558,848 bytes after overflow and both canaries. Shutdown released the lease and returned the board to 0 MiB used. [Server lifecycle](../../.runs/20261129T122702Z-tier4/lifecycle.json)
+
+A second cold 131,060-token prompt on a graph-warmed server **exercised shortened eager verification**. Six decode rounds produced three graph launches. Five rounds were speculative and one was singleton decode, leaving three shortened eager rounds. This prompt also stopped with `length` at 13 generated tokens and 131,073 reported total. Overflow again returned HTTP 400, and the post-overflow arithmetic canary answered `5` with `finish_reason="stop"`. All returned numerical telemetry was finite. Both boundary probes produced readable partial reasoning without a crash or OOM. The HTTP endpoint does not expose per-logit finiteness. [Eager probe and canary](../../.runs/20261129T122702Z-tier4/eager.json)
+
+In that run, free VRAM fell 16 MiB on graph warmup and another 6 MiB on the boundary request as the capture count rose from one to two. It held at 958,267,392 bytes through the final canary. The last stop again left the GPU lease free, with no compute processes and 0/16,303 MiB used. The archive includes the complete corpus, request and response bodies, readiness snapshots and derived metrics. [Final GPU status](../../.runs/20261129T122702Z-tier4/eager-lifecycle.json) · [Tier 4 summary](../../.runs/20261129T122702Z-tier4/summary.json)
