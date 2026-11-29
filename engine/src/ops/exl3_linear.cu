@@ -257,7 +257,7 @@ __global__ void DenseMatmul(DenseExl3Params p) {
 template <int K2>
 void LaunchDense(DenseExl3Params p, cudaStream_t stream) {
   dim3 grid(p.n / 64, p.splits);
-  if (p.rows == 1) {
+  if (p.rows == 1 && !p.match_batched_reductions) {
     DenseMatmul<K2, 1><<<grid, 128, 0, stream>>>(p);
   } else if (p.rows <= 8) {
     DenseMatmul<K2, 8><<<grid, 128, 0, stream>>>(p);

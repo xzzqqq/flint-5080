@@ -155,7 +155,8 @@ class ModelExecutor {
         host_ids_(AllocatePinned<int32_t>(rows_)),
         host_logits_(AllocatePinned<float>(kVocab)),
         kv_(KvStateArena::Allocate(model_config(), cfg.max_context, active_, cfg.full_kv_format)),
-        runner_(weights_.view(), kv_.view(), target_scratch_, stream) {
+        runner_(weights_.view(), kv_.view(), target_scratch_, stream,
+                cfg.match_batched_reductions) {
     ScratchWorkspace ws(io_.view());
     ids_ = ws.Take<int32_t>(rows_);
     hidden_ = ws.Take<uint16_t>(rows_ * model::kHiddenSize);
@@ -235,8 +236,9 @@ int32_t ModelExecutor::Forward(RequestParams& params, std::span<const int32_t> i
                             .d_logits_out = logits_,
                             .d_next_token = next_,
                             .d_taps_out = capture_taps ? taps_ : nullptr};
-  const ForwardOptions opts{.use_cuda_graph = decode && config_.use_cuda_graph,
-                            .return_logits = head && (stochastic || (!decode && cache_.enabled()))};
+  const ForwardOptions opts{
+      .use_cuda_graph = decode && config_.use_cuda_graph,
+      .return_logits = head && (stochastic || (!decode && cache_.has_snapshots()))};
   const auto out = runner_.Run(spec, opts);
   if (opts.use_cuda_graph) {
     std::lock_guard lock(graph_mutex_);
@@ -272,7 +274,7 @@ DecodeState ModelExecutor::Prefill(Request& r) {
       const uint32_t end = pos + chunk;
       const bool last = end == prompt.size();
       const uint32_t target_end =
-          cache_.enabled() && end <= plan.pin_pos ? plan.pin_pos : prompt.size();
+          cache_.has_snapshots() && end <= plan.pin_pos ? plan.pin_pos : prompt.size();
       const uint32_t lo = std::max(pos, model::DraftContextStart(target_end));
       const bool capture = active_ && lo < end;
       token = Forward(r.params, input, pos, Phase::kPrefill, last, capture);
@@ -284,7 +286,7 @@ DecodeState ModelExecutor::Prefill(Request& r) {
       pos += chunk;
       cache_.AppendLive(input);
       t.prefill_tokens = pos;
-      if (cache_.enabled() && (pos == plan.pin_pos || last) && !r.cancelled) {
+      if (cache_.has_snapshots() && (pos == plan.pin_pos || last) && !r.cancelled) {
         std::span<const float> logits;
         if (last) logits = HostLogits();
         cache_.Save(prompt.first(pos), kv_.view(), logits, stream_);

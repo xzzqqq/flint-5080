@@ -32,7 +32,7 @@ fn toml_cli_environment_and_engine_defaults() {
     assert_eq!(config.request_timeout, None);
     assert_eq!(
         serde_json::from_str::<Value>(&config.engine_json()).unwrap(),
-        json!({"model_dir":model,"draft_model_dir":"draft","max_context":0,"prefix_cache_slots":3,"prefill_chunk_size":256,"spec_verify_len":8,"use_cuda_graph":false,"use_speculative":false})
+        json!({"model_dir":model,"draft_model_dir":"draft","max_context":0,"prefix_cache_slots":0,"prefill_chunk_size":256,"spec_verify_len":8,"use_cuda_graph":false,"use_speculative":false})
     );
     fs::write(
         model.join("generation_config.json"),
@@ -59,7 +59,7 @@ fn toml_cli_environment_and_engine_defaults() {
         "--spec-verify-len",
         "4",
         "--full-kv-format",
-        "nvfp4",
+        "bf16",
         "--vram-reserve-mib",
         "192",
         "--request-timeout-sec",
@@ -73,7 +73,7 @@ fn toml_cli_environment_and_engine_defaults() {
     );
     assert_eq!(
         serde_json::from_str::<Value>(&config.engine_json()).unwrap()["full_kv_format"],
-        "nvfp4"
+        "bf16"
     );
     assert_eq!(config.api_key.as_deref(), Some("cli"));
     assert_eq!(

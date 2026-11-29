@@ -38,6 +38,7 @@ typedef struct {
   const float* rotated;
   float* projected;
   int rows, k, n, k2, splits;
+  int match_batched_reductions;
 } DenseExl3Params;
 enum { FLINT_GROUPED_SMALL_SPLITS = 4 };
 typedef struct {

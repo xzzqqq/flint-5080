@@ -84,19 +84,20 @@ template <class T = uint64_t>
 T Counter(EngineHandle* e, const char* key);
 void ConfigSmoke() {
   auto defaults = RuntimeConfig::Parse("{}");
-  Require(
-      defaults.model_dir.empty() && !defaults.max_context && defaults.prefill_chunk_size == 256 &&
-          defaults.spec_verify_len == 8 && defaults.use_speculative && defaults.use_cuda_graph &&
-          defaults.full_kv_format == FLINT_KV_BF16 && defaults.prefix_cache_slots == 3 &&
-          defaults.scratch_bytes == (450ull << 20) && defaults.vram_reserve_bytes == (512ull << 20),
-      "config defaults");
+  Require(defaults.model_dir.empty() && !defaults.max_context &&
+              defaults.prefill_chunk_size == 256 && defaults.spec_verify_len == 8 &&
+              !defaults.match_batched_reductions && defaults.use_speculative &&
+              defaults.use_cuda_graph && defaults.full_kv_format == FLINT_KV_NVFP4 &&
+              defaults.prefix_cache_slots == 0 && defaults.scratch_bytes == (450ull << 20) &&
+              defaults.vram_reserve_bytes == (512ull << 20),
+          "config defaults");
   for (const char* bad :
        {"", "null", "[]", "{}x", "{\"model_dir\":true}", "{\"max_context\":-1}",
         "{\"max_context\":4294967296}", "{\"prefix_cache_slots\":1.2}",
         "{\"vram_reserve_bytes\":\"0\"}", "{\"use_cuda_graph\":1}", "{\"prefill_chunk_size\":0}",
-        R"({"full_kv_format":"fp16"})", "{\"spec_verify_len\":0}", "{\"spec_verify_len\":1}",
-        "{\"spec_verify_len\":9}", "{\"prefill_chunk_size\":2049}",
-        "{\"scratch_bytes\":67108863}"}) {
+        R"({"match_batched_reductions":1})", R"({"full_kv_format":"fp16"})",
+        "{\"spec_verify_len\":0}", "{\"spec_verify_len\":1}", "{\"spec_verify_len\":9}",
+        "{\"prefill_chunk_size\":2049}", "{\"scratch_bytes\":67108863}"}) {
     char* error = nullptr;
     Engine unexpected(engine_create(bad, &error), engine_destroy);
     std::unique_ptr<char, decltype(&engine_string_free)> diagnostic(error, engine_string_free);
@@ -143,8 +144,8 @@ T Counter(EngineHandle* e, const char* key) {
                                                              engine_string_free);
   Require(bool(stats), "stats unavailable");
   auto root = json::Parser(stats.get()).Parse();
-  if constexpr (std::is_same_v<T, bool>)
-    return root.at(key).as<bool>();
+  if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, std::string>)
+    return root.at(key).as<T>();
   else
     return root.at(key).number<T>();
 }
@@ -196,12 +197,13 @@ void SpecBoundaries(EngineHandle* e, const std::vector<int32_t>& prompt, const R
 void PrefixTests(const std::filesystem::path& model_dir, const std::filesystem::path& draft_dir,
                  const std::vector<int32_t>& math, const std::vector<int32_t>& gold) {
   using Tokens = std::vector<int32_t>;
-  auto create = [&](unsigned slots) {
+  auto create = [&](unsigned slots, bool match_batched_reductions = false) {
     return Create(Encode(Object{{"model_dir", model_dir.string()},
                                 {"draft_model_dir", draft_dir.string()},
                                 {"max_context", 2048},
                                 {"prefill_chunk_size", 8},
-                                {"prefix_cache_slots", slots}}));
+                                {"prefix_cache_slots", slots},
+                                {"match_batched_reductions", match_batched_reductions}}));
   };
   RequestParams greedy{.max_tokens = 16, .ignore_eos = 1};
   RequestParams full{.max_tokens = uint32_t(gold.size()), .ignore_eos = 1};
@@ -220,14 +222,14 @@ void PrefixTests(const std::filesystem::path& model_dir, const std::filesystem::
     prompt.insert(prompt.end(), {id, 31, 42});
     return prompt;
   };
-  auto extend = [&](const Tokens& decoded) {
+  auto extend = [&](std::span<const int32_t> decoded) {
     Tokens prompt = stripped;
-    prompt.insert(prompt.end(), decoded.begin(), decoded.end() - 1);
+    prompt.insert(prompt.end(), decoded.begin(), decoded.end());
     prompt.insert(prompt.end(), {78, 91});
     return prompt;
   };
   Result cold_math, cold_stripped, cold_tail, cold_branch, cold_seed1, cold_seed2;
-  // Warm the cache-disabled executor too. Its sampled and tail-prefill
+  // Warm the zero-snapshot executor too. Its sampled and tail-prefill
   // kernels are loaded lazily on the first pass through these shapes.
   {
     auto warm = create(0);
@@ -242,14 +244,24 @@ void PrefixTests(const std::filesystem::path& model_dir, const std::filesystem::
       Success(r);
       Require(!r.t.cached_prefix_tokens && r.t.prefill_tokens == prompt.size() &&
                   r.ids.size() == params.max_tokens,
-              "disabled cache telemetry");
+              "cold reference telemetry");
       return r;
     };
     run(math, greedy);  // Warm the model and graph before timing the cold reference.
     cold_math = run(math, full);
     cold_stripped = run(stripped, greedy);
-    cold_tail = run(extend(cold_stripped.ids), greedy);
+    // The final emitted token is part of the new turn but is still outside live KV.
+    auto tail = extend(cold_stripped.ids);
+    auto live = Run(cold.get(), tail, greedy);
+    Success(live);
+    Require(live.t.cached_prefix_tokens == stripped.size() + greedy.max_tokens - 1 &&
+                Counter(cold.get(), "prefix_cache_used_slots") == 0,
+            "zero-snapshot live continuation");
+    auto divergent = run(stripped, greedy);
+    Require(divergent.ids == cold_stripped.ids, "divergent cold reset");
     cold_branch = run(branch(73), greedy);
+    cold_tail = run(tail, greedy);
+    Require(live.ids == cold_tail.ids, "zero-snapshot continuation vs cold reference");
     cold_seed1 = run(math, stochastic);
     ++stochastic.seed;
     cold_seed2 = run(math, stochastic);
@@ -331,6 +343,26 @@ void PrefixTests(const std::filesystem::path& model_dir, const std::filesystem::
     std::cout << "resident VRAM delta=" << int64_t(resident) - int64_t(after) << " B" << std::endl;
     Require(resident == after, "resident prefix cache VRAM drift");
   }
+  // Replacing the pending token was sensitive to the reduction order of the
+  // preceding singleton decode. Compare that history to cold batched prefill.
+  {
+    auto diagnostic = create(0, true);
+    auto* e = diagnostic.get();
+    auto prior = Run(e, stripped, greedy);
+    Success(prior);
+    Require(prior.ids.size() == greedy.max_tokens, "diagnostic prefix length");
+    auto committed = std::span(prior.ids).first(prior.ids.size() - 1);
+    auto edited = extend(committed);
+    auto live = Run(e, edited, greedy);
+    Success(live);
+    Success(Run(e, branch(73), greedy));
+    auto cold = Run(e, edited, greedy);
+    Success(cold);
+    Require(live.t.cached_prefix_tokens == stripped.size() + committed.size() &&
+                !cold.t.cached_prefix_tokens && live.ids.size() == greedy.max_tokens &&
+                live.ids == cold.ids,
+            "matched reductions edited live tail vs cold");
+  }
   auto after = FreeBytes();
   std::cout << "prefix destroy VRAM delta=" << int64_t(before) - int64_t(after) << " B"
             << std::endl;
@@ -402,7 +434,7 @@ void LongDraftPrefill(const std::filesystem::path& model_dir,
 void VerifyBatches(const ModelWeightsView& weights, uint32_t max_context, const char* name,
                    const std::vector<int>& prompt, const Result& ar, const Result& spec) {
   constexpr unsigned width = 8, vocab = model::kUnpaddedVocabSize;
-  auto kv = KvStateArena::Allocate(weights.config, max_context + width - 1, true);
+  auto kv = KvStateArena::Allocate(weights.config, max_context + width - 1, true, FLINT_KV_NVFP4);
   auto scratch = ScratchArena::Allocate();
   InklingRunner target(weights, kv.view(), scratch.view(), nullptr);
   auto io = ScratchArena::Allocate(width * vocab * sizeof(float) + (1 << 20));
@@ -501,11 +533,11 @@ void VerifyBatches(const ModelWeightsView& weights, uint32_t max_context, const 
 void ModelTests(const std::filesystem::path& model_dir, const std::filesystem::path& draft_dir,
                 const std::filesystem::path& golden_dir) {
   constexpr unsigned kMaxContext = 521;
-  auto config = Encode(Object{{"model_dir", model_dir.string()},
-                              {"draft_model_dir", draft_dir.string()},
-                              {"max_context", kMaxContext},
-                              {"prefill_chunk_size", 8},
-                              {"use_speculative", false}});
+  Object config{{"model_dir", model_dir.string()},
+                {"draft_model_dir", draft_dir.string()},
+                {"max_context", kMaxContext},
+                {"prefill_chunk_size", 8},
+                {"use_speculative", false}};
   auto file = [&](std::string name) {
     return SafetensorsFile::Open(golden_dir / ("e2e_short_" + name + ".safetensors"));
   };
@@ -520,7 +552,11 @@ void ModelTests(const std::filesystem::path& model_dir, const std::filesystem::p
         Counter<bool>(warm.get(), "use_speculative") &&
             Counter<bool>(warm.get(), "speculative_active") == (speculative && !draft_dir.empty()),
         "automatic draft selection");
-    Require(Counter(warm.get(), "max_context") >= prompt.size(), "auto-sized context");
+    Require(Counter<std::string>(warm.get(), "full_kv_format") == "nvfp4" &&
+                Counter(warm.get(), "prefix_cache_slots") == 0 &&
+                Counter(warm.get(), "vram_reserve_bytes") == (512ull << 20) &&
+                Counter(warm.get(), "max_context") >= 131072,
+            "default auto-sized NVFP4 context");
     Success(Run(warm.get(), prompt, p));
     p.temperature = 0.8f;
     Success(Run(warm.get(), prompt, p));
@@ -530,31 +566,44 @@ void ModelTests(const std::filesystem::path& model_dir, const std::filesystem::p
     filtered.top_p = .9f;
     Success(Run(warm.get(), prompt, filtered));
   }
+  p.temperature = 0;
+  {
+    auto bf16_config = config;
+    bf16_config["full_kv_format"] = "bf16";
+    auto bf16 = Create(Encode(bf16_config));
+    Require(Counter<std::string>(bf16.get(), "full_kv_format") == "bf16", "BF16 override");
+    size_t total = 0;
+    for (auto name : {"math", "sky", "code"}) {
+      auto f = file(name);
+      auto gold = Ids(f, "generated_ids");
+      p.max_tokens = gold.size();
+      auto r = Run(bf16.get(), Ids(f, "input_ids"), p);
+      Success(r);
+      Require(r.ids == gold && r.stop_reason == ENGINE_STOP_MAX_TOKENS,
+              std::string(name) + " BF16 greedy mismatch");
+      total += gold.size();
+    }
+    std::cout << "BF16 greedy=" << total << "/288" << std::endl;
+    Require(total == 288, "BF16 golden fixture coverage");
+  }
   size_t before = FreeBytes();
-  auto engine = Create(config);
+  auto engine = Create(Encode(config));
   auto* e = engine.get();
   Require(!Counter<bool>(e, "speculative_active") && !Counter<bool>(e, "use_speculative"),
           "explicit AR");
   std::vector<std::pair<std::vector<int32_t>, Result>> ar_runs;
-  unsigned total = 0;
-  p.temperature = 0;
   for (auto name : {"math", "sky", "code"}) {
     auto f = file(name);
-    auto gold = Ids(f, "generated_ids");
-    p.max_tokens = gold.size();
-    auto r = Run(e, Ids(f, "input_ids"), p);
+    auto ids = Ids(f, "input_ids");
+    p.max_tokens = Ids(f, "generated_ids").size();
+    auto r = Run(e, ids, p);
     Success(r);
-    auto hits =
-        std::mismatch(gold.begin(), gold.end(), r.ids.begin(), r.ids.end()).first - gold.begin();
-    std::cout << name << " chunk=8 greedy=" << hits << "/" << gold.size() << std::endl;
-    Require(r.ids == gold && r.stop_reason == ENGINE_STOP_MAX_TOKENS, "greedy mismatch");
-    total += hits;
-    ar_runs.emplace_back(Ids(f, "input_ids"), std::move(r));
+    Require(r.ids.size() == p.max_tokens && r.stop_reason == ENGINE_STOP_MAX_TOKENS,
+            "NVFP4 AR reference length");
+    ar_runs.emplace_back(std::move(ids), std::move(r));
   }
   auto graphs = Counter(e, "graph_captures"), launches = Counter(e, "graph_launches");
-  std::cout << "greedy=" << total << "/288 graph_captures=" << graphs
-            << " graph_launches=" << launches << std::endl;
-  Require(total == 288 && graphs == 1 && launches == 285, "graph reuse");
+  Require(graphs == 1 && launches == 285, "graph reuse");
   p.max_tokens = 16;
   p.temperature = 0.8f;
   p.top_k = 40;
@@ -567,9 +616,9 @@ void ModelTests(const std::filesystem::path& model_dir, const std::filesystem::p
   Success(b);
   Success(c);
   Require(a.ids.size() == 16 && a.ids == b.ids && a.ids != c.ids, "stochastic reproducibility");
-  auto gold = Ids(file("math"), "generated_ids");
-  p = {.max_tokens = uint32_t(gold.size()),
-       .stop_token_ids = &gold.front(),
+  const auto& reference = ar_runs.front().second.ids;
+  p = {.max_tokens = uint32_t(reference.size()),
+       .stop_token_ids = &reference.front(),
        .n_stop_token_ids = 1,
        .ignore_eos = 1};
   auto stop = Run(e, prompt, p);
@@ -578,14 +627,14 @@ void ModelTests(const std::filesystem::path& model_dir, const std::filesystem::p
       stop.ids.empty() && stop.t.decode_rounds == 0 && stop.stop_reason == ENGINE_STOP_STOP_TOKEN,
       "stop on first token");
   auto eos = LoadModelConfig(model_dir / "config.json").eos_token_id;
-  auto at = std::find(gold.begin(), gold.end(), int(eos));
-  Require(at != gold.end(), "missing EOS fixture");
+  auto at = std::find(reference.begin(), reference.end(), int(eos));
+  Require(at != reference.end(), "missing EOS fixture");
   p.stop_token_ids = nullptr;
   p.n_stop_token_ids = 0;
   p.ignore_eos = 0;
   auto stopped = Run(e, prompt, p);
   Success(stopped);
-  Require(stopped.ids == std::vector<int32_t>(gold.begin(), at) &&
+  Require(stopped.ids == std::vector<int32_t>(reference.begin(), at) &&
               stopped.stop_reason == ENGINE_STOP_EOS,
           "model EOS stop");
   p.stop_token_ids = &*at;
@@ -645,7 +694,7 @@ void ModelTests(const std::filesystem::path& model_dir, const std::filesystem::p
       "context overflow");
   auto healthy = Run(e, prompt, p);
   Success(healthy);
-  Require(healthy.ids == std::vector<int32_t>(gold.begin(), gold.begin() + 8),
+  Require(healthy.ids == std::vector<int32_t>(reference.begin(), reference.begin() + 8),
           "post-cancel KV reset");
   engine.reset();
   size_t after = FreeBytes();
@@ -662,16 +711,45 @@ void ModelTests(const std::filesystem::path& model_dir, const std::filesystem::p
     for (const auto& [ids, ar] : ar_runs) {
       auto r = Run(spec.get(), ids, {.max_tokens = ar.t.decode_tokens, .ignore_eos = 1});
       Success(r);
-      Require(r.ids == ar.ids && r.stop_reason == ENGINE_STOP_MAX_TOKENS && r.t.spec_accepted > 0 &&
-                  r.t.decode_rounds < r.t.decode_tokens,
+      Require(r.ids.size() == ar.ids.size() && r.stop_reason == ENGINE_STOP_MAX_TOKENS &&
+                  r.t.spec_accepted > 0 && r.t.decode_rounds < r.t.decode_tokens,
               "greedy speculative telemetry");
+      if (ids == prompt) Require(r.ids == ar.ids, "native short_math AR parity");
       spec_runs.push_back(std::move(r));
     }
+  }
+  {
+    auto weights = WeightsArena::Load(model_dir, nullptr, draft_dir);
+    const char* names[] = {"short_math", "short_sky", "short_code"};
+    for (size_t i = 0; i < ar_runs.size(); ++i)
+      VerifyBatches(weights.view(), kMaxContext, names[i], ar_runs[i].first, ar_runs[i].second,
+                    spec_runs[i]);
+  }
+  {
+    auto diagnostic_tokens = [&](bool speculative) {
+      auto cfg = config;
+      cfg["match_batched_reductions"] = true;
+      cfg["use_speculative"] = speculative;
+      auto engine = Create(Encode(cfg));
+      Require(Counter<bool>(engine.get(), "speculative_active") == speculative,
+              "diagnostic decoding mode");
+      std::vector<int32_t> tokens;
+      for (const auto& [ids, ar] : ar_runs) {
+        auto r = Run(engine.get(), ids, {.max_tokens = ar.t.decode_tokens, .ignore_eos = 1});
+        Success(r);
+        Require(r.ids.size() == ar.ids.size(), "diagnostic output length");
+        tokens.insert(tokens.end(), r.ids.begin(), r.ids.end());
+      }
+      return tokens;
+    };
+    auto ar = diagnostic_tokens(false);
+    Require(ar.size() == 288 && ar == diagnostic_tokens(true), "matched reductions AR vs DFlash 2");
+    std::cout << "matched reductions AR vs DFlash 2=" << ar.size() << "/288" << std::endl;
   }
   for (unsigned width : {4, 6, 8}) {
     Object cfg{{"model_dir", model_dir.string()},
                {"draft_model_dir", draft_dir.string()},
-               {"max_context", prompt.size() + gold.size() + 2},
+               {"max_context", prompt.size() + reference.size() + 2},
                {"prefill_chunk_size", 8},
                {"scratch_bytes", 64 << 20},
                {"spec_verify_len", width}};
@@ -685,10 +763,10 @@ void ModelTests(const std::filesystem::path& model_dir, const std::filesystem::p
     };
     // CUDA and cuBLAS load kernels lazily for each target shape. Compare two
     // independent engine lifetimes after exercising the same shape and modes.
-    RequestParams greedy{.max_tokens = uint32_t(gold.size()), .ignore_eos = 1};
+    RequestParams greedy{.max_tokens = uint32_t(reference.size()), .ignore_eos = 1};
     const std::array modes{greedy, params(false), params(true)};
     auto tail = prompt;
-    tail.insert(tail.end(), gold.begin(), gold.end());
+    tail.insert(tail.end(), reference.begin(), reference.end());
     std::array<Result, 3> eager;
     cfg["use_cuda_graph"] = false;
     {
@@ -740,7 +818,7 @@ void ModelTests(const std::filesystem::path& model_dir, const std::filesystem::p
                   a.t.decode_rounds == replay.t.decode_rounds,
               "stochastic speculative replay");
     }
-    auto r = Run(spec.get(), prompt, {.max_tokens = uint32_t(gold.size()), .ignore_eos = 1});
+    auto r = Run(spec.get(), prompt, {.max_tokens = uint32_t(reference.size()), .ignore_eos = 1});
     Success(r);
     Require(r.ids == eager[0].ids && r.batches == eager[0].batches &&
                 r.ids == ar_runs.front().second.ids &&
@@ -763,7 +841,7 @@ void ModelTests(const std::filesystem::path& model_dir, const std::filesystem::p
     Require(delta == 0, "stochastic speculative VRAM drift after destroy");
   }
   LongDraftPrefill(model_dir, draft_dir, prompt);
-  PrefixTests(model_dir, draft_dir, prompt, gold);
+  PrefixTests(model_dir, draft_dir, prompt, reference);
   for (unsigned room : {1, 5}) {
     auto edge = Create(Encode(Object{{"model_dir", model_dir.string()},
                                      {"draft_model_dir", draft_dir.string()},
@@ -771,16 +849,9 @@ void ModelTests(const std::filesystem::path& model_dir, const std::filesystem::p
                                      {"prefill_chunk_size", 3}}));
     auto r = Run(edge.get(), prompt, {.max_tokens = 16, .ignore_eos = 1});
     Success(r);
-    Require(r.ids == std::vector<int32_t>(gold.begin(), gold.begin() + room + 1) &&
+    Require(r.ids == std::vector<int32_t>(reference.begin(), reference.begin() + room + 1) &&
                 r.stop_reason == ENGINE_STOP_CONTEXT_LIMIT,
             "bounded verify at context limit");
-  }
-  {
-    auto weights = WeightsArena::Load(model_dir, nullptr, draft_dir);
-    const char* names[] = {"short_math", "short_sky", "short_code"};
-    for (size_t i = 0; i < ar_runs.size(); ++i)
-      VerifyBatches(weights.view(), kMaxContext, names[i], ar_runs[i].first, ar_runs[i].second,
-                    spec_runs[i]);
   }
 }
 }  // namespace

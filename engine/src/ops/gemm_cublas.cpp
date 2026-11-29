@@ -19,7 +19,8 @@ cudaDataType_t Type(FlintType t) {
   throw std::invalid_argument("unsupported GEMM dtype");
 }
 }  // namespace
-Gemm::Gemm(cudaStream_t stream, void* workspace, size_t bytes) : stream_(stream) {
+Gemm::Gemm(cudaStream_t stream, void* workspace, size_t bytes, bool match_batched_reductions)
+    : stream_(stream), match_batched_reductions_(match_batched_reductions) {
   Check(cublasCreate(&handle_));
   try {
     Check(cublasSetStream(handle_, stream));

@@ -20,13 +20,13 @@
 **现有能力**
 - **Inference engine 与 VRAM 管理**：以标准 `safetensors` 只读 `mmap` 一次载入并静态划分 VRAM Arena，支持 chunked prefill、request cancel 与静态 CUDA Graph。
 - **DFlash 2 speculative decoding**：通过 `--draft-dir` 加载独立 BF16 drafter。prefill 仅为 prompt 末尾和中间 prefix snapshot 各自所需的最后 2047 个位置投影四路 target tap，生成各层的 context KV；共享的 `SpeculativeRunner`（libengine.a / forward.so）用一次 CUDA Graph launch 完成 draft、verify 输入拼接、SWA KV 备份、target verify 和接受/采样。它按 greedy、全词表采样及过滤采样分别缓存图。临近 context 上限时用 eager 执行缩短的 verify，保留常用宽度的图。draft 在 GPU 上保留 7 个 token 及每行 16 个 conditional candidate 和概率。`--spec-verify-len` 控制 target 批量 verify 的宽度（含 anchor，2–8，默认 8），并按 accept length commit 或恢复 SWA 与 conv state。GPU 在 target activation scratch 中完成过滤、接受判定与最终采样；拒绝时按词表顺序从 normalized `max(p−q, 0)` 采样。每轮仅将输出 token、接受数、后续 RNG 状态和错误码传回主机；`--no-spec` 切换到 AR。
-- **VRAM Prefix Cache**：在 VRAM 内复用多轮对话 prefix（含 target 与 drafter 的 SWA KV、target conv state 及末位 logits），exact hit 可零 prefill 直接进入 decode。engine 在分配 KV arena 前预留 VRAM（默认 512 MiB）；`dev serve` 可通过 `--vram-reserve-mib` 覆盖，实际 `max_context` 和 `vram_reserve_bytes` 见 `/ready`。
+- **VRAM Prefix Cache**：生产默认保留 0 个 GPU snapshot，比 3 个 slot 节省 611 MiB VRAM。host 上的 `live_tokens_` 记录当前 KV 对应的 token，无额外 VRAM 开销。若新 prompt 严格延长这段 token，prefill 只处理 suffix；相同或分叉的 prompt 重新 prefill。可用 `--prefix-cache-slots N` 启用 GPU snapshot，保存 target 与 drafter 的 SWA KV 和 target conv state，配合 host 上的末位 logits，exact hit 可直接进入 decode。engine 在分配 KV arena 前默认预留 512 MiB，可用 `--vram-reserve-mib` 覆盖，实际容量见 `/ready`。
 - **OpenAI 兼容 server 壳**：提供 Chat Completions（SSE / 非流式 / stop 字符串 / 超时 cancel）、离线 HF golden 对齐的 Tokenizer 与 Jinja 模板、独立 Reasoning/Tool-Call streaming parser 及免鉴权 `/health`、`/ready`、`/metrics`（Prometheus）。
 - **调优工作台与精度守门**：通过 `forge` 实现常驻 weights + 整图 `forward.so` hot-reload、A/B 交错与分阶段 profile，配合 `weights golden`/`kld` 和 `bench` 完成数值与性能闭环验收。
 
 **预留扩展**
 - **OpenAI Responses API**：`server/` 生成与 streaming parser 层协议无关，可平滑挂载新协议路由。
-- **Host KV-RAM cache**：纯 `engine/` 内部 state snapshot 扩展，不触碰跨语言 C ABI。
+- **Host KV-RAM cache**：计划在 pinned host RAM 保存 GPU Fixed state snapshot（约 204 MiB）和对应的完整 NVFP4 Full KV（128K tokens 时 1.125 GiB，合计约 1.33 GiB），供 multi-session switching 和 branch rollback 使用。传输和恢复均由 `engine/` 管理，沿用现有 Request C ABI。
 - **Vision 多模态**：`engine_api.h` 已预留 `MediaSlice` 参数位，当前跳过载入 vision weights。
 - **`web/` 前端 UI**：`server/` 可按需挂载静态 `/ui/` 页面。
 
@@ -77,7 +77,7 @@ engine 内部不固化特定 op 边界或调度实现，具体 dataflow 见 `eng
 - Forge 在分配双模型 weights 和 scratch 后，按剩余 VRAM 扣除 I/O 和 512 MiB 预留量，再确定 KV 容量；可用 `--kv-seq-len` 显式指定。宿主重启保留 baseline。`forge freeze-baseline [candidate]` 原子替换 baseline 并清空 replay cache，`forge start --reset-baseline` 在启动时重新冻结当前构建。`--context-len N` 将用例循环 pad 至 N 个 token，chunked prefill。重复测量复用 VRAM 中的 Full KV，仅恢复当前步可写的 state。
 - **三层闭环验证**：
   - `forge`（`start/stop/status`、`run`、`ab`、`profile`、`dump`、`ls/rm`）驱动 latency/SOL 测量与交错 A/B；speculative `run` 默认记录整轮 GPU 时间（`round_ms`）、commit 加 context KV 写回时间和端到端时间。`--verify-len` 选择 2–8 行；`--fixed-proposal` 每次请求只从 baseline 生成一次 proposal，所有候选核验同一批 token。`profile --step 1` 和 `dump --step 1` 默认使用固定 proposal，前者输出各 visit 耗时；`profile --nsys` 在执行机汇总 kernel 和 CUDA API，`profile --compare` 在本地比较两份归档。
-  - `dev serve start/restart --full-kv-format bf16|nvfp4` 选择目标模型 Full Attention 的 KV 存储格式；引擎默认 BF16，并在 `/ready` 报告实际格式和容量。
+  - `dev serve start/restart --full-kv-format bf16|nvfp4` 选择目标模型 Full Attention 的 KV 存储格式；默认 `nvfp4`，A/B 时可选 `bf16`。engine 在 `/ready` 报告实际格式和容量。
   - `weights golden`（`ops`/`e2e`/`dflash2`/`chat` 四级 fixture）锁死语义对齐，`weights kld` 经由常驻 `forge-host`（空闲时自动持锁拉起并回收）以 FP64 计算 teacher-forced KLD，记录两份二进制文件的 SHA-256，digest 和 Full KV 格式均相同时提示警告；对 agent 的 `--continuation N` 从参考模型贪心生成最多 N 个 token（遇 EOS 提前终止），在相同 token 序列上评估候选；
   - `bench` 以黑盒 HTTP 压测与配对统计执行端到端验收。
 

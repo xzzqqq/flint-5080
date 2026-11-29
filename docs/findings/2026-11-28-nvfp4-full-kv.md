@@ -170,3 +170,65 @@ Archives: `.runs/20261128T141000Z-django-full-kv-forensics.md` and `.runs/202611
 - **MoE routing causality (confirmed)**:
   - Spike positions (`KL > 1.0`, 50 rows) had **30.15%** top-8 expert replacement rate (`74.88%` of visits changed expert set) vs **17.34%** on low-KL positions (`KL < 0.01`, 139 rows).
   - Under the **same NVFP4 prefill**, freezing BF16 MoE expert IDs on the 256 evaluated rows slashed mean KL from `0.8531` to **`0.2288` (−73.18%)** and median KL by **11×** (`0.00255 → 0.00023`, Top-1 `202 → 225`); freezing both IDs and weights reduced mean KL to **`0.1628` (−80.92%, Top-1 `232/256`)**. This confirms that discrete 128-expert top-8 MoE routing flips on high-entropy tool-observation tokens—not NVFP4 accuracy breakdown—drive the prompt-tail KL spikes.
+
+## Tier 3 · Production defaults and HTTP acceptance (2026-11-29)
+
+Single RTX 5080, driver 580.105.08, CUDA 13.0.88, working tree based on `744ac1c`. The unflagged `dev serve restart` reported these startup values before the first request:
+
+```json
+{"full_kv_format":"nvfp4","prefix_cache_slots":0,"vram_reserve_bytes":536870912,"max_context":181596,"vram_free_bytes":515768320,"speculative_active":true,"spec_verify_len":8}
+```
+
+The native live-continuation test appends the full previous reply, including its final emitted token, which is still outside live KV. It reused 45 tokens and matched all 16 cold output tokens with both zero and three snapshot slots. A divergent request reported zero cached tokens and reproduced its cold output. The three-slot tests also covered exact-repeat logits and intermediate snapshot restore.
+
+**Numerical repair and diagnostic switch.** The internal engine JSON boolean `match_batched_reductions` defaults to `false`. Production `--no-spec` and Forge single-token AR use their native `t=1` kernels. With default NVFP4, AR and DFlash matched 49/49 math tokens. Their first differences were at sky token 85 (AR top-two logit margin 0) and code token 37 (margin 0.03792). Independent eight-row target replay matched every DFlash token on math, sky and code (49/49, 102/102 and 137/137). Eager and graph logits matched bitwise at the checked rows.
+
+Setting `"match_batched_reductions": true` uses the batched cuBLAS and EXL3 dense/MoE reductions on singleton projections. The diagnostic restored strict NVFP4 AR/DFlash trajectory parity on all 288 tokens. It also checks a second continuation that replaces the pending last token, a case where native singleton decode and cold batched prefill previously produced different outputs. Explicit BF16 AR matched all 288 PyTorch fixture tokens. In the earlier matched-reduction build, same-binary BF16 vs NVFP4 teacher-forced golden KL was 0.00300833 mean, 0.0165364 p95 and 0.0537828 max, with 286/288 top-1 matches and no nonfinite logits.
+
+Head padding alone reproduced the original divergences (`20261129T101706.349644Z-dev-check-e386f329`). Matching only the internal cuBLAS projection shape or only the EXL3 reductions gave sky/code common prefixes of 67/102 and 55/137 (`20261129T101447.306099Z-dev-check-75bc0fd4`, `20261129T101619.205064Z-dev-check-c9fa32fb`). Matching cuBLAS and dense EXL3 while keeping indexed MoE reached 102/102 and 108/137 (`20261129T101757.816369Z-dev-check-e68e4258`). Matching all three restored full parity both with head padding (`20261129T101537.521423Z-dev-check-ab39ab69`) and with the existing head in diagnostic mode.
+
+Formatting, local checks, the full remote build and all seven GPU check groups passed, including 11/11 CTests. Widths 4/6/8 each had 0 B teardown drift. The six HTTP canaries passed on the default server, including stream/non-stream parity (`--no-archive`).
+
+| Verification | Run ID under `.runs/` |
+|---|---|
+| Final opt-in switch, format / local checks | `20261129T122019.649843Z-dev-fmt-1f7e3940` / `20261129T122050.986340Z-dev-check-d6833718` |
+| Final opt-in switch, build / full GPU checks | `20261129T122055.580393Z-dev-build-49039737` / `20261129T122424.235790Z-dev-check-ad97ea85` |
+| GPU lease free after final checks | `20261129T122427.430339Z-dev-status-6609967a` |
+| HTTP benchmark build, format / local checks | `20261129T101806.842695Z-dev-fmt-62a58bae` / `20261129T101843.675968Z-dev-check-3536febf` |
+| HTTP benchmark build, build / full GPU checks | `20261129T101814.558762Z-dev-build-70ebaca2` / `20261129T102139.093540Z-dev-check-f5e5bf08` |
+| Initial GPU failure / diagnostic replay | `20261129T101151.146927Z-dev-check-fef57ec3` / `20261129T101422.297643Z-dev-check-6359e3d5` |
+| BF16 vs NVFP4 golden KLD | `20261129T102200.729526Z-weights-kld-08c5fd70` |
+| Default restart / ready | `20261129T102205.548457Z-dev-serve-0f390fa4` / `20261129T102206.017017Z-dev-serve-8336628f` |
+
+**Short throughput gate failed.** The measured `short_review` variance was accepted for Tier 3. The HTTP measurements below used the earlier build with matched singleton reductions enabled. Both suites used greedy DFlash 2, width 8, CUDA graphs, 256-token chunks and remote loopback. Each short case had one warmup and three measured cold requests. All nine measured requests produced 64 tokens. The BF16 baseline used three snapshot slots and a 512 MiB reserve. Cells below compare baseline and default NVFP4 case medians.
+
+| Case | acc/rnd | tok/rnd | ms/rnd | tok/s |
+|---|---:|---:|---:|---:|
+| `short_chat` | 4.333 → 4.818 (+11.19%) | 5.250 → 5.727 (+9.09%) | 36.092 → 36.238 (+0.40%) | 145.461 → 158.046 (+8.65%) |
+| `short_debug` | 3.571 → 3.571 (+0.00%) | 4.500 → 4.500 (+0.00%) | 36.560 → 36.841 (+0.77%) | 123.086 → 122.019 (-0.87%) |
+| `short_review` | 5.300 → 2.765 (-47.84%) | 6.300 → 3.706 (-41.18%) | 36.518 → 37.884 (+3.74%) | 176.193 → 97.822 (-44.48%) |
+| **Paired geometric mean change** | **-16.60%** | **-13.75%** | **+1.63%** | **-15.75%** |
+
+The 95% paired case bootstrap interval for the decode-rate ratio was [0.5552, 1.0865], and for ms/round [1.0040, 1.0374]. On review, the three nonces required 10/10/9 rounds on BF16 and 17/10/22 on NVFP4. The short workload hash was identical (`a5d139bf…c36c7cd`).
+
+Short records: `20261128T082543.830342Z-bench-run-cc65f42d` (`@m4-final-short`), `20261129T102236.435120Z-bench-run-c25f0863` (`@tier3-nvfp4-short`), `20261129T102236.557803Z-bench-compare-288152c6` (comparison).
+
+A clean default restart reproduced the three NVFP4 review round counts and the suite throughput regression (−15.88%). A same-build BF16 control also used zero slots and 512 MiB reserve (51,074 tokens). It reproduced the frozen baseline’s round counts on all nine requests. On review nonces 1 and 3, the two formats produced different outputs and NVFP4 required 7 and 13 additional rounds. Nonce 2 produced identical output in 10 rounds. Relative to this BF16 control, NVFP4 short throughput fell 15.35% with 1.32% longer rounds.
+
+Confirmation records: default restart `20261129T102907.336441Z-dev-serve-ea5bcae7`, repeat `20261129T102930.644334Z-bench-run-041edbfa`, comparison `20261129T102930.771769Z-bench-compare-650194aa`. BF16 restart `20261129T102948.862634Z-dev-serve-a33f10e4`, control `20261129T103011.136298Z-bench-run-ced15ac2`, comparison `20261129T103011.241314Z-bench-compare-57411763`.
+
+**Agent.** Both runs used zero snapshot slots, zero warmups and one measured round per case. The historical BF16 baseline used a 192 MiB reserve. The default NVFP4 server used 512 MiB. All four prompt lengths and the workload hash (`b2a965a6…fe7afc674`) matched. All requests were cold and finished with tool calls.
+
+| Case | acc/rnd | tok/rnd | ms/rnd | tok/s |
+|---|---:|---:|---:|---:|
+| `django__django-11099` | 3.500 → 3.500 (+0.00%) | 4.417 → 4.417 (+0.00%) | 40.745 → 41.852 (+2.72%) | 108.398 → 105.531 (-2.65%) |
+| `pydata__xarray-4687` | 5.000 → 4.905 (-1.90%) | 5.917 → 5.857 (-1.01%) | 43.539 → 44.944 (+3.23%) | 135.895 → 130.320 (-4.10%) |
+| `pallets__flask-5014` | 3.866 → 3.667 (-5.15%) | 4.851 → 4.625 (-4.65%) | 45.399 → 47.392 (+4.39%) | 106.847 → 97.590 (-8.66%) |
+| `psf__requests-1142` | 3.793 → 4.056 (+6.92%) | 4.776 → 5.037 (+5.47%) | 53.355 → 58.090 (+8.87%) | 89.511 → 86.711 (-3.13%) |
+| **Paired geometric mean change** | **-0.13%** | **-0.11%** | **+4.77%** | **-4.67%** |
+
+Agent suite throughput and round latency were within 5% of baseline. Flask crossed the per-case threshold for both acceptance and throughput. Requests crossed it for round latency. The 95% paired intervals for candidate/baseline were [0.9269, 0.9711] for tok/s and [1.0297, 1.0743] for ms/round. NVFP4 generated 54, 124, 112 and 273 tokens in table order. Content, reasoning and tool payloads matched the Tier 2 NVFP4 output capture on all four cases after excluding tool-call IDs. These samples measure one assistant turn per case.
+
+Agent records: `20261128T080626.729473Z-bench-run-264397de` (BF16), `20261129T102853.916063Z-bench-run-0f283cd3` (`@tier3-nvfp4-agent`, outputs included), `20261129T102854.053314Z-bench-compare-a2aee131` (comparison), `20261128T135144.330345Z-bench-run-86c79d64` (Tier 2 output capture).
+
+The server stopped cleanly (`20261129T103011.912822Z-dev-serve-abab3a96`). Final status reported a free GPU lease, no compute processes and 0/16,303 MiB in use (`20261129T103015.093866Z-dev-status-47cdd031`).

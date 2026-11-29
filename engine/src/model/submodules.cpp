@@ -28,7 +28,7 @@ void RunParityRowMatmul(const Gemm& g, ScratchArenaView scratch, const void* a, 
     m -= 8;
   }
   if (!m) return;
-  if (m == 1) {
+  if (m == 1 && !g.match_batched_reductions()) {
     g.Multiply(x, b, y, 1, n, k, input, output, transpose);
     return;
   }
@@ -66,8 +66,9 @@ void RunExl3Linear(const Gemm& g, ScratchArenaView scratch, const Exl3MatrixView
   auto rotated = ws.Take<float>(size_t(rows) * k);
   auto projected = ws.Take<float>(size_t(rows) * splits * n);
   CheckCuda(flint_wht128_scale_in({x, mat.suh, rotated, rows, k, input, FLINT_F32}, s));
-  CheckCuda(
-      flint_exl3_dense_matmul({mat.trellis, rotated, projected, rows, k, n, mat.k2, splits}, s));
+  CheckCuda(flint_exl3_dense_matmul(
+      {mat.trellis, rotated, projected, rows, k, n, mat.k2, splits, g.match_batched_reductions()},
+      s));
   CheckCuda(
       flint_wht128_scale_out_split({projected, mat.svh, y, rows, n, FLINT_F32, output}, splits, s));
 }
@@ -256,7 +257,7 @@ void RunSparseMoeBlock(const Gemm& g, ScratchArenaView w, const LayerWeightsView
   RunFp32Linear(g, ws.rest, x, FLINT_BF16, l.router_weight, FLINT_BF16, logits, t,
                 model::kNumExperts, model::kHiddenSize);
   CheckCuda(flint_moe_router_top8({logits, l.router_bias, ids, weights, t}, g.stream()));
-  if (t == 1) {
+  if (t == 1 && !g.match_batched_reductions()) {
     auto outputs = ws.Take<uint16_t>(model::kTopKExperts * model::kHiddenSize);
     auto gate_up = ws.Take<uint16_t>(model::kTopKExperts * model::kGateUpSize),
          act = ws.Take<uint16_t>(model::kTopKExperts * model::kIntermediateSize);

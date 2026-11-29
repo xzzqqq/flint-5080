@@ -7,7 +7,8 @@
 namespace flint {
 class InklingRunner {
  public:
-  InklingRunner(const ModelWeightsView&, const KvStateArenaView&, ScratchArenaView, cudaStream_t);
+  InklingRunner(const ModelWeightsView&, const KvStateArenaView&, ScratchArenaView, cudaStream_t,
+                bool match_batched_reductions = false);
   ~InklingRunner();
   ForwardRunResult Run(const ForwardRunSpec&, const ForwardOptions&,
                        const ForwardCapture* = nullptr);

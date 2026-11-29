@@ -108,7 +108,8 @@ struct InklingRunner::Impl {
   void PrepareGraph(GraphSlot&, const ForwardRunSpec&, const ForwardOptions&);
 };
 InklingRunner::InklingRunner(const ModelWeightsView& w, const KvStateArenaView& kv,
-                             ScratchArenaView scratch, cudaStream_t stream)
+                             ScratchArenaView scratch, cudaStream_t stream,
+                             bool match_batched_reductions)
     : impl_(std::make_unique<Impl>(w, kv)) {
   auto& c = *impl_;
   if (!w.expert_table) throw std::invalid_argument("missing expert table");
@@ -131,7 +132,7 @@ InklingRunner::InklingRunner(const ModelWeightsView& w, const KvStateArenaView& 
     c.sub_trace = ws.Take<float>(11 * 2 * model::kNumLogicalVisits * model::kHiddenSize);
   }
   c.activations = ws.rest;
-  c.gemm = std::make_unique<Gemm>(c.stream, workspace, bytes);
+  c.gemm = std::make_unique<Gemm>(c.stream, workspace, bytes, match_batched_reductions);
 }
 cudaStream_t InklingRunner::stream() const { return impl_->stream; }
 ScratchArenaView InklingRunner::scratch_tail() const { return impl_->activations; }

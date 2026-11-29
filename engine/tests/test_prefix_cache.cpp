@@ -14,14 +14,28 @@ void Cold(PrefixPlan p) {
               !p.use_cached_logits,
           "expected cold plan");
 }
-void Disabled() {
-  PrefixCache c(0, 5);
+void ZeroSnapshotsLiveContinuation() {
+  PrefixCache c(0, model::MakeDefaultInklingConfig(), 64);
   Tokens prefix{1, 2}, prompt{1, 2, 3};
+  Require(!c.has_snapshots(), "unexpected snapshot allocation");
   c.AppendLive(prefix);
   c.Save(prefix, {}, {}, nullptr);
+  c.Restore(0, {}, nullptr);
+  auto hit = c.Match(prompt);
+  Require(hit.matched_tokens == 2 && !hit.reset_kv && hit.restore_slot == -1 && !hit.pin_pos &&
+              c.stats().hits == 1 && c.stats().saved_tokens == 2,
+          "strict extension should reuse live KV");
+  Cold(c.Match(prefix));
+  c.AppendLive(Tokens{3});
+  Cold(c.Match(Tokens{1, 2, 9}));
+  c.OnKvWrite(2);
+  Require(c.Match(prompt).matched_tokens == 2, "truncate live KV");
+  c.DiscardLive();
   Cold(c.Match(prompt));
+  c.AppendLive(prefix);
+  c.InvalidateAll();
   Cold(c.Match(prompt));
-  Require(!c.enabled() && c.stats().used_slots == 0 && c.stats().hits == 0, "disabled cache");
+  Require(c.stats().misses == 4 && c.stats().used_slots == 0, "zero-snapshot counters");
 }
 void WatermarkAndLogits() {
   PrefixCache c(3, 2);
@@ -141,7 +155,7 @@ void Eviction() {
 }  // namespace
 int main() {
   try {
-    Disabled();
+    ZeroSnapshotsLiveContinuation();
     WatermarkAndLogits();
     DraftSnapshot();
     Pinning();

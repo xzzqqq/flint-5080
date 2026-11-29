@@ -136,7 +136,7 @@ impl Options {
             prefix_cache_slots: self
                 .prefix_cache_slots
                 .or(file.prefix_cache_slots)
-                .unwrap_or(3),
+                .unwrap_or(0),
             use_speculative: !self.no_spec.or(file.no_spec).unwrap_or(false),
             use_cuda_graph: !self.no_cuda_graph.or(file.no_cuda_graph).unwrap_or(false),
             default_max_tokens: self

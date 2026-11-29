@@ -7,11 +7,12 @@ struct RuntimeConfig {
   std::string model_dir, draft_model_dir;
   uint32_t max_context = 0, prefill_chunk_size = 256;
   size_t scratch_bytes = 450ull << 20, vram_reserve_bytes = 512ull << 20;
-  FlintKvFormat full_kv_format = FLINT_KV_BF16;
-  uint32_t prefix_cache_slots = 3;
+  FlintKvFormat full_kv_format = FLINT_KV_NVFP4;
+  uint32_t prefix_cache_slots = 0;
   uint32_t spec_verify_len = 8;
   bool use_cuda_graph = true;
   bool use_speculative = true;
+  bool match_batched_reductions = false;
 
   static RuntimeConfig Parse(const char* input) {
     if (!input) throw std::invalid_argument("config_json is null");
@@ -28,11 +29,11 @@ struct RuntimeConfig {
     };
     read("model_dir", c.model_dir);
     read("draft_model_dir", c.draft_model_dir);
-    std::string format = "bf16";
+    std::string format = "nvfp4";
     read("full_kv_format", format);
-    if (format == "nvfp4")
-      c.full_kv_format = FLINT_KV_NVFP4;
-    else if (format != "bf16")
+    if (format == "bf16")
+      c.full_kv_format = FLINT_KV_BF16;
+    else if (format != "nvfp4")
       throw std::invalid_argument("full_kv_format must be bf16 or nvfp4");
     read("max_context", c.max_context);
     read("prefill_chunk_size", c.prefill_chunk_size);
@@ -42,6 +43,7 @@ struct RuntimeConfig {
     read("spec_verify_len", c.spec_verify_len);
     read("use_cuda_graph", c.use_cuda_graph);
     read("use_speculative", c.use_speculative);
+    read("match_batched_reductions", c.match_batched_reductions);
     if (c.spec_verify_len < 2 || c.spec_verify_len > model::kDraftConfig.block_size)
       throw std::invalid_argument("spec_verify_len must be in [2, 8]");
     if (!c.prefill_chunk_size || c.prefill_chunk_size > 2048)

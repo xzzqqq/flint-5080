@@ -34,18 +34,20 @@
 
 Text weights 按组件拆分为：`moe_experts` **9.30 GiB**（80.4%，有效 `3.266 bpw`）、`embed` **883.4 MiB**、`unembed` **883.4 MiB**、`attention` **492.4 MiB**、`loop_aux/router/norms` **69.1 MiB**；独立 drafter weights 占 **944.11 MiB**（`model-vision.safetensors` 607.0 MiB 当前跳过）。
 
-生产服务使用 BF16 KV、450 MiB scratch、3 个 prefix slot 和 512 MiB 预留。RTX 5080 上，DFlash 2 服务启动后 `/ready` 报告 **31,508 tokens** 和 **489.88 MiB** 空闲 VRAM。在 long-context sweep 中，使用 `--prefix-cache-slots 0 --vram-reserve-mib 192` 时，`/ready` 报告 `max_context = 61,314`。[Verify width study](findings/2026-11-28-verify-width-study.md)
+DFlash 2 生产默认使用 NVFP4 Full KV、BF16 SWA KV、450 MiB scratch、0 个 GPU snapshot 和 512 MiB reserve。RTX 5080 上实测 `max_context = 181,596`。128K（131,072 tokens）以上还有 50,524 tokens，约合 **444 MiB** Full KV 容量。板卡总量为 16,303 MiB，CUDA 进程可见总量为 15,840.06 MiB。[NVFP4 rollout](findings/2026-11-28-nvfp4-full-kv.md)
 
-Round 1 使用 3 个 prefix slot 和 512 MiB reserve 时，AR 容量为 67,176 tokens。板卡总量为 16,303 MiB，CUDA 进程报告可见总量为 15,840.06 MiB。
+| DFlash 2 KV 分项 | 生产 NVFP4，0 个 snapshot | BF16 对照，3 个 snapshot |
+|---|---:|---:|
+| Target 40 个 SWA ring 和 conv state | 163.65625 MiB | 163.65625 MiB |
+| Drafter 5 个 SWA ring | 40.15625 MiB | 40.15625 MiB |
+| Fixed state | 203.8125 MiB | 203.8125 MiB |
+| GPU snapshot | 0 MiB | 611.4375 MiB |
+| Target 8 个 Full 层 | 9 KiB/token | 32 KiB/token |
+| 128K tokens 的 Full KV | 1,152 MiB | 4,096 MiB |
+| 128K tokens 的 KV 总量（含 Fixed state 和 snapshot） | 1,355.81 MiB | 4,911.25 MiB |
+| 512 MiB reserve 下实测 `max_context` | 181,596 | 31,508 |
 
-| BF16 KV 分项 | 容量 |
-|---|---:|
-| Target 40 个 SWA ring 和 conv state | 163.65625 MiB |
-| Drafter 5 个 SWA ring，`5 × 2056 × 2 × 1024 × 2` | 40.15625 MiB |
-| 活跃固定 state 与 3 份 prefix snapshot | 815.25 MiB |
-| Target 8 个 Full 层，共享增量 | 32 KiB/token |
-| 31,508 tokens 的 Full KV / 含 snapshot KV 总量 | 984.625 / 1,799.875 MiB |
-| 128K tokens 的 Full KV / 含 snapshot KV 总量 | 4,096 / 4,911.25 MiB |
+BF16 在 31,508 tokens 时的 Full KV 为 984.625 MiB，计入 Fixed state 和 3 个 snapshot 共 1,799.875 MiB，启动后空闲 VRAM 为 489.88 MiB。BF16 long-context 对照使用 0 个 GPU snapshot 和 192 MiB reserve，实测 `max_context = 61,314`。BF16 AR 在 3 个 prefix slot 和 512 MiB reserve 下实测 67,176 tokens。[Verify width study](findings/2026-11-28-verify-width-study.md)
 
 Forge 有独立的内存布局。双模型 weights Arena 为 **13,418,483,200 B**；启动时自动分配 48,830 tokens，对应 KV **1,813,774,336 B**，scratch 450 MiB，I/O 69.11 MiB，warmup 后剩余 **489,553,920 B**。
 
@@ -53,7 +55,7 @@ Forge 有独立的内存布局。双模型 weights Arena 为 **13,418,483,200 B*
 
 ### 3.1 DFlash 2 的 `short_math` 首轮
 
-27-token prefix，draft block 和默认 target verify block 各 8 行（1 个 anchor 和 7 个 proposal）。逻辑流量按每个 logical layer、每种投影的使用量计算，batch 内相同行或 expert 只计一次。诊断时从原生 target router 收集每层的 64 个选择。48 个 logical layers 合计命中 717 个偶数和 700 个奇数 expert（逐层去重）。带宽采用 960 GB/s，GB 使用十进制。
+BF16 基线使用 27-token prefix，draft block 和默认 target verify block 各 8 行（1 个 anchor 和 7 个 proposal）。逻辑流量按每个 logical layer、每种投影的使用量计算，batch 内相同行或 expert 只计一次。诊断时从原生 target router 收集每层的 64 个选择。48 个 logical layers 合计命中 717 个偶数和 700 个奇数 expert（逐层去重）。带宽采用 960 GB/s，GB 使用十进制。
 
 | 每轮主要读取 | GB | 计算依据 |
 |---|---:|---|
@@ -70,11 +72,11 @@ Forge 有独立的内存布局。双模型 weights Arena 为 **13,418,483,200 B*
 
 Forge 的单 token weight 计数为 **3,347,790,336 B**，短 context weight 下限 **3.487 ms**。在 27-token prefix 首步计入 KV 读取后，下限为 3.493 ms；使用同一常驻模型测得 AR graph **12.569 ms/token**，约 **27.8% SOL**。
 
-下表为给定 context 的带宽估算。KV 读取项为 `(40 × min(L, 1024) + 8 × L) × 2 × 1024 × bytes_per_element`。当前实现使用 BF16；FP8 和分块 NVFP4 列用于容量规划。
+下表为给定 context 的带宽估算。40 层 SWA 始终使用 BF16，KV 读取项为 `(40 × min(L, 1024) × 2 + 8 × L × full_bytes_per_element) × 2 × 1024`。三列分别为 BF16 对照、假设的 FP8 Full KV 和生产 NVFP4 Full KV。
 
 | Context | BF16 ms/token | FP8 ms/token | NVFP4 ms/token（0.5625 B/element） |
 |---|---:|---:|---:|
-| 1,024 | 3.697 | 3.592 | 3.546 |
-| 32,768 | 4.781 | 4.134 | 3.851 |
-| 65,536 | 5.899 | 4.693 | 4.166 |
-| 131,072 | 8.136 | 5.812 | 4.795 |
+| 1,024 | 3.697 | 3.680 | 3.672 |
+| 32,768 | 4.781 | 4.221 | 3.977 |
+| 65,536 | 5.899 | 4.781 | 4.291 |
+| 131,072 | 8.136 | 5.899 | 4.920 |

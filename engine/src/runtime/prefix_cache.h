@@ -27,7 +27,7 @@ class PrefixCache {
   PrefixCache(uint32_t slots, size_t vocab_size);  // Policy only.
   PrefixCache(uint32_t slots, const ModelConfig& config, uint32_t max_context,
               bool with_draft = false);
-  bool enabled() const { return !slots_.empty(); }
+  bool has_snapshots() const { return !slots_.empty(); }
   PrefixCacheStats stats() const { return stats_; }
   PrefixPlan Match(std::span<const int32_t> prompt);
   std::span<const float> SlotLogits(int slot) const { return slots_.at(slot).last_logits; }
