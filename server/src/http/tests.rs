@@ -17,6 +17,9 @@ use tokio::{
 };
 use tower::ServiceExt;
 
+#[path = "../../tests/http/body_limit.rs"]
+mod body_limit;
+
 fn state(engine: Engine) -> AppState {
     let config = Options {
         model_dir: Some(PathBuf::from("mini")),

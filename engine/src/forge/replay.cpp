@@ -603,6 +603,33 @@ Replay::SpecRound Replay::RunSpecRound(ForwardModule& candidate, int anchor, uns
                                                .d_next_token = next_,
                                                .d_taps_out = taps_,
                                                .cache_graph = 1});
+      if (result.output.error_code != SPEC_VERIFY_OK) {
+        candidate.Commit(pos, len, 0);
+        CheckCuda(cudaStreamSynchronize(stream_));
+        const char* reason;
+        switch (result.output.error_code) {
+          case SPEC_VERIFY_INVALID_PARAM:
+            reason = "invalid verification parameters";
+            break;
+          case SPEC_VERIFY_NO_FINITE_LOGITS:
+            reason = "no finite logits";
+            break;
+          case SPEC_VERIFY_DRAFT_OUTSIDE_SUPPORT:
+            reason = "draft outside proposal support";
+            break;
+          case SPEC_VERIFY_INVALID_CANDIDATE:
+            reason = "invalid candidate ID";
+            break;
+          case SPEC_VERIFY_EMPTY_RESIDUAL:
+            reason = "empty residual distribution";
+            break;
+          default:
+            reason = "unknown verification error";
+            break;
+        }
+        throw std::runtime_error("speculative verification failed (error_code=" +
+                                 std::to_string(result.output.error_code) + "): " + reason);
+      }
       auto count = 1 + result.output.accepted_draft_count;
       round.emitted.assign(result.output.tokens, result.output.tokens + count);
       round.body_ms = result.elapsed_ms;
@@ -733,13 +760,11 @@ Object Replay::MeasureSpeculative(const Json& q, const std::string& cmd, const M
   auto b = cmd == "ab" ? Load(q.at("so_b").as<std::string>()) : std::nullopt;
   a->speculative_options.use_cuda_graph = q.get("use_cuda_graph", true);
   if (b) b->speculative_options = a->speculative_options;
-  SpecRound result;
   bool profiler_range = false;
   auto round = [&](ForwardModule& candidate) {
     for (auto& [ptr, bytes] : prefix.mutable_state) Upload(stream_, ptr, bytes);
-    result = RunSpecRound(candidate, prefix.generated.back(), prefix.position, m.verify_len, block,
-                          profiler_range, enable_profiling);
-    return result.elapsed_ms;
+    return RunSpecRound(candidate, prefix.generated.back(), prefix.position, m.verify_len, block,
+                        profiler_range, enable_profiling);
   };
   for (unsigned i = 0; i < m.warmup; ++i) {
     round(*a);
@@ -748,16 +773,18 @@ Object Replay::MeasureSpeculative(const Json& q, const std::string& cmd, const M
   profiler_range = q.get("profiler_range", false);
   std::vector<double> times, paired, body_times, commit_times;
   Array pairs;
+  SpecRound last_a{}, last_b{};
   for (unsigned j = 0; j < m.rounds; ++j) {
     std::vector<double> group_a, group_b;
     for (unsigned i = 0; i < m.iters; ++i) {
-      group_a.push_back(round(*a));
-      body_times.push_back(result.body_ms);
-      commit_times.push_back(result.commit_ms);
+      last_a = round(*a);
+      group_a.push_back(last_a.elapsed_ms);
+      body_times.push_back(last_a.body_ms);
+      commit_times.push_back(last_a.commit_ms);
       if (b) {
-        auto first = result.emitted;
-        group_b.push_back(round(*b));
-        RecordSpeculativePair(reply, j, i, first, result.emitted);
+        last_b = round(*b);
+        group_b.push_back(last_b.elapsed_ms);
+        RecordSpeculativePair(reply, j, i, last_a.emitted, last_b.emitted);
       }
     }
     times.insert(times.end(), group_a.begin(), group_a.end());
@@ -777,12 +804,15 @@ Object Replay::MeasureSpeculative(const Json& q, const std::string& cmd, const M
     reply["rounds"] = std::move(pairs);
     reply["a_median_ms"] = median;
     reply["b_median_ms"] = second;
+    reply["b_spec_accepted"] = last_b.emitted.size() - 1;
+    reply["b_tokens_emitted"] = last_b.emitted.size();
+    reply["b_emitted_ids"] = Array(last_b.emitted.begin(), last_b.emitted.end());
     reply["speedup"] = median / second;
     reply["delta_ms"] = median - second;
   }
   a->ReportGraphStats(reply, b ? "graph_a" : "graph");
   if (b) b->ReportGraphStats(reply, "graph_b");
-  auto& emitted = result.emitted;
+  const auto& emitted = last_a.emitted;
   reply["spec_accepted"] = emitted.size() - 1;
   reply["tokens_emitted"] = emitted.size();
   reply["verify_len"] = m.verify_len;
@@ -790,12 +820,10 @@ Object Replay::MeasureSpeculative(const Json& q, const std::string& cmd, const M
   reply[fixed ? "verify_ms" : "round_ms"] = Median(body_times);
   reply["commit_and_store_ms"] = Median(commit_times);
   if (enable_profiling) {
-    FormatStages(result.verify_result, reply);
-    reply["verify_logical_bytes"] = result.verify_result.logical_bytes;
+    FormatStages(last_a.verify_result, reply);
+    reply["verify_logical_bytes"] = last_a.verify_result.logical_bytes;
   }
-  Array ids;
-  for (int token : emitted) ids.emplace_back(token);
-  reply["emitted_ids"] = std::move(ids);
+  reply["emitted_ids"] = Array(emitted.begin(), emitted.end());
   if (!m.context_len && !config_.golden_dir.empty() &&
       m.name.find_first_not_of(
           "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.") ==
@@ -816,7 +844,7 @@ Object Replay::MeasureSpeculative(const Json& q, const std::string& cmd, const M
     auto dump =
         WriteDump(q.at("out").as<std::string>(),
                   {{"verify_input_ids", "I32", {m.verify_len}, std::as_bytes(std::span(block))},
-                   {"target_ids", "I32", {m.verify_len}, std::as_bytes(std::span(result.verified))},
+                   {"target_ids", "I32", {m.verify_len}, std::as_bytes(std::span(last_a.verified))},
                    {"emitted_ids", "I32", {emitted.size()}, std::as_bytes(std::span(emitted))}});
     reply.merge(dump);
   }

@@ -310,6 +310,13 @@ void TestSpecReplay(const char* host, const char* forward, const char* model, co
               fixed.at("vram_loss_bytes").number<int>() == 0 &&
               fixed.at("next_token_match").as<bool>() && Encode(fixed.at("emitted_ids")) == emitted,
           "fixed proposal A/B");
+  for (std::string prefix : {"", "b_"}) {
+    auto count = merged.at("emitted_ids").as<Array>().size();
+    Require(Encode(fixed.at(prefix + "emitted_ids")) == emitted &&
+                fixed.at(prefix + "tokens_emitted").number<size_t>() == count &&
+                fixed.at(prefix + "spec_accepted").number<size_t>() == count - 1,
+            "A/B emitted token accounting");
+  }
   q["fixed_proposal"] = false;
   q["command"] = "profile";
   auto profile = f.Call(q);

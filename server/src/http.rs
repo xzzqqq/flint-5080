@@ -12,7 +12,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{FromRequest, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
     http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response, Sse, sse::Event},
@@ -42,7 +42,10 @@ pub struct AppState {
 pub fn build_router(state: Arc<AppState>) -> Router {
     let v1 = Router::new()
         .route("/models", get(models))
-        .route("/chat/completions", post(chat))
+        .route(
+            "/chat/completions",
+            post(chat).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
     Router::new()
         .nest("/v1", v1)
@@ -330,12 +333,16 @@ async fn chat(State(s): State<Arc<AppState>>, request: Request) -> Response {
         include_usage: false,
         logged: false,
     };
+    let extract = before_deadline(deadline, Json::<ChatRequest>::from_request(request, &s)).await;
+    if let Ok(Err(e)) = &extract
+        && e.status() == StatusCode::PAYLOAD_TOO_LARGE
+    {
+        completion.log(e.status().as_u16(), None, Telemetry::default());
+        let error = json!({"type":"invalid_request_error","code":"payload_too_large","message":e.body_text()});
+        return (e.status(), Json(json!({"error":error}))).into_response();
+    }
     let generate = async {
-        let extract = Json::<ChatRequest>::from_request(request, &s);
-        let body = before_deadline(deadline, extract)
-            .await?
-            .map_err(|e| GenerationError::Validation(e.body_text()))?
-            .0;
+        let Json(body) = extract?.map_err(|e| GenerationError::Validation(e.body_text()))?;
         completion.streaming = body.stream;
         completion.include_usage = body
             .stream_options

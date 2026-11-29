@@ -26,6 +26,7 @@
 
 **预留扩展**
 - **OpenAI Responses API**：`server/` 生成与 streaming parser 层协议无关，可平滑挂载新协议路由。
+- **C2 并发调度**：当前由单个 worker 按 FIFO 处理请求，无并发数硬上限。多请求交错调度与 continuous batching 留待在 `engine/` 内实现。
 - **Host KV-RAM cache**：计划在 pinned host RAM 缓存 Fixed state snapshot 与完整 NVFP4 Full KV（128K 合计约 1.33 GiB），供 multi-session switching 与 branch rollback 使用；完全内聚在 `engine/`，不触碰跨语言 C ABI。
 - **Vision 多模态**：`engine_api.h` 已预留 `MediaSlice` 参数位，当前跳过载入 vision weights。
 - **`web/` 前端 UI**：`server/` 可按需挂载静态 `/ui/` 页面。

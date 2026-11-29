@@ -320,6 +320,10 @@ void ChunkTest() {
 int main() {
   try {
     std::cout << std::setprecision(std::numeric_limits<double>::max_digits10);
+    for (int splits : {0, 33})
+      Require(flint_bidirectional_attention({.tokens = 1, .capacity = 1}, 0, splits, nullptr) ==
+                  cudaErrorInvalidValue,
+              "invalid bidirectional attention split count");
     PackTest();
     Alignment(512, 448);
     Alignment(16384, 9000);

@@ -119,6 +119,7 @@ __global__ void DequantNvfp4(const void* cache, const void* scales, B* out) {
 }
 // One warp owns (query token, Q head) and four consecutive output channels per lane.
 // The CTA stages eight keys of one KV head for all its query warps.
+constexpr int kMaxSplits = 32;
 constexpr int kKeyTile = 8, kQueryTile = 8;
 struct alignas(8) Channels {
   B x[4];
@@ -248,7 +249,7 @@ __global__ void Flash(Params p, int first) {
 }
 
 __global__ void Combine(const float* scores, void* y, int tokens, int splits) {
-  __shared__ float scales[32], denominator;
+  __shared__ float scales[kMaxSplits], denominator;
   int c = threadIdx.x, query = blockIdx.y * gridDim.x + blockIdx.x;
   const float* part = scores + query * FLINT_ATTENTION_PARTIAL;
   size_t stride = size_t(tokens) * gridDim.x * FLINT_ATTENTION_PARTIAL;
@@ -273,6 +274,7 @@ __global__ void Combine(const float* scores, void* y, int tokens, int splits) {
 
 template <Mode mode, class Params>
 int LaunchFlash(Params p, int first, int splits, void* stream) {
+  if (splits < 1 || splits > kMaxSplits) return cudaErrorInvalidValue;
   auto s = static_cast<cudaStream_t>(stream);
   int rows = p.tokens < kQueryTile ? p.tokens : kQueryTile;
   dim3 grid(8, (p.tokens + kQueryTile - 1) / kQueryTile, splits);
@@ -305,7 +307,7 @@ int flint_kv_cache_write(CacheParams p, void* s) {
   Cache<<<retained, 256, 0, static_cast<cudaStream_t>(s)>>>(p);
   return cudaGetLastError();
 }
-int flint_attention_splits(int capacity) { return capacity > 8192 ? 32 : 16; }
+int flint_attention_splits(int capacity) { return capacity > 8192 ? kMaxSplits : 16; }
 int flint_bidirectional_attention(AttentionParams p, int first, int splits, void* s) {
   return LaunchFlash<Mode::Draft>(p, first, splits, s);
 }
