@@ -43,8 +43,8 @@ def build_parser():
     kld.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=json_help)
     kld.add_argument("--ref", type=candidate, default="baseline")
     kld.add_argument("--cand", type=candidate, default="current")
-    kld.add_argument("--ref-kv-format", choices=("bf16", "nvfp4"), default="bf16")
-    kld.add_argument("--cand-kv-format", choices=("bf16", "nvfp4"), default="bf16")
+    kld.add_argument("--ref-kv-format", choices=("nvfp4", "bf16"), default="nvfp4")
+    kld.add_argument("--cand-kv-format", choices=("nvfp4", "bf16"), default="nvfp4")
     kld.add_argument("--suite", choices=("golden", "agent"), default="golden")
     kld.add_argument("--eval-tail", type=positive, default=256, help="Agent positions to evaluate.")
     kld.add_argument(

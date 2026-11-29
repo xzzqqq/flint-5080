@@ -196,10 +196,17 @@ void Execute(ForwardContext& c, const ForwardRunSpec& s, const ForwardOptions& o
   }
   for (unsigned v = s.begin_visit; v < s.end_visit; ++v) {
     p.visit = v;
-    auto cache = flint::VisitKvCache(*c.kv, c.plan[v]);
-    // Keep one recurrent scalar per visit at the start of each cache plane.
-    p.k = cache.k;
-    p.v = cache.v;
+    // The stub stores a single BF16 scalar at the start of each data plane.
+    if (c.plan[v].is_full_attention && c.kv->full_kv_format == FLINT_KV_NVFP4) {
+      auto cache =
+          flint::VisitFullKvNvfp4(c.kv->full_kv, c.kv->max_full_seq_len, c.plan[v].kv_slot_idx);
+      p.k = reinterpret_cast<uint16_t*>(cache.k);
+      p.v = reinterpret_cast<uint16_t*>(cache.v);
+    } else {
+      auto cache = flint::VisitKvCache(*c.kv, c.plan[v]);
+      p.k = cache.k;
+      p.v = cache.v;
+    }
     p.conv = flint::VisitKvConvState(*c.kv, v);
     if (v + 1 == s.end_visit) p.output = out;
     CheckCuda(flint_stub_visit(p, c.stream));

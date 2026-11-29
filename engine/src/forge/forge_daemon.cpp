@@ -103,6 +103,8 @@ int RunDaemon(std::span<char*> args) {
       cfg.draft_dir = v;
     else if (key == "--golden-dir")
       cfg.golden_dir = v;
+    else if (key == "--full-kv-format")
+      cfg.full_kv_format = ParseFullKvFormat(v);
     else if (key == "--kv-seq-len")
       cfg.kv_seq_len = Positive(v);
     else if (key == "--scratch-mb")

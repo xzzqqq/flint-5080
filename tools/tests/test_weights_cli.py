@@ -320,6 +320,7 @@ def test_kld_parser():
     parse = cli.build_parser().parse_args
     args = parse(["kld"])
     assert (args.ref, args.cand, args.case, args.chunk_size) == ("baseline", "current", [], None)
+    assert (args.ref_kv_format, args.cand_kv_format) == ("nvfp4", "nvfp4")
     assert not any((args.local, args.json, args.all_positions, args.no_build))
     args = parse(
         [
@@ -386,6 +387,9 @@ def test_kld_sequences(tmp_path):
         (True, ["--no-build"], False, False),
         (True, ["--cand", "saved"], False, False),
         (False, [], False, False),
+        (False, ["--ref-kv-format", "bf16"], False, False),
+        (False, ["--cand-kv-format", "bf16"], False, False),
+        (True, ["--ref-kv-format", "bf16"], True, False),
         (False, ["--no-build"], False, True),
         (True, [], True, True),
     ],
@@ -399,8 +403,12 @@ def test_kld_lifecycle(cfg, resident, flags, build, failure):
     def host_call(ex, op, payload):
         calls.append(op)
         if op == "status":
-            return dict(running=resident, weights_bytes=12, model_dir="model")
+            return dict(
+                running=resident, weights_bytes=12, model_dir="model", full_kv_format="bf16"
+            )
         if op == "kld":
+            assert payload["ref_kv_format"] == args.ref_kv_format
+            assert payload["cand_kv_format"] == args.cand_kv_format
             assert payload["cases"] == cases
             assert payload["so_ref"] == ".forge/candidates/baseline.so"
             if failure:
@@ -428,8 +436,21 @@ def test_kld_lifecycle(cfg, resident, flags, build, failure):
         assert start.called is not resident
         if not resident:
             options = start.call_args.args[1]
+            assert options.full_kv_format == ("bf16" if "bf16" in flags else "nvfp4")
             assert not options.reset_baseline
             assert options.kv_seq_len == 3 and options.no_build == args.no_build
+
+
+@pytest.mark.parametrize("flag", ["--ref-kv-format", "--cand-kv-format"])
+@pytest.mark.parametrize("status", [{"full_kv_format": "nvfp4"}, {}])
+def test_kld_rejects_undersized_resident_arena(cfg, flag, status):
+    args = cli.build_parser().parse_args(["kld", "--local", flag, "bf16"])
+    with patch.object(
+        commands.forge, "host_call", return_value=dict(running=True, weights_bytes=12, **status)
+    ) as call:
+        with pytest.raises(ValueError, match="forge start --full-kv-format bf16"):
+            commands.kld(cfg, args, RunResult("weights kld", True, {}))
+        assert call.call_count == 1
 
 
 def test_kld_rejects_no_model(cfg):

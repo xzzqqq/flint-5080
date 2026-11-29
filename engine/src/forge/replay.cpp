@@ -76,15 +76,16 @@ Replay::Replay(DaemonConfig cfg) : config_(std::move(cfg)) {
   if (!config_.kv_seq_len) {
     const size_t free = FreeBytes();
     const size_t overhead = io_bytes(chunk) + RuntimeConfig{}.vram_reserve_bytes;
-    config_.kv_seq_len =
-        KvStateArena::MaxFullSeqLenForBudget(model_config_, free - std::min(free, overhead), draft);
+    config_.kv_seq_len = KvStateArena::MaxFullSeqLenForBudget(
+        model_config_, free - std::min(free, overhead), draft, config_.full_kv_format);
     if (!config_.kv_seq_len)
       throw std::runtime_error(
           "insufficient VRAM for Forge KV after weights, scratch and workspace reserve");
   }
   capacity_ = std::min<size_t>(chunk, config_.kv_seq_len);
   if (!capacity_) throw std::runtime_error("scratch too small for one token");
-  kv_.emplace(KvStateArena::Allocate(model_config_, config_.kv_seq_len, draft));
+  kv_.emplace(
+      KvStateArena::Allocate(model_config_, config_.kv_seq_len, draft, config_.full_kv_format));
   size_t elements = size_t(capacity_) * width_;
   io_.emplace(ScratchArena::Allocate(io_bytes(capacity_)));
   hidden_ = static_cast<uint16_t*>(io_->view().device_ptr);
@@ -161,6 +162,7 @@ Object Replay::Status() const {
           {"weights_h2d_ms", weights_ ? weights_->transfer_ms() : 0},
           {"warmup_vram_bytes", warmup_vram_bytes_},
           {"weights_bytes", weights_ ? weights_->view().arena_bytes : 0},
+          {"full_kv_format", config_.FullKvFormatName()},
           {"kv_bytes", kv_->view().arena_bytes},
           {"kv_seq_len", config_.kv_seq_len},
           {"scratch_bytes", scratch_->view().bytes},
@@ -215,14 +217,12 @@ void Replay::RecordTail(Recording& r, ForwardModule& baseline, unsigned begin, u
   r.hidden = ReadHidden(count);
   r.carry = Read(carry_, model::kCarryPlanes * count);
   for (unsigned v = begin; v < end; ++v) {
+    const auto capacity = plan_[v].is_full_attention ? state.max_full_seq_len : state.swa_window;
+    // The synthetic model keeps its recurrent scalar in row zero.
+    const auto first_row = resident_prefix && weights_ ? r.position % capacity : 0;
+    const auto rows = resident_prefix ? 1 : r.position + r.ids.size();
     for (auto [offset, bytes, kind, dtype] :
-         VisitSnapshotRanges(state, plan_[v], r.position + r.ids.size())) {
-      if (resident_prefix && (kind == KvSliceKind::kKey || kind == KvSliceKind::kValue)) {
-        // The real model appends one row. The synthetic forward updates slot zero.
-        auto capacity = plan_[v].is_full_attention ? state.max_full_seq_len : state.swa_window;
-        bytes = model::kKvDim * sizeof(uint16_t);
-        if (weights_) offset += (r.position % capacity) * bytes;
-      }
+         VisitSnapshotRanges(state, plan_[v], rows, first_row)) {
       r.state.push_back({offset, kind, dtype,
                          Read(static_cast<const std::byte*>(state.arena_base) + offset, bytes)});
     }
@@ -299,14 +299,13 @@ Object Replay::Kld(const Json& q) {
   if (!weights_) throw std::runtime_error("KLD requires a loaded model");
   const unsigned limit = std::min(capacity_, kLogitRows);
   const auto chunk = Count(q, "chunk_size", limit, 1, limit);
-  const auto ref_format = q.get<std::string>("ref_kv_format", "bf16");
-  const auto cand_format = q.get<std::string>("cand_kv_format", "bf16");
-  auto parse_format = [](const std::string& format) {
-    if (format == "bf16") return FLINT_KV_BF16;
-    if (format == "nvfp4") return FLINT_KV_NVFP4;
-    throw std::invalid_argument("unknown full KV format: " + format);
-  };
-  const auto ref_kv = parse_format(ref_format), cand_kv = parse_format(cand_format);
+  const auto default_format = config_.FullKvFormatName();
+  const auto ref_format = q.get<std::string>("ref_kv_format", default_format);
+  const auto cand_format = q.get<std::string>("cand_kv_format", default_format);
+  const auto ref_kv = ParseFullKvFormat(ref_format), cand_kv = ParseFullKvFormat(cand_format);
+  if ((ref_kv == FLINT_KV_BF16 || cand_kv == FLINT_KV_BF16) &&
+      kv_->view().full_kv_format == FLINT_KV_NVFP4)
+    throw std::invalid_argument("BF16 KLD requires forge-host started with --full-kv-format bf16");
   ForwardOptions options{.use_cuda_graph = q.get("use_cuda_graph", false)};
   struct Case {
     std::string name;
@@ -697,7 +696,7 @@ void Replay::PreparePrefix(const Measurement& m, bool speculative, Object& reply
 void Replay::SaveSpecState(Prefix& prefix) {
   const unsigned pos = prefix.position;
   const auto& kv = kv_->view();
-  auto sizes = ComputeKvArenaSizes(model_config_, true);
+  auto sizes = ComputeKvArenaSizes(model_config_, true, config_.full_kv_format);
   auto save = [&](void* ptr, size_t bytes) {
     auto* address = static_cast<std::byte*>(ptr);
     prefix.mutable_state.emplace_back(address, Read(address, bytes));

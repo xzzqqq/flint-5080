@@ -176,12 +176,15 @@ class ForgeCLI(unittest.TestCase):
         ):
             commands.execute(
                 self.cfg,
-                self.parser.parse_args(["start", "--no-model", "--reset-baseline"]),
+                self.parser.parse_args(
+                    ["start", "--no-model", "--reset-baseline", "--full-kv-format", "bf16"]
+                ),
                 result,
             )
             self.assertEqual(build.call_args.args[-1], ["forge-host", "stub_forward"])
             argv = call.call_args.args[-1]["argv"]
             self.assertIn("--reset-baseline", argv)
+            self.assertEqual(argv[argv.index("--full-kv-format") + 1], "bf16")
             stub = "engine/build/stub_forward.so"
             self.assertEqual(argv[argv.index("--baseline") + 1], stub)
             commands.execute(self.cfg, self.parser.parse_args(["run", "--save", "trial"]), result)
@@ -283,6 +286,7 @@ class ForgeCLI(unittest.TestCase):
         def launch(ex, op, q):
             self.assertEqual(op, "start")
             self.assertIn("--no-model", q["argv"])
+            self.assertNotIn("--full-kv-format", q["argv"])
             record = inspect_local(lock).record
             self.assertEqual((record.mode, record.token), ("forge", q["token"]))
             renew_local(lock, record.token, 600, os.getpid())

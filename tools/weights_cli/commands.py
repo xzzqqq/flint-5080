@@ -114,6 +114,11 @@ def kld(cfg, args, result):
     resident = status["running"]
     if resident and not status["weights_bytes"]:
         raise ValueError("Resident forge-host uses --no-model. Stop it before running KLD.")
+    needs_bf16 = "bf16" in (args.ref_kv_format, args.cand_kv_format)
+    if resident and needs_bf16 and status.get("full_kv_format") != "bf16":
+        raise ValueError(
+            "BF16 KLD requires restarting Forge: forge stop && forge start --full-kv-format bf16"
+        )
     path = cfg.resolve_model_dir(args.path or (status.get("model_dir") if resident else None))
     if resident and str(path) != status["model_dir"]:
         raise ValueError(f"Resident forge-host has a different model loaded: {status['model_dir']}")
@@ -156,6 +161,7 @@ def kld(cfg, args, result):
             no_build=args.no_build,
             kv_seq_len=max(len(case["token_ids"]) for case in cases) + args.continuation,
             scratch_mb=None,
+            full_kv_format="bf16" if needs_bf16 else "nvfp4",
         )
         forge.start(cfg, start_args, ex, GpuLeaseManager(cfg, ex), {}, transient=True)
     try:

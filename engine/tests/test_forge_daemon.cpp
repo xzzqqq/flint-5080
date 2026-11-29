@@ -49,19 +49,22 @@ struct Fixture {
     Require(WIFEXITED(code) && !WEXITSTATUS(code) && !fs::exists(socket), "clean shutdown");
   }
   void Launch(const char* host, const char* forward, const char* model = nullptr,
-              bool reset = false, const char* draft = nullptr) {
+              bool reset = false, const char* draft = nullptr, const char* format = nullptr) {
     pid = fork();
     Require(pid >= 0, "fork");
     if (!pid) {
-      if (model) {
-        execl(host, host, "--daemon", "--socket", socket.c_str(), "--state-dir", root.c_str(),
-              "--baseline", forward, "--model-dir", model, "--kv-seq-len", "32",
-              draft ? "--draft-dir" : nullptr, draft, nullptr);
-        _exit(127);
-      }
-      execl(host, host, "--daemon", "--socket", socket.c_str(), "--state-dir", root.c_str(),
-            "--baseline", forward, "--no-model", "--golden-dir", root.c_str(), "--kv-seq-len",
-            "2048", reset ? "--reset-baseline" : nullptr, nullptr);
+      std::vector<const char*> args{
+          host,         "--daemon",   "--socket", socket.c_str(), "--state-dir",
+          root.c_str(), "--baseline", forward,    "--kv-seq-len", model ? "32" : "2048"};
+      if (model)
+        args.insert(args.end(), {"--model-dir", model});
+      else
+        args.insert(args.end(), {"--no-model", "--golden-dir", root.c_str()});
+      if (reset) args.push_back("--reset-baseline");
+      if (draft) args.insert(args.end(), {"--draft-dir", draft});
+      if (format) args.insert(args.end(), {"--full-kv-format", format});
+      args.push_back(nullptr);
+      execv(host, const_cast<char* const*>(args.data()));
       _exit(127);
     }
   }
@@ -189,6 +192,15 @@ void TestStateError() {
   Require(!error.at("exact_match").as<bool>() && error.at("blocks_match").as<bool>() &&
               error.at("conv").at("nonfinite").as<uint64_t>() == 1,
           "nonfinite conv writeback");
+  ref.state.push_back({12, KvSliceKind::kValueScale, KvSliceDType::kU8, std::vector<std::byte>(5)});
+  changed = ref;
+  std::ranges::fill(changed.state.back().bytes, std::byte{0xff});
+  error = CompareState(ref, changed);
+  Require(!error.at("kv").at("exact_match").as<bool>() &&
+              error.at("kv").at("packed_byte_mismatches").as<uint64_t>() == 5 &&
+              error.at("kv").at("nonfinite").as<uint64_t>() == 0 &&
+              error.at("conv").at("exact_match").as<bool>(),
+          "packed scale byte mismatches");
 }
 
 void TestDecodeGolden(Fixture& f, Object q, int first_token) {
@@ -244,6 +256,19 @@ void TestKldRpc(const char* host, const char* forward, const char* model) {
   for (auto key : {"mean_kl", "p95_kl", "max_kl", "max_abs_logit_diff", "unload_loss_bytes"})
     Require(reply.at(key).number<double>() == 0,
             std::string(key) + "=" + std::to_string(reply.at(key).number<double>()));
+  Require(reply.at("ref_kv_format").as<std::string>() == "nvfp4" &&
+              reply.at("cand_kv_format").as<std::string>() == "nvfp4",
+          "default KLD formats");
+  for (auto side : {"ref_kv_format", "cand_kv_format"}) {
+    try {
+      f.Call({{"command", "kld"}, {side, "bf16"}});
+      throw std::logic_error("accepted BF16 KLD on an NVFP4 arena");
+    } catch (const std::runtime_error& e) {
+      Require(std::string_view(e.what()) ==
+                  "BF16 KLD requires forge-host started with --full-kv-format bf16",
+              "KLD arena format diagnostic");
+    }
+  }
   auto generated = f.Call({{"command", "kld"},
                            {"so_ref", forward},
                            {"so_cand", forward},
@@ -301,6 +326,7 @@ void Test(const char* host, const char* forward) {
   auto status = f.Call({{"command", "status"}});
   Require(status.at("pid").number<int>() == f.pid && status.at("weights_bytes").number<int>() == 0,
           "status");
+  Require(status.at("full_kv_format").as<std::string>() == "nvfp4", "default arena format");
   Object q{{"command", "run"},
            {"so_path", forward},
            {"input_ids", Array{1, 42, 123}},
@@ -322,9 +348,10 @@ void Test(const char* host, const char* forward) {
   auto original = fs::file_size(frozen);
   f.Shutdown();
   fs::resize_file(frozen, original + 1);  // A trailing byte preserves a loadable ELF.
-  f.Launch(host, forward);
-  Require(f.Call({{"command", "status"}}).at("baseline_preserved").as<bool>() &&
-              fs::file_size(frozen) == original + 1,
+  f.Launch(host, forward, nullptr, false, nullptr, "bf16");
+  status = f.Call({{"command", "status"}});
+  Require(status.at("full_kv_format").as<std::string>() == "bf16", "explicit arena format");
+  Require(status.at("baseline_preserved").as<bool>() && fs::file_size(frozen) == original + 1,
           "restart overwrote baseline");
   f.Shutdown();
   f.Launch(host, forward, nullptr, true);

@@ -67,7 +67,7 @@ def start(cfg, args, ex, lease, data, *, transient=False):
             argv.extend(["--draft-dir", str(draft)])
         golden = cfg.resolve_golden_dir(path)
         argv.extend(["--model-dir", str(path), "--golden-dir", str(golden)])
-    for key in ("kv_seq_len", "scratch_mb"):
+    for key in ("kv_seq_len", "scratch_mb", "full_kv_format"):
         value = getattr(args, key)
         if value:
             argv.extend(["--" + key.replace("_", "-"), str(value)])

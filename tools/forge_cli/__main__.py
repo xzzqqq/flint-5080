@@ -82,6 +82,7 @@ def build_parser():
             p.add_argument("--draft-dir")
             model.add_argument("--path")
             model.add_argument("--no-model", action="store_true")
+            p.add_argument("--full-kv-format", choices=("nvfp4", "bf16"))
             p.add_argument("--kv-seq-len", type=positive)
             p.add_argument("--scratch-mb", type=positive)
         if name in {"stop", "rm"}:

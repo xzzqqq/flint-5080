@@ -24,11 +24,17 @@ float FromBf16(uint16_t bits) { return std::bit_cast<float>(uint32_t(bits) << 16
 struct StateError {
   bool exact = true;
   size_t nonfinite = 0;
+  size_t packed_byte_mismatches = 0;
   double max_abs = 0;
 
   void Compare(std::span<const std::byte> a, std::span<const std::byte> b, KvSliceDType dtype) {
     const bool bf16 = dtype == KvSliceDType::kBF16;
     if (a.size() != b.size()) throw std::logic_error("incompatible state slices");
+    if (dtype == KvSliceDType::kU8) {
+      for (size_t i = 0; i < a.size(); ++i) packed_byte_mismatches += a[i] != b[i];
+      exact &= packed_byte_mismatches == 0;
+      return;
+    }
     exact &= std::equal(a.begin(), a.end(), b.begin());
     const size_t count = a.size() / (bf16 ? sizeof(uint16_t) : sizeof(float));
     for (size_t i = 0; i < count; ++i) {
@@ -178,14 +184,17 @@ Object CompareState(const PostState& reference, const PostState& actual) {
     const auto& other = actual.state[i];
     if (slice.offset != other.offset || slice.kind != other.kind || slice.dtype != other.dtype)
       throw std::logic_error("incompatible state slice layout");
-    auto& error = slice.kind == KvSliceKind::kKey || slice.kind == KvSliceKind::kValue ? kv : conv;
+    auto& error =
+        slice.kind == KvSliceKind::kKvConv || slice.kind == KvSliceKind::kSublayerConv ? conv : kv;
     error.Compare(slice.bytes, other.bytes, slice.dtype);
   }
+  auto kv_report = kv.Report();
+  kv_report["packed_byte_mismatches"] = kv.packed_byte_mismatches;
   const bool blocks_match = reference.blocks == actual.blocks;
   return {{"exact_match", blocks_match && carry.exact && kv.exact && conv.exact},
           {"blocks_match", blocks_match},
           {"carry", carry.Report()},
-          {"kv", kv.Report()},
+          {"kv", std::move(kv_report)},
           {"conv", conv.Report()}};
 }
 

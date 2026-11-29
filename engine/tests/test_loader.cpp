@@ -322,6 +322,25 @@ void TestArenas(const ModelConfig& config) {
                 v.arena_bytes == sizes.Fixed() + sizes.FullBytes(5) &&
                 last.scale_v + 512 == reinterpret_cast<uint8_t*>(v.kv_conv_state),
             "NVFP4 allocation and last scale plane");
+    VisitPlanEntry visit{.is_full_attention = 1, .kv_slot_idx = uint8_t(v.num_full_visits - 1)};
+    auto prefix = VisitSnapshotRanges(v, visit, 3);
+    auto tail = VisitSnapshotRanges(v, visit, 1, 4);
+    Require(prefix.size() == 6 && tail.size() == 6, "NVFP4 snapshot slice count");
+    const std::array planes{last.k, last.v, last.scale_k, last.scale_v};
+    const std::array kinds{KvSliceKind::kKey, KvSliceKind::kValue, KvSliceKind::kKeyScale,
+                           KvSliceKind::kValueScale};
+    for (unsigned i = 0; i < planes.size(); ++i) {
+      const size_t stride = i < 2 ? 512 : 64;
+      Require(prefix[i].offset == size_t(planes[i] - static_cast<uint8_t*>(v.arena_base)) &&
+                  prefix[i].bytes == 3 * stride && prefix[i].kind == kinds[i] &&
+                  prefix[i].dtype == KvSliceDType::kU8 &&
+                  tail[i].offset == prefix[i].offset + 4 * stride && tail[i].bytes == stride,
+              "NVFP4 snapshot plane layout");
+    }
+    for (unsigned i : {4u, 5u})
+      Require(prefix[i].dtype == KvSliceDType::kF32 && tail[i].offset == prefix[i].offset &&
+                  tail[i].bytes == prefix[i].bytes,
+              "convolution snapshot independent of row");
   }
   Require(FreeBytes() == before, "unit arena VRAM leak");
 }

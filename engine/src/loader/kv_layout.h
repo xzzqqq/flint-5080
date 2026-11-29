@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include "common/cuda_check.h"
 #include "loader/model_constants.h"
@@ -120,31 +121,47 @@ inline void CopySnapshotToFixedKv(const KvStateArenaView& kv, const void* snapsh
   }
 }
 
-enum class KvSliceKind : uint8_t { kKey, kValue, kKvConv, kSublayerConv };
-enum class KvSliceDType : uint8_t { kBF16, kF32 };
+enum class KvSliceKind : uint8_t { kKey, kValue, kKeyScale, kValueScale, kKvConv, kSublayerConv };
+enum class KvSliceDType : uint8_t { kBF16, kF32, kU8 };
 
 struct KvByteRange {
   size_t offset, bytes;
   KvSliceKind kind;
   KvSliceDType dtype;
 };
-inline std::array<KvByteRange, 4> VisitSnapshotRanges(const KvStateArenaView& kv,
-                                                      const VisitPlanEntry& visit,
-                                                      size_t live_tokens) {
-  auto [k, v, cap] = VisitKvCache(kv, visit);
-  size_t dim = size_t(kv.num_kv_heads) * kv.head_dim;
-  size_t bytes = std::min<size_t>(cap, live_tokens) * dim * sizeof(*k);
-  auto range = [&](const void* p, size_t n, KvSliceKind kind, KvSliceDType dtype) {
-    return KvByteRange{
-        size_t(static_cast<const std::byte*>(p) - static_cast<const std::byte*>(kv.arena_base)), n,
-        kind, dtype};
+inline std::vector<KvByteRange> VisitSnapshotRanges(const KvStateArenaView& kv,
+                                                    const VisitPlanEntry& visit, size_t live_tokens,
+                                                    size_t first_row = 0) {
+  const size_t dim = size_t(kv.num_kv_heads) * kv.head_dim;
+  const size_t capacity = visit.is_full_attention ? kv.max_full_seq_len : kv.swa_window;
+  const bool packed = visit.is_full_attention && kv.full_kv_format == FLINT_KV_NVFP4;
+  std::vector<KvByteRange> ranges;
+  ranges.reserve(packed ? 6 : 4);
+  auto add = [&](const void* p, size_t bytes, KvSliceKind kind, KvSliceDType dtype) {
+    const auto offset =
+        static_cast<const std::byte*>(p) - static_cast<const std::byte*>(kv.arena_base);
+    ranges.push_back({size_t(offset), bytes, kind, dtype});
   };
-  return {range(k, bytes, KvSliceKind::kKey, KvSliceDType::kBF16),
-          range(v, bytes, KvSliceKind::kValue, KvSliceDType::kBF16),
-          range(VisitKvConvState(kv, visit.visit_idx), 2 * dim * kv.conv_state_len * sizeof(float),
-                KvSliceKind::kKvConv, KvSliceDType::kF32),
-          range(VisitSublayerConvState(kv, visit.visit_idx),
-                2 * size_t(kv.hidden_size) * kv.conv_state_len * sizeof(float),
-                KvSliceKind::kSublayerConv, KvSliceDType::kF32)};
+  auto plane = [&](const void* p, size_t stride, KvSliceKind kind, KvSliceDType dtype) {
+    add(static_cast<const std::byte*>(p) + first_row * stride,
+        std::min(live_tokens, capacity - first_row) * stride, kind, dtype);
+  };
+  if (packed) {
+    auto cache = VisitFullKvNvfp4(kv.full_kv, kv.max_full_seq_len, visit.kv_slot_idx);
+    plane(cache.k, kNvfp4DataBytesPerToken, KvSliceKind::kKey, KvSliceDType::kU8);
+    plane(cache.v, kNvfp4DataBytesPerToken, KvSliceKind::kValue, KvSliceDType::kU8);
+    plane(cache.scale_k, kNvfp4ScaleBytesPerToken, KvSliceKind::kKeyScale, KvSliceDType::kU8);
+    plane(cache.scale_v, kNvfp4ScaleBytesPerToken, KvSliceKind::kValueScale, KvSliceDType::kU8);
+  } else {
+    auto cache = VisitKvCache(kv, visit);
+    plane(cache.k, dim * sizeof(*cache.k), KvSliceKind::kKey, KvSliceDType::kBF16);
+    plane(cache.v, dim * sizeof(*cache.v), KvSliceKind::kValue, KvSliceDType::kBF16);
+  }
+  add(VisitKvConvState(kv, visit.visit_idx), 2 * dim * kv.conv_state_len * sizeof(float),
+      KvSliceKind::kKvConv, KvSliceDType::kF32);
+  add(VisitSublayerConvState(kv, visit.visit_idx),
+      2 * size_t(kv.hidden_size) * kv.conv_state_len * sizeof(float), KvSliceKind::kSublayerConv,
+      KvSliceDType::kF32);
+  return ranges;
 }
 }  // namespace flint

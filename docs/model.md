@@ -47,7 +47,7 @@ NVFP4 Full KV 沿 `head_dim` 每 16 elements 分块，存 FP4 E2M1 packed pairs 
 | 128K tokens Full KV / 含 Fixed state 总量 | 1,152 / 1,355.81 MiB | 4,096 / 4,299.81 MiB |
 | 512 MiB reserve 下实测 `max_context` | **181,596** | 51,074 |
 
-Forge 有独立的内存布局（默认 BF16 KV）。双模型 weights Arena 为 **13,418,483,200 B**；启动时自动分配 48,830 tokens，对应 KV **1,813,774,336 B**，scratch 450 MiB，I/O 69.11 MiB，warmup 后剩余 **489,553,920 B**。
+Forge 有独立的内存布局（默认 NVFP4 Full KV）。RTX 5080 双模型启动时 weights Arena 为 **13,418,483,200 B**，自动分配 **173,619 tokens**，对应 KV **1,813,786,624 B**、scratch 450 MiB、I/O **69.11 MiB**，warmup 后剩余 **464,388,096 B**（442.88 MiB）。
 
 ## 3. RTX 5080 带宽下限
 
