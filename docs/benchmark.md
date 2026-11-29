@@ -25,7 +25,7 @@ temperature zero by default. For performance suites, `bench run` accepts
 `--temperature`, `--top-p`, `--top-k`, and `--seed` for warmup and measured requests.
 The run records the overrides and `bench compare` warns when they differ. The `agent` cases are a 4-request stratified subset extracted
 from `coding_agent_48` (`django__django-11099`, `pydata__xarray-4687`,
-`pallets__flask-5014`, `psf__requests-1142`) with `cache_control` hints stripped. With the Inkling template and round-1 nonce, the server receives 10,817 / 16,937 / 27,320 / 55,232 prompt tokens. Run all four cases with production defaults. NVFP4 Full KV, zero GPU snapshots and a 512 MiB reserve give a measured capacity of 181,596 tokens on the RTX 5080. Confirm `max_context` on `/ready`. The historical BF16 four-case run used zero snapshots and a 192 MiB reserve (61,314 tokens).
+`pallets__flask-5014`, `psf__requests-1142`) with `cache_control` hints stripped. With the Inkling template and round-1 nonce, the server receives 10,817 / 16,937 / 27,320 / 55,232 prompt tokens. Run all four cases with production defaults (NVFP4 Full KV, zero GPU snapshots, 512 MiB reserve; 181,596 tokens measured on RTX 5080) and confirm `max_context` on `/ready`.
 The multi-city canary validates every call and records the actual count,
 accepting one or more valid calls.
 
@@ -43,8 +43,8 @@ the returned prompt lengths.
 Use one warmup and three measured rounds per performance case by default.
 Exclude all warmups from samples, counts and statistics. For each available
 numeric metric report median, arithmetic mean and sample count by case and
-suite. Sum the eight `spec_accept_hist` bins elementwise across measured requests.
-Each performance sample also retains the HTTP `finish_reason`. Use `--include-outputs` to archive the same measured responses’ reasoning, content and tool calls for qualitative comparison. Bin k counts speculative rounds that emitted k accepted draft tokens. A suite summary pools its measured requests.
+suite. Sum the eight `spec_accept_hist` bins elementwise across measured requests; bin k counts speculative rounds that emitted k accepted draft tokens.
+Each performance sample also retains the HTTP `finish_reason`. Use `--include-outputs` to archive the measured responses’ reasoning, content and tool calls for qualitative comparison. A suite summary pools its measured requests.
 
 Request `X-Flint-Telemetry: 1` and streaming `stream_options.include_usage`.
 Use the returned `x_flint_telemetry` as the primary engine measurement.
@@ -100,13 +100,11 @@ unmatched conditions is diagnostic.
   short-context weight floor) may be recorded alongside as a diagnostic
   reference.
 - Freeze the greedy DFlash 2 baseline with one warmup and three cold-nonce requests
-  per case. Record accepted drafts/round as well as emitted tokens/round. A separate
+  per case for `short`, and one measured cold round per case for `agent`. Record accepted drafts/round as well as emitted tokens/round. A separate
   temperature-1.0 streaming smoke uses the short prompts, seed 5080, and the
   server telemetry header. Seed 0 asks the engine to choose a fresh seed. Keep these single-request samples outside greedy medians.
-  The frozen Milestone 4 BF16 short baseline used 31,508 tokens of context and three prefix slots.
-  Use `@m4-final-short` for the final Milestone 4 greedy baseline and
-  `@m4-final-nonce77` for its single-request stochastic smoke.
-  [Matched comparisons and archive filenames](findings/2026-11-28-verify-width-study.md)
+  The active frozen production baseline uses NVFP4 Full KV, zero GPU snapshots, and a 512 MiB reserve (181,596 tokens of context on RTX 5080): use `@tier3-nvfp4-short` for `short` and `@tier3-nvfp4-agent` for `agent`.
+  [Matched comparisons and archive filenames](findings/2026-11-28-nvfp4-full-kv.md)
 - Optimization and regression thresholds: target at least **70% of
   context-matched DFlash 2 round SOL** to maximize end-to-end
   `server_decode_tok_s`. Use a 5% regression review threshold on `short` and
@@ -117,7 +115,7 @@ unmatched conditions is diagnostic.
   promotion.
 - Whenever an optimization alters arithmetic order, precision (such as KV
   compression), or algorithms, verify numerical accuracy via `./bin/weights kld`
-  (teacher-forced KLD and top-1 agreement) alongside `canary` and
+  (teacher-forced KLD and top-1 agreement; for long-context KV or attention changes, evaluate model-generated continuations via `--suite agent --continuation N` rather than prompt tails alone) alongside `canary` and
   `dev check --gpu`, and evaluate model quality where precision is traded.
 - Keep raw run records under `.runs/`. Add `--archive` to save a comparison as
   well. Publish frozen baselines and accepted or rejected experiments as dated

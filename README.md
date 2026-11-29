@@ -2,9 +2,7 @@
 
 A focused local LLM inference engine for serving **Inkling 2 mini** (with DFlash 2 speculative decoding) on a single **RTX 5080 16 GB** (`sm_120a`), built from scratch for low-latency personal chat and coding agents.
 
-The target loads from `--model-dir`. Set `[model].draft_weights_dir` or pass
-`--draft-dir` to load `incoai/Inkling-2-Mini-DFlash2`. Use `--no-spec` for AR.
-DFlash 2 passed RTX 5080 acceptance and all six HTTP canaries. On the three greedy short cases it delivered 1.262× Round 1 DSpark throughput and 1.880× Round 1 AR throughput. [Measured baseline](docs/findings/2026-11-27-dflash2-pivot-baseline.md)
+Load target weights with `--model-dir` and `incoai/Inkling-2-Mini-DFlash2` via `[model].draft_weights_dir` or `--draft-dir` (`--no-spec` switches to AR). Production defaults to NVFP4 Target Full KV with BF16 SWA/drafter KV and zero GPU prefix snapshots, supporting 128K+ context (181K measured) on one 16 GiB GPU.
 
 ## Goals
 
@@ -26,8 +24,8 @@ server/   (Thin single-crate Rust shell)
         │  Request-level C ABI (engine/include/engine_api.h)
         ▼
 engine/   (Self-contained C++/CUDA sm_120a engine)
-          safetensors mmap loader, static VRAM arenas, VRAM prefix cache,
-          scheduler, CUDA Graphs, AR + DFlash 2 forward & kernels
+          safetensors mmap loader, static VRAM arenas (NVFP4 Full KV / BF16 SWA KV),
+          zero-VRAM live prefix reuse, scheduler, CUDA Graphs, AR + DFlash 2 forward & kernels
 ```
 
 The engine builds into two mutually exclusive runtime modes on the 5080:
