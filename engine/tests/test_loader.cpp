@@ -209,6 +209,7 @@ ModelConfig TestConfig(const fs::path& path) {
                                                    true) == 32,
           "Draft KV budget");
   auto packed = ComputeKvArenaSizes(config, false, FLINT_KV_NVFP4);
+  Require(base.FullBytes(1) >= packed.FullBytes(1), "tiny BF16 arena supports packed replay");
   auto capacity = [&](size_t full_budget) {
     return KvStateArena::MaxFullSeqLenForBudget(config, packed.Fixed() + full_budget, false,
                                                 FLINT_KV_NVFP4);
@@ -216,12 +217,12 @@ ModelConfig TestConfig(const fs::path& path) {
   Require(packed.FullBytes(131072) == (1152ull << 20) && capacity(1152ull << 20) == 131072 &&
               capacity(1596ull << 20) > 180000,
           "NVFP4 full KV budgets");
-  // Five rows occupy 2560 data bytes and 512 aligned scale bytes per K or V plane pair.
-  Require(packed.FullBytes(5) == 8 * 2 * (2560 + 512), "NVFP4 per-plane alignment");
-  for (uint32_t tokens : {1u, 2u, 3u, 4u, 5u, 131073u}) {
+  Require(packed.FullBytes(5) == 8 * 2 * (32768 + 4096), "NVFP4 block-padded planes");
+  for (uint32_t tokens : {1u, 5u, 63u, 64u, 65u, 131073u}) {
     size_t bytes = packed.FullBytes(tokens);
-    Require(capacity(bytes) == tokens && capacity(bytes - 1) == tokens - 1,
-            "NVFP4 inverse budget with plane padding");
+    uint32_t padded = (tokens + 63) / 64 * 64;
+    Require(capacity(bytes) == padded && capacity(bytes - 1) == padded - 64,
+            "NVFP4 inverse block budget");
   }
   auto plan = BuildVisitPlan(config);
   unsigned swa = 0, full = 0;
@@ -314,27 +315,29 @@ void TestArenas(const ModelConfig& config) {
     }
   }
   {
-    auto kv = KvStateArena::Allocate(config, 5, false, FLINT_KV_NVFP4);
+    auto kv = KvStateArena::Allocate(config, 131, false, FLINT_KV_NVFP4);
     const auto& v = kv.view();
     const auto sizes = ComputeKvArenaSizes(config, false, FLINT_KV_NVFP4);
-    auto last = VisitFullKvNvfp4(v.full_kv, 5, v.num_full_visits - 1);
+    auto last = VisitFullKvNvfp4(v.full_kv, 131, v.num_full_visits - 1);
     Require(v.full_kv_format == FLINT_KV_NVFP4 &&
-                v.arena_bytes == sizes.Fixed() + sizes.FullBytes(5) &&
-                last.scale_v + 512 == reinterpret_cast<uint8_t*>(v.kv_conv_state),
+                v.arena_bytes == sizes.Fixed() + sizes.FullBytes(131) &&
+                last.scale_v + 3 * 4096 == reinterpret_cast<uint8_t*>(v.kv_conv_state),
             "NVFP4 allocation and last scale plane");
     VisitPlanEntry visit{.is_full_attention = 1, .kv_slot_idx = uint8_t(v.num_full_visits - 1)};
-    auto prefix = VisitSnapshotRanges(v, visit, 3);
-    auto tail = VisitSnapshotRanges(v, visit, 1, 4);
+    auto prefix = VisitSnapshotRanges(v, visit, 65);
+    auto tail = VisitSnapshotRanges(v, visit, 7, 125);
+    auto empty = VisitSnapshotRanges(v, visit, 0, 65);
     Require(prefix.size() == 6 && tail.size() == 6, "NVFP4 snapshot slice count");
     const std::array planes{last.k, last.v, last.scale_k, last.scale_v};
     const std::array kinds{KvSliceKind::kKey, KvSliceKind::kValue, KvSliceKind::kKeyScale,
                            KvSliceKind::kValueScale};
     for (unsigned i = 0; i < planes.size(); ++i) {
       const size_t stride = i < 2 ? 512 : 64;
+      Require(empty[i].bytes == 0, "empty packed interval");
       Require(prefix[i].offset == size_t(planes[i] - static_cast<uint8_t*>(v.arena_base)) &&
-                  prefix[i].bytes == 3 * stride && prefix[i].kind == kinds[i] &&
+                  prefix[i].bytes == 128 * stride && prefix[i].kind == kinds[i] &&
                   prefix[i].dtype == KvSliceDType::kU8 &&
-                  tail[i].offset == prefix[i].offset + 4 * stride && tail[i].bytes == stride,
+                  tail[i].offset == prefix[i].offset + 64 * stride && tail[i].bytes == 128 * stride,
               "NVFP4 snapshot plane layout");
     }
     for (unsigned i : {4u, 5u})

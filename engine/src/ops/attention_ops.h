@@ -31,7 +31,9 @@ typedef struct {
   const int32_t* d_pos;
   int pos_offset;
 } Nvfp4CacheParams;
-/* scores holds flint_attention_splits(capacity) * tokens * 24 * FLINT_ATTENTION_PARTIAL floats. */
+/* The four packed planes are [time block][KV head][64 tokens][bytes per head].
+ * NVFP4 partial storage uses flint_attention_nvfp4_splits(tokens, capacity) splits.
+ * A single split writes directly to y and accepts a null scores pointer. */
 typedef struct {
   const void *q, *cache_k, *cache_v, *scale_k, *scale_v, *rel, *sink;
   void* y;
@@ -39,11 +41,15 @@ typedef struct {
   int tokens, position, capacity;
   const int32_t* d_pos;
   int pos_offset;
+  int match_batched_reductions;  // Use the verify reduction for diagnostic single-row decode.
 } Nvfp4AttentionParams;
 
 int flint_kv_cache_write_nvfp4(Nvfp4CacheParams p, void* cuda_stream);
+/* Expand a block-aligned plane prefix into token-major BF16 rows. */
 int flint_kv_cache_dequant_nvfp4(const void* cache, const void* scale, void* out_bf16, int tokens,
                                  void* cuda_stream);
+/* Use capacity for a device-supplied position, or position+tokens for fixed prefill. */
+int flint_attention_nvfp4_splits(int tokens, int capacity);
 int flint_attention_forward_nvfp4(Nvfp4AttentionParams p, void* cuda_stream);
 
 /* Split scratch: splits * tokens * 24 * FLINT_ATTENTION_PARTIAL floats.

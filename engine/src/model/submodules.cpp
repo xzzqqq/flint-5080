@@ -73,6 +73,30 @@ void RunExl3Linear(const Gemm& g, ScratchArenaView scratch, const Exl3MatrixView
       flint_wht128_scale_out_split({projected, mat.svh, y, rows, n, FLINT_F32, output}, splits, s));
 }
 namespace {
+int AttentionSplits(const KvStateArenaView& cache, bool full, int rows, int position) {
+  if (full && cache.full_kv_format == FLINT_KV_NVFP4)
+    return flint_attention_nvfp4_splits(
+        rows, rows > 8 && position >= 0 ? position + rows : cache.max_full_seq_len);
+  return flint_attention_splits(full ? cache.max_full_seq_len : cache.swa_window);
+}
+
+// AttentionChunk's nine BF16 buffers stay live across projections. EXL3 and
+// the Flash partials use the same tail, so budget their maximum, not their sum.
+size_t PrefillAttentionBytes(int rows, int splits) {
+  using namespace model;
+  auto aligned = [](size_t bytes) { return (bytes + 255) & ~size_t(255); };
+  auto bf = [&](int width) { return aligned(size_t(rows) * width * sizeof(uint16_t)); };
+  size_t live = 3 * bf(kQDim) + 2 * bf(kKvDim) + bf(kRelProjDim) + bf(kNumQHeads * kRelExtent) +
+                bf(kNumQHeads) + bf(kDynConvProjDim);
+  // For rows > 8 EXL3 uses one split. Q and O have the largest (k+n).
+  size_t projections = aligned(size_t(rows) * kHiddenSize * sizeof(float)) +
+                       aligned(size_t(rows) * kQDim * sizeof(float));
+  size_t partials =
+      splits == 1
+          ? 0
+          : aligned(size_t(splits) * rows * kNumQHeads * FLINT_ATTENTION_PARTIAL * sizeof(float));
+  return live + std::max(projections, partials);
+}
 void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsView& l,
                     const KvStateArenaView& cache, AttentionBatch b, bool full, int chunk_offset) {
   int t = b.tokens;
@@ -87,6 +111,16 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
   auto gated = ws.Take<uint16_t>(size_t(t) * model::kQDim),
        gate = ws.Take<uint16_t>(size_t(t) * model::kQDim);
   auto delta = ws.Take<uint16_t>(t * model::kDynConvProjDim);
+  auto project = [&](const void* input, const void* weight, void* output, int m, int n, int k,
+                     bool transpose) {
+    // Small BF16 prefill projections use the reference eight-row reduction.
+    // Relative logits have 24 GEMM rows per token and can still batch across heads.
+    if (t > 8 && (cache.full_kv_format == FLINT_KV_NVFP4 || m > model::kAttentionChunkTokens))
+      g.Multiply(input, weight, output, m, n, k, FLINT_BF16, FLINT_BF16, transpose);
+    else
+      RunParityRowMatmul(g, ws.rest, input, weight, output, m, n, k, FLINT_BF16, FLINT_BF16,
+                         transpose);
+  };
   RunExl3Linear(g, ws.rest, l.q_proj, b.q, q, t);
   CheckCuda(
       flint_q_norm_clip({q, l.q_l2_clip_scale, q, t, b.position, full, b.d_pos, chunk_offset}, s));
@@ -105,8 +139,8 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
                     FLINT_BF16};
     if (b.kv_trace) conv.trace = b.kv_trace + j * model::kKvDim * (3 + t);
     if (full) {
-      RunParityRowMatmul(g, ws.rest, input, j ? l.v_weight_proj : l.k_weight_proj, delta, t,
-                         model::kDynConvProjDim, model::kHiddenSize, FLINT_BF16, FLINT_BF16, true);
+      project(input, j ? l.v_weight_proj : l.k_weight_proj, delta, t, model::kDynConvProjDim,
+              model::kHiddenSize, true);
       conv.weight = j ? l.v_static_w : l.k_static_w;
       CheckCuda(flint_dynamic_sconv(conv, s));
     } else
@@ -116,15 +150,13 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
   CheckCuda(flint_unweighted_rmsnorm(
       {v, nullptr, v, nullptr, t * model::kNumKvHeads, model::kHeadDim, FLINT_BF16, FLINT_BF16},
       s));
-  RunParityRowMatmul(g, ws.rest, b.q, l.wr_du, rel, t, model::kRelProjDim, model::kHiddenSize,
-                     FLINT_BF16, FLINT_BF16, true);
+  project(b.q, l.wr_du, rel, t, model::kRelProjDim, model::kHiddenSize, true);
   CheckCuda(flint_rel_norm_clip(
       {rel, l.rel_l2_clip_scale, rel, t, b.position, full, b.d_pos, chunk_offset}, s));
-  RunParityRowMatmul(g, ws.rest, rel, l.rel_logits_proj, bias, t * model::kNumQHeads,
-                     model::kRelExtent, model::kRelDim, FLINT_BF16, FLINT_BF16, false);
-  RunParityRowMatmul(g, ws.rest, b.q, l.attn_sink_proj, sink, t, model::kNumQHeads,
-                     model::kHiddenSize, FLINT_BF16, FLINT_BF16, true);
-  int splits = flint_attention_splits(full ? cache.max_full_seq_len : cache.swa_window);
+  project(rel, l.rel_logits_proj, bias, t * model::kNumQHeads, model::kRelExtent, model::kRelDim,
+          false);
+  project(b.q, l.attn_sink_proj, sink, t, model::kNumQHeads, model::kHiddenSize, true);
+  int splits = AttentionSplits(cache, full, t, b.d_pos ? -1 : b.position);
   // Partials are dead before the output projections reuse this workspace.
   ScratchWorkspace attention_ws(ws.rest);
   float* partials = splits == 1 ? nullptr
@@ -136,7 +168,8 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
     CheckCuda(flint_kv_cache_write_nvfp4(
         {k, v, ck, cv, sk, sv, t, b.position, cap, b.d_pos, chunk_offset}, s));
     CheckCuda(flint_attention_forward_nvfp4(
-        {q, ck, cv, sk, sv, bias, sink, gated, partials, t, b.position, cap, b.d_pos, chunk_offset},
+        {q, ck, cv, sk, sv, bias, sink, gated, partials, t, b.position, cap, b.d_pos, chunk_offset,
+         g.match_batched_reductions()},
         s));
   } else {
     auto [ck, cv, cap] = VisitKvCache(cache, b.visit);
@@ -159,9 +192,15 @@ void Attention(const Gemm& g, ScratchArenaView scratch, const LayerWeightsView& 
       b.visit.visit_idx >= cache.num_total_visits ||
       b.visit.kv_slot_idx >= (full ? cache.num_full_visits : cache.num_swa_visits))
     throw std::invalid_argument("invalid attention batch or visit");
-  // Bound relative-logit and activation scratch independently of prompt length.
+  // Match the verify GEMM shapes and attention reduction throughout diagnostic prefill.
+  const int chunk_limit = g.match_batched_reductions() ? 8 : 256;
   for (int row = 0; row < t;) {
-    int count = std::min(model::kAttentionChunkTokens, t - row);
+    int count = std::min(chunk_limit, t - row);
+    while (count > 8 &&
+           PrefillAttentionBytes(
+               count, AttentionSplits(cache, full, count, b.d_pos ? -1 : b.position + row)) >
+               scratch.bytes)
+      count = (count - 1) / 8 * 8;
     size_t offset = size_t(row) * model::kHiddenSize;
     AttentionChunk(
         g, scratch, l, cache,

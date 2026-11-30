@@ -2,6 +2,9 @@
 #include <cuda_fp8.h>
 #include <math_constants.h>
 
+#include <algorithm>
+#include <type_traits>
+
 #include "attention_ops.h"
 #include "row_reduction.cuh"
 
@@ -73,25 +76,31 @@ __device__ float DecodeScale(uint8_t bits) {
   s.__x = bits;
   return float(s);
 }
+// Physical row within a plane: [time block][KV head][token in block].
+__device__ size_t PackedHead(int token, int head) {
+  return (size_t(token / 64) * 8 + head) * 64 + (token % 64);
+}
 __global__ void CacheNvfp4(Nvfp4CacheParams p) {
   int token = blockIdx.x;
   int slot = Position(p.position, p.d_pos, p.pos_offset) + token;
   bool value = blockIdx.y;
   auto* input = static_cast<const __nv_bfloat162*>(value ? p.v : p.k);
-  auto* cache = static_cast<uint8_t*>(value ? p.cache_v : p.cache_k) + size_t(slot) * 512;
-  auto* scales = static_cast<uint8_t*>(value ? p.scale_v : p.scale_k) + size_t(slot) * 64;
+  auto* cache = static_cast<uint8_t*>(value ? p.cache_v : p.cache_k);
+  auto* scales = static_cast<uint8_t*>(value ? p.scale_v : p.scale_k);
   for (int i = threadIdx.x; i < 512; i += blockDim.x) {
     float2 x = __bfloat1622float2(input[size_t(token) * 512 + i]);
     float peak = fmaxf(fabsf(x.x), fabsf(x.y));
 #pragma unroll
     for (int d = 4; d; d /= 2) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d, 8));
     __nv_fp8_e4m3 encoded((peak / 6.f) * 16.f);
-    if ((i % 8) == 0) scales[i / 8] = encoded.__x;
+    size_t row = PackedHead(slot, i / 64);
+    int byte = i % 64;
+    if ((i % 8) == 0) scales[row * 8 + byte / 8] = encoded.__x;
     if (encoded.__x) {
       float inv = 16.f / float(encoded);
-      cache[i] = PackPair(x.x * inv, x.y * inv);
+      cache[row * 64 + byte] = PackPair(x.x * inv, x.y * inv);
     } else {
-      cache[i] = 0;  // Canonical positive zero for all-zero and underflowed blocks.
+      cache[row * 64 + byte] = 0;  // Canonical positive zero for all-zero and underflowed blocks.
     }
   }
 }
@@ -115,7 +124,8 @@ __device__ void LoadNvfp4Head(const void* cache, const void* scales, size_t head
 }
 __global__ void DequantNvfp4(const void* cache, const void* scales, B* out) {
   size_t head = size_t(blockIdx.x) * 8 + threadIdx.x / 32;
-  LoadNvfp4Head(cache, scales, head, threadIdx.x % 32, out + head * 128);
+  LoadNvfp4Head(cache, scales, PackedHead(blockIdx.x, threadIdx.x / 32), threadIdx.x % 32,
+                out + head * 128);
 }
 // One warp owns (query token, Q head) and four consecutive output channels per lane.
 // The CTA stages eight keys of one KV head for all its query warps.
@@ -124,7 +134,7 @@ constexpr int kKeyTile = 8, kQueryTile = 8;
 struct alignas(8) Channels {
   B x[4];
 };
-enum class Mode { Target, Draft, Prewritten, Nvfp4 };
+enum class Mode { Target, Draft, Prewritten };
 
 template <Mode mode, class Params>
 __global__ void Flash(Params p, int first) {
@@ -140,8 +150,7 @@ __global__ void Flash(Params p, int first) {
   int tile_end = base + min(tile + kQueryTile, p.tokens);
   // The draft ring reserves an extra block so new keys cannot overwrite live history.
   int window = draft ? p.capacity - p.tokens : p.capacity;
-  bool sliding = false;
-  if constexpr (mode != Mode::Nvfp4) sliding = p.sliding;
+  bool sliding = p.sliding;
   int tile_begin = sliding ? max(0, base + tile + 1 - window) : (draft ? first : 0);
   // Assign absolute key tiles to splits. Every causal row then reduces its
   // prefix in the same order, including partial and wrapped verify blocks.
@@ -166,24 +175,16 @@ __global__ void Flash(Params p, int first) {
   for (int pass = 0; pass < (prewritten ? 2 : 1); ++pass) {
     for (int key_tile = start; key_tile < end; key_tile += kKeyTile * splits) {
       int count = min(kKeyTile, end - key_tile);
-      if constexpr (mode == Mode::Nvfp4) {
-        for (int j = warp; j < count; j += blockDim.x / 32) {
-          size_t h = size_t(key_tile + j) * 8 + kv_head;
-          LoadNvfp4Head(p.cache_k, p.scale_k, h, lane, keys[j]);
-          LoadNvfp4Head(p.cache_v, p.scale_v, h, lane, values[j]);
-        }
-      } else {
-        for (int i = threadIdx.x; i < count * 16; i += blockDim.x) {
-          int j = i / 16, key = key_tile + j;
-          bool fresh = mode == Mode::Target && key >= base;
-          int slot = fresh ? key - base : key % p.capacity;
-          size_t vec = (size_t(slot) * 8 + kv_head) * 16 + i % 16;
-          reinterpret_cast<uint4*>(keys[j])[i % 16] =
-              static_cast<const uint4*>(fresh ? p.k_new : p.cache_k)[vec];
-          if (!prewritten || pass)
-            reinterpret_cast<uint4*>(values[j])[i % 16] =
-                static_cast<const uint4*>(fresh ? p.v_new : p.cache_v)[vec];
-        }
+      for (int i = threadIdx.x; i < count * 16; i += blockDim.x) {
+        int j = i / 16, key = key_tile + j;
+        bool fresh = mode == Mode::Target && key >= base;
+        int slot = fresh ? key - base : key % p.capacity;
+        size_t vec = (size_t(slot) * 8 + kv_head) * 16 + i % 16;
+        reinterpret_cast<uint4*>(keys[j])[i % 16] =
+            static_cast<const uint4*>(fresh ? p.k_new : p.cache_k)[vec];
+        if (!prewritten || pass)
+          reinterpret_cast<uint4*>(values[j])[i % 16] =
+              static_cast<const uint4*>(fresh ? p.v_new : p.cache_v)[vec];
       }
       __syncthreads();
       if (active) {
@@ -272,6 +273,613 @@ __global__ void Combine(const float* scores, void* y, int tokens, int splits) {
   Put(y, query * 128 + c, sum / denominator);
 }
 
+// Decode partials store a base-two log peak and an unshifted NVFP4 numerator.
+constexpr int kVerifySplits = 42;
+constexpr int kArSplits = 42;
+constexpr int kPrefillSplits = 4;
+constexpr float kNvfp4InvScaleShift = 0.0625f;
+constexpr float kLog2e = 1.4426950408889634f;
+constexpr float kDotScale = 0.08838834764831845f * kNvfp4InvScaleShift * kLog2e;
+
+// Launch dimensions stay fixed during graph replay. Give each active split at least one tile.
+__device__ int ActiveSplits(int length, int limit) { return min(limit, 1 + (length - 1) / 64); }
+
+__host__ __device__ int PrefillLimit(int position, int limit) {
+  return position < 4096 ? 1 : (position < 8192 && limit > 2 ? 2 : limit);
+}
+__device__ int LiveSplits(Nvfp4AttentionParams p, int pos, int limit) {
+  return ActiveSplits(pos + p.tokens, p.tokens > 8 ? PrefillLimit(pos, limit) : limit);
+}
+__device__ unsigned HalfPair(float x, float y) {
+  __half2_raw h = __floats2half2_rn(x, y);
+  return unsigned(h.x) | (unsigned(h.y) << 16);
+}
+__device__ float2 UnpackHalf(unsigned p) {
+  return __half22float2(__half2_raw{uint16_t(p), uint16_t(p >> 16)});
+}
+__device__ unsigned ScalePair(uint8_t scale) {
+  unsigned h;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"(uint16_t(scale * 257u)));
+  return h;
+}
+__device__ unsigned HalfDequant(uint8_t data, unsigned scale) {
+  unsigned h;
+  asm("{ .reg .b8 b, unused; mov.b16 {b, unused}, %1; cvt.rn.f16x2.e2m1x2 %0, b;"
+      " mul.rn.f16x2 %0, %0, %2; }"
+      : "=&r"(h)
+      : "h"(uint16_t(data)), "r"(scale));
+  return h;
+}
+
+__device__ void StoreDecode(Nvfp4AttentionParams p, int splits, int query, int channel, float peak,
+                            float denom, float acc) {
+  if (splits == 1) {
+    Put(p.y, query * 128 + channel, acc * (kNvfp4InvScaleShift / denom));
+  } else {
+    float* dst = p.scores + (blockIdx.z * p.tokens * 24 + query) * FLINT_ATTENTION_PARTIAL;
+    if (!channel) {
+      dst[0] = peak;
+      dst[1] = denom;
+    }
+    dst[2 + channel] = acc;
+  }
+}
+
+__device__ void StorePair(Nvfp4AttentionParams p, int splits, int query, int channel, float peak,
+                          float denom, float2 value) {
+  if (splits == 1) {
+    float scale = kNvfp4InvScaleShift / denom;
+    static_cast<__nv_bfloat162*>(p.y)[query * 64 + channel / 2] =
+        __floats2bfloat162_rn(value.x * scale, value.y * scale);
+  } else {
+    float* dst = p.scores + (blockIdx.z * p.tokens * 24 + query) * FLINT_ATTENTION_PARTIAL;
+    if (!channel) {
+      dst[0] = peak;
+      dst[1] = denom;
+    }
+    *reinterpret_cast<float2*>(dst + 2 + channel) = value;
+  }
+}
+__global__ void CombineNvfp4(Nvfp4AttentionParams p, int limit) {
+  int splits = LiveSplits(p, Position(p.position, p.d_pos, p.pos_offset), limit);
+  if (splits == 1) return;
+  __shared__ float weight[64], factor;
+  int c = threadIdx.x, query = blockIdx.x;
+  const int stride = p.tokens * 24 * FLINT_ATTENTION_PARTIAL;
+  const float* part = p.scores + query * FLINT_ATTENTION_PARTIAL;
+  if (c < 32) {
+    float peak = c < splits ? part[c * stride] : -CUDART_INF_F;
+    float upper = c + 32 < splits ? part[(c + 32) * stride] : -CUDART_INF_F;
+    float largest = fmaxf(peak, upper);
+#pragma unroll
+    for (int d = 16; d; d /= 2) largest = fmaxf(largest, __shfl_xor_sync(~0u, largest, d));
+    weight[c] = exp2f(peak - largest);
+    float sum = c < splits ? part[c * stride + 1] * weight[c] : 0.f;
+    if (c + 32 < splits) {
+      weight[c + 32] = exp2f(upper - largest);
+      sum = fmaf(part[(c + 32) * stride + 1], weight[c + 32], sum);
+    }
+#pragma unroll
+    for (int d = 16; d; d /= 2) sum += __shfl_down_sync(~0u, sum, d);
+    if (!c) factor = kNvfp4InvScaleShift / sum;
+  }
+  __syncthreads();
+  float sum = 0;
+  for (int s = 0; s < splits; ++s) sum = fmaf(weight[s], part[s * stride + 2 + c], sum);
+  Put(p.y, query * 128 + c, sum * factor);
+}
+
+// Permute 16-byte vectors within their original 64-byte row. This preserves
+// the contiguous 128-byte copy transaction while eight MMA rows address
+// distinct shared-memory bank quartets for the same channel block.
+struct alignas(16) PackedRows {
+  uint8_t data[64][64];
+  __device__ static int column(int row, int byte) { return byte ^ ((row / 2 % 4) * 16); }
+  __device__ uint8_t* at(int row, int byte) { return &data[row][column(row, byte)]; }
+  __device__ const uint8_t* at(int row, int byte) const { return &data[row][column(row, byte)]; }
+};
+struct alignas(16) PackedTile {
+  PackedRows k, v;
+  uint8_t sk[64][8], sv[64][8];
+};
+__device__ void CopyAsync(void* dst, const void* src, int valid) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(
+                   uint32_t(__cvta_generic_to_shared(dst))),
+               "l"(src), "r"(valid)
+               : "memory");
+}
+template <int threads>
+__device__ void StageTile(PackedTile& tile, Nvfp4AttentionParams p, int start, int length) {
+  int tid = threadIdx.x;
+  size_t base = PackedHead(start, blockIdx.x);
+#pragma unroll
+  for (int i = tid; i < 256; i += threads) {
+    int row = i / 4, byte = (i % 4) * 16;
+    size_t src = (base + row) * 64 + byte;
+    int valid = start + row < length ? 16 : 0;
+    CopyAsync(tile.k.at(row, byte), static_cast<const uint8_t*>(p.cache_k) + src, valid);
+    CopyAsync(tile.v.at(row, byte), static_cast<const uint8_t*>(p.cache_v) + src, valid);
+  }
+  if (tid < 64) {
+    int row = (tid % 32) * 2;
+    int valid = min(2, max(0, length - start - row)) * 8;
+    auto* src = static_cast<const uint8_t*>(tid < 32 ? p.scale_k : p.scale_v);
+    CopyAsync(tid < 32 ? tile.sk[row] : tile.sv[row], src + (base + row) * 8, valid);
+  }
+  asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+// A warp reads four consecutive channels per lane and reuses each K/V pair for three heads.
+__global__ void Nvfp4DecodeT1(Nvfp4AttentionParams p) {
+  constexpr int warps = 8;
+  __shared__ union {
+    PackedTile tile[2];
+    struct {
+      float value[warps][3][128];
+      float peak[warps][3], denom[warps][3];
+    } part;
+  } shared;
+  auto& part = shared.part;
+  int pos = Position(p.position, p.d_pos, p.pos_offset);
+  int splits = ActiveSplits(pos + 1, gridDim.z), split = blockIdx.z;
+  if (split >= splits) return;
+  int warp = threadIdx.x / 32, lane = threadIdx.x % 32, head = blockIdx.x;
+  float q[3][4], acc[3][4]{}, peak[3], denom[3];
+#pragma unroll
+  for (int h = 0; h < 3; ++h) {
+    int query = head * 3 + h;
+    peak[h] = !warp && !split ? Get(p.sink, query) * kLog2e : -CUDART_INF_F;
+    denom[h] = !warp && !split ? 1.f : 0.f;
+    // A lane owns four adjacent BF16 channels. One vector load fills the
+    // sector instead of issuing four strided scalar loads for the same head.
+    uint2 packed = *(static_cast<const uint2*>(p.q) + query * 32 + lane);
+    q[h][0] = __uint_as_float(packed.x << 16);
+    q[h][1] = __uint_as_float(packed.x & 0xffff0000u);
+    q[h][2] = __uint_as_float(packed.y << 16);
+    q[h][3] = __uint_as_float(packed.y & 0xffff0000u);
+  }
+  auto load = [&](const PackedRows& data, const uint8_t scales[64][8], int row, float (&out)[4]) {
+    unsigned word = *reinterpret_cast<const uint16_t*>(data.at(row, lane * 2));
+    unsigned scale = ScalePair(scales[row][lane / 4]);
+    float2 a = UnpackHalf(HalfDequant(word, scale)), b = UnpackHalf(HalfDequant(word >> 8, scale));
+    out[0] = a.x;
+    out[1] = a.y;
+    out[2] = b.x;
+    out[3] = b.y;
+  };
+  int start = split * 64, stride = splits * 64, stage = 0;
+  StageTile<256>(shared.tile[0], p, start, pos + 1);
+  auto attend = [&](auto near, int stop) {
+    for (; start < stop; start += stride, stage ^= 1) {
+      if (start + stride <= pos)
+        StageTile<256>(shared.tile[stage ^ 1], p, start + stride, pos + 1);
+      else
+        asm volatile("cp.async.commit_group;" ::: "memory");
+      asm volatile("cp.async.wait_group 1;" ::: "memory");
+      __syncthreads();
+      const PackedTile& t = shared.tile[stage];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        int row = j * 8 + warp, key = start + row;
+        if constexpr (decltype(near)::value) {
+          if (key > pos) break;
+        }
+        float k[4], v[4];
+        load(t.k, t.sk, row, k);
+        load(t.v, t.sv, row, v);
+#pragma unroll
+        for (int h = 0; h < 3; ++h) {
+          float dot = 0;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) dot = fmaf(q[h][i], k[i], dot);
+#pragma unroll
+          for (int d = 16; d; d /= 2) dot += __shfl_xor_sync(~0u, dot, d);
+          float score = dot * kDotScale;
+          if constexpr (decltype(near)::value)
+            if (pos - key < 1024) score += Get(p.rel, (head * 3 + h) * 1024 + pos - key) * kLog2e;
+          float next = fmaxf(peak[h], score), old = exp2f(peak[h] - next), w = exp2f(score - next);
+          denom[h] = fmaf(denom[h], old, w);
+          peak[h] = next;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) acc[h][i] = fmaf(w, v[i], acc[h][i] * old);
+        }
+      }
+      __syncthreads();
+    }
+  };
+  attend(std::false_type{}, pos - 1023 - 63);
+  attend(std::true_type{}, pos + 1);
+#pragma unroll
+  for (int h = 0; h < 3; ++h) {
+    if (!lane) {
+      part.peak[warp][h] = peak[h];
+      part.denom[warp][h] = denom[h];
+    }
+    reinterpret_cast<float4*>(part.value[warp][h])[lane] =
+        make_float4(acc[h][0], acc[h][1], acc[h][2], acc[h][3]);
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < 3 * 128; i += blockDim.x) {
+    int h = i / 128, c = i % 128;
+    float largest = part.peak[0][h], sum = 0, value = 0;
+#pragma unroll
+    for (int w = 1; w < warps; ++w) largest = fmaxf(largest, part.peak[w][h]);
+#pragma unroll
+    for (int w = 0; w < warps; ++w) {
+      float f = exp2f(part.peak[w][h] - largest);
+      sum = fmaf(f, part.denom[w][h], sum);
+      value = fmaf(f, part.value[w][h][c], value);
+    }
+    StoreDecode(p, splits, head * 3 + h, c, largest, sum, value);
+  }
+}
+
+struct FragA {
+  unsigned x[4];
+};
+struct FragB {
+  unsigned x[2];
+};
+struct FragC {
+  float x[4];
+};
+
+__device__ void Mma(FragC& c, FragA a, FragB b) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"
+      " {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+      : "+f"(c.x[0]), "+f"(c.x[1]), "+f"(c.x[2]), "+f"(c.x[3])
+      : "r"(a.x[0]), "r"(a.x[1]), "r"(a.x[2]), "r"(a.x[3]), "r"(b.x[0]), "r"(b.x[1]));
+}
+__device__ void MmaHalf(unsigned (&c)[2], FragA a, FragB b) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16"
+      " {%0,%1},{%2,%3,%4,%5},{%6,%7},{%0,%1};"
+      : "+r"(c[0]), "+r"(c[1])
+      : "r"(a.x[0]), "r"(a.x[1]), "r"(a.x[2]), "r"(a.x[3]), "r"(b.x[0]), "r"(b.x[1]));
+}
+__device__ int QueryIndex(int row) { return row / 3 * 24 + blockIdx.x * 3 + row % 3; }
+
+__device__ FragB KeyFragment(const PackedTile& t, int row, int k, int pair) {
+  uint2 packed = *reinterpret_cast<const uint2*>(t.k.at(row, k * 8));
+  unsigned scale = ScalePair(t.sk[row][k]);
+  return {{HalfDequant(packed.x >> (8 * pair), scale), HalfDequant(packed.y >> (8 * pair), scale)}};
+}
+struct ValuePanels {
+  FragB low, high;
+};
+// Transpose a 2x2 patch of half values between adjacent column groups. Each
+// lane contributes both decoded channels and takes its other key from its peer.
+__device__ unsigned TransposeValues(unsigned h, int odd) {
+  unsigned other = __shfl_xor_sync(~0u, h, 4);
+  return odd ? __byte_perm(other, h, 0x7632) : __byte_perm(h, other, 0x5410);
+}
+__device__ ValuePanels LoadValuePanels(const PackedTile& tile, int key, int block, int group) {
+  ValuePanels panels;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    int row = key + 8 * i + (group & 1), byte = 8 * block;
+    unsigned scale = ScalePair(tile.sv[row][block]);
+    unsigned lo = HalfDequant(*tile.v.at(row, byte + group / 2), scale);
+    unsigned hi = HalfDequant(*tile.v.at(row, byte + group / 2 + 4), scale);
+    panels.low.x[i] = TransposeValues(lo, group & 1);
+    panels.high.x[i] = TransposeValues(hi, group & 1);
+  }
+  return panels;
+}
+template <int parts>
+__device__ void AccumulatePV(FragC (&acc)[16], const FragA (&prob)[parts], const PackedTile& tile,
+                             int first, int pair, int group, const float (&old)[2]) {
+#pragma unroll
+  for (int block = 0; block < 8; ++block) {
+    unsigned low[2]{}, high[2]{};
+#pragma unroll
+    for (int k = 0; k < parts; ++k) {
+      ValuePanels b = LoadValuePanels(tile, first + k * 16 + pair * 2, block, group);
+      MmaHalf(low, prob[k], b.low);
+      MmaHalf(high, prob[k], b.high);
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      float2 a = UnpackHalf(low[r]), b = UnpackHalf(high[r]);
+      auto* l = acc[block * 2].x + 2 * r;
+      auto* h = acc[block * 2 + 1].x + 2 * r;
+      l[0] = fmaf(l[0], old[r], 4.f * a.x);
+      l[1] = fmaf(l[1], old[r], 4.f * a.y);
+      h[0] = fmaf(h[0], old[r], 4.f * b.x);
+      h[1] = fmaf(h[1], old[r], 4.f * b.y);
+    }
+  }
+}
+__device__ FragA MakeQueryFragment(Nvfp4AttentionParams p, int row, int pair, int k) {
+  FragA a;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    int r = row + (i % 2) * 8, c = k * 16 + (i / 2) * 8 + pair * 2, at = QueryIndex(r) * 128 + c;
+    float2 values = r < p.tokens * 3
+                        ? __bfloat1622float2(static_cast<const __nv_bfloat162*>(p.q)[at / 2])
+                        : make_float2(0.f, 0.f);
+    a.x[i] = HalfPair(values.x, values.y);
+  }
+  return a;
+}
+template <int lanes>
+__device__ void StageQueries(uint4 (&dst)[8][lanes], Nvfp4AttentionParams p, int row, int pair,
+                             int lane) {
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    FragA a = MakeQueryFragment(p, row, pair, k);
+    dst[k][lane] = make_uint4(a.x[0], a.x[1], a.x[2], a.x[3]);
+  }
+}
+__device__ FragA QueryFragment(const uint4& src) {
+  FragA a;
+  asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(a.x[0]), "=r"(a.x[1]), "=r"(a.x[2]), "=r"(a.x[3])
+               : "r"(uint32_t(__cvta_generic_to_shared(&src))));
+  return a;
+}
+// Warp (q, k) owns 16 GQA rows and 32 keys. In an m16n8 accumulator each
+// quad holds two rows eight apart, with a pair of adjacent columns per lane.
+// These same score registers supply the A fragments of the two PV products.
+__global__ __maxnreg__(112) void Nvfp4DecodeMma(Nvfp4AttentionParams p) {
+  // Once both stages drain, reuse their storage to merge the second key half.
+  __shared__ union {
+    PackedTile stage[2];
+    struct {
+      float2 value[16][2][64];
+      float peak[32], denom[32];
+    } merge;
+  } sm;
+  int base = Position(p.position, p.d_pos, p.pos_offset), length = base + p.tokens;
+  int splits = ActiveSplits(length, gridDim.z), split = blockIdx.z;
+  if (split >= splits) return;
+  int warp = threadIdx.x / 32, lane = threadIdx.x % 32, group = lane / 4, pair = lane % 4;
+  int row = (warp % 2) * 16 + group, half = warp / 2;
+  // Three 8-row panels hold the 24 real rows. The fourth panel of the MMA
+  // shape never contributes to output; reusing panel one there costs no storage.
+  __shared__ uint2 qpanel[8][3][32];
+  if (warp < 3) {
+    int qr = warp * 8 + group, query = QueryIndex(qr);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      uint2 q{};
+      if (qr < p.tokens * 3) {
+        const auto* input = static_cast<const __nv_bfloat162*>(p.q) + query * 64 + k * 8 + pair;
+        float2 a = __bfloat1622float2(input[0]), b = __bfloat1622float2(input[4]);
+        q = make_uint2(HalfPair(a.x, a.y), HalfPair(b.x, b.y));
+      }
+      qpanel[k][warp][lane] = q;
+    }
+  }
+  float peak[2], denom[2];
+  FragC acc[16]{};
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    bool sink = !split && !half && row + r * 8 < p.tokens * 3;
+    peak[r] = sink ? Get(p.sink, QueryIndex(row + r * 8)) * kLog2e : -CUDART_INF_F;
+    denom[r] = sink ? 1.f : 0.f;
+  }
+  int start = split * 64, stride = splits * 64, stage = 0;
+  StageTile<128>(sm.stage[0], p, start, length);
+  auto tiles = [&](auto near, int end) {
+    for (; start < end; start += stride, stage ^= 1) {
+      // An empty commit for the final iteration preserves the wait_group 1 invariant.
+      if (start + stride < length)
+        StageTile<128>(sm.stage[stage ^ 1], p, start + stride, length);
+      else
+        asm volatile("cp.async.commit_group;" ::: "memory");
+      asm volatile("cp.async.wait_group 1;" ::: "memory");
+      __syncthreads();
+      auto& t = sm.stage[stage];
+      FragC scores[4]{};
+#pragma unroll 1
+      for (int k = 0; k < 8; ++k) {
+        uint2 a = qpanel[k][2 * (warp % 2)][lane], b = qpanel[k][1][lane];
+        FragA q{{a.x, b.x, a.y, b.y}};
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+          int key = half * 32 + n * 8 + group;
+          FragB b = KeyFragment(t, key, k, pair);
+          Mma(scores[n], q, b);
+        }
+      }
+      float old[2];
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        int qr = row + r * 8;
+        float next = peak[r];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+#pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            float& s = scores[n].x[2 * r + j];
+            s *= kDotScale;
+            if constexpr (decltype(near)::value) {
+              int key = start + half * 32 + n * 8 + pair * 2 + j;
+              int dist = base + qr / 3 - key;
+              if (dist < 0 || qr >= p.tokens * 3)
+                s = -CUDART_INF_F;
+              else if (dist < 1024)
+                s += Get(p.rel, QueryIndex(qr) * 1024 + dist) * kLog2e;
+            }
+            next = fmaxf(next, s);
+          }
+        }
+        next = fmaxf(next, __shfl_xor_sync(~0u, next, 1));
+        next = fmaxf(next, __shfl_xor_sync(~0u, next, 2));
+        // An entirely masked half has zero mass, including in a partial final tile.
+        float safe = next == -CUDART_INF_F ? 0.f : next;
+        old[r] = exp2f(peak[r] - safe);
+        peak[r] = next;
+        float sum = 0;
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+#pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            float& w = scores[n].x[2 * r + j];
+            w = exp2f(w - safe);
+            sum += w;
+          }
+        }
+        sum += __shfl_xor_sync(~0u, sum, 1);
+        sum += __shfl_xor_sync(~0u, sum, 2);
+        denom[r] = fmaf(denom[r], old[r], sum);
+      }
+      FragA prob[2];
+#pragma unroll
+      for (int k = 0; k < 2; ++k)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const auto* v = scores[k * 2 + i / 2].x + 2 * (i % 2);
+          prob[k].x[i] = HalfPair(0.25f * v[0], 0.25f * v[1]);
+        }
+      AccumulatePV(acc, prob, t, half * 32, pair, group, old);
+      __syncthreads();
+    }
+  };
+  tiles(std::false_type{}, base - 1023 - 63);
+  tiles(std::true_type{}, length);
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    int qr = row + r * 8;
+    if (half) {
+      if (!pair) {
+        sm.merge.peak[qr] = peak[r];
+        sm.merge.denom[qr] = denom[r];
+      }
+#pragma unroll
+      for (int n = 0; n < 16; ++n)
+        sm.merge.value[n][r][threadIdx.x % 64] = make_float2(acc[n].x[r * 2], acc[n].x[r * 2 + 1]);
+    }
+  }
+  __syncthreads();
+  if (half) return;
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    int qr = row + r * 8;
+    if (qr >= p.tokens * 3) continue;
+    float other_peak = sm.merge.peak[qr];
+    float largest = fmaxf(peak[r], other_peak);
+    float safe = largest == -CUDART_INF_F ? 0.f : largest;
+    float a = exp2f(peak[r] - safe), b = exp2f(other_peak - safe);
+    float sum = denom[r] * a + sm.merge.denom[qr] * b;
+#pragma unroll
+    for (int n = 0; n < 16; ++n) {
+      float2 other = sm.merge.value[n][r][threadIdx.x];
+      float2 value =
+          make_float2(acc[n].x[2 * r] * a + other.x * b, acc[n].x[2 * r + 1] * a + other.y * b);
+      StorePair(p, splits, QueryIndex(qr), n * 8 + pair * 2, largest, sum, value);
+    }
+  }
+}
+
+// One warp owns sixteen GQA rows for the entire reduction. The CTA double-buffers packed
+// K/V. Each lane owns four FP32 output channels per eight-channel panel.
+__global__ __maxnreg__(144) void Nvfp4PrefillMma(Nvfp4AttentionParams p) {
+  __shared__ PackedTile tiles[2];
+  int base = Position(p.position, p.d_pos, p.pos_offset);
+  int splits = LiveSplits(p, base, gridDim.z), split = blockIdx.z;
+  if (split >= splits) return;
+  int first = blockIdx.y * 64, lane = threadIdx.x % 32, group = lane / 4, pair = lane % 4;
+  int row = first + (threadIdx.x / 32) * 16 + group;
+  int end = base + min(p.tokens, (first + 63) / 3 + 1);
+  __shared__ uint4 queries[8][128];
+  StageQueries(queries, p, row, pair, threadIdx.x);
+  int query[2];
+  // Keep the persistent peak and denominator per query row in shared memory.
+  // Only the four lanes of that row use them; reductions stay within their warp.
+  __shared__ volatile float state[2][64];
+  auto peak = state[0] + (row - first);
+  auto denom = state[1] + (row - first);
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    int qr = row + 8 * r;
+    query[r] = qr < p.tokens * 3 ? QueryIndex(qr) : -1;
+    bool sink = !split && query[r] >= 0;
+    if (!pair) peak[8 * r] = sink ? Get(p.sink, query[r]) * kLog2e : -CUDART_INF_F;
+    if (!pair) denom[8 * r] = sink ? 1.f : 0.f;
+  }
+  __syncwarp();
+  FragC acc[16]{};
+  int start = 64 * split, stride = 64 * splits, stage = 0;
+  if (start < end) StageTile<128>(tiles[0], p, start, end);
+  auto attend = [&](auto near, int stop) {
+    for (; start < stop; start += stride, stage ^= 1) {
+      if (start + stride < end)
+        StageTile<128>(tiles[stage ^ 1], p, start + stride, end);
+      else
+        asm volatile("cp.async.commit_group;" ::: "memory");
+      asm volatile("cp.async.wait_group 1;" ::: "memory");
+      __syncthreads();
+      const auto& t = tiles[stage];
+      FragC scores[8]{};
+#pragma unroll 1
+      for (int k = 0; k < 8; ++k) {
+        FragA q = QueryFragment(queries[k][threadIdx.x]);
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+          int key = n * 8 + group;
+          FragB b = KeyFragment(t, key, k, pair);
+          Mma(scores[n], q, b);
+        }
+      }
+      FragA prob[4];
+      float old[2];
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        float next = peak[8 * r];
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+#pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            float& s = scores[n].x[2 * r + j];
+            s *= kDotScale;
+            if constexpr (decltype(near)::value) {
+              int dist = base + (row + 8 * r) / 3 - (start + n * 8 + pair * 2 + j);
+              if (dist < 0 || query[r] < 0)
+                s = -CUDART_INF_F;
+              else if (dist < 1024)
+                s += Get(p.rel, query[r] * 1024 + dist) * kLog2e;
+            }
+            next = fmaxf(next, s);
+          }
+        }
+        next = fmaxf(next, __shfl_xor_sync(~0u, next, 1));
+        next = fmaxf(next, __shfl_xor_sync(~0u, next, 2));
+        float safe = next == -CUDART_INF_F ? 0.f : next;
+        old[r] = exp2f(peak[8 * r] - safe);
+        __syncwarp();
+        if (!pair) peak[8 * r] = next;
+        float sum = 0.f;
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+          float a = exp2f(scores[n].x[2 * r] - safe), b = exp2f(scores[n].x[2 * r + 1] - safe);
+          sum += a + b;
+          // 64 * max(E2M1) * max(E4M3) exceeds FP16. A power-of-two
+          // factor keeps even the worst-case inner-tile PV sum finite.
+          prob[n / 2].x[2 * (n % 2) + r] = HalfPair(0.25f * a, 0.25f * b);
+        }
+        sum += __shfl_xor_sync(~0u, sum, 1);
+        sum += __shfl_xor_sync(~0u, sum, 2);
+        if (!pair) denom[8 * r] = fmaf(denom[8 * r], old[r], sum);
+      }
+      AccumulatePV(acc, prob, t, 0, pair, group, old);
+      __syncthreads();
+    }
+  };
+  attend(std::false_type{}, base + first / 3 - 1023 - 63);
+  attend(std::true_type{}, end);
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    if (query[r] < 0) continue;
+#pragma unroll
+    for (int n = 0; n < 16; ++n)
+      StorePair(p, splits, query[r], n * 8 + pair * 2, peak[8 * r], denom[8 * r],
+                make_float2(acc[n].x[2 * r], acc[n].x[2 * r + 1]));
+  }
+}
+
 template <Mode mode, class Params>
 int LaunchFlash(Params p, int first, int splits, void* stream) {
   if (splits < 1 || splits > kMaxSplits) return cudaErrorInvalidValue;
@@ -339,10 +947,30 @@ int flint_kv_cache_dequant_nvfp4(const void* cache, const void* scale, void* out
                                                                  static_cast<B*>(out_bf16));
   return cudaGetLastError();
 }
+int flint_attention_nvfp4_splits(int tokens, int capacity) {
+  int tiles = 1 + (capacity - 1) / 64;
+  if (tokens <= 8) return std::min(tiles, tokens == 1 ? kArSplits : kVerifySplits);
+  int qtiles = (3 * tokens + 63) / 64;
+  int limit = qtiles >= 6 ? kPrefillSplits
+                          : std::max(kPrefillSplits, std::min(8, (11 + qtiles - 1) / qtiles));
+  return std::min(tiles, PrefillLimit(capacity - tokens, limit));
+}
 int flint_attention_forward_nvfp4(Nvfp4AttentionParams p, void* s) {
   if (!p.q || !p.cache_k || !p.cache_v || !p.scale_k || !p.scale_v || !p.rel || !p.sink || !p.y ||
-      !p.scores || p.tokens < 1 || p.capacity < 1 || p.position < 0 ||
-      p.position > p.capacity - p.tokens)
+      p.tokens < 1 || p.capacity < 1 || p.position < 0 || p.position > p.capacity - p.tokens)
     return cudaErrorInvalidValue;
-  return LaunchFlash<Mode::Nvfp4>(p, 0, flint_attention_splits(p.capacity), s);
+  int bound = p.tokens > 8 && !p.d_pos ? p.position + p.tokens : p.capacity;
+  int splits = flint_attention_nvfp4_splits(p.tokens, bound);
+  if (splits > 1 && !p.scores) return cudaErrorInvalidValue;
+  auto stream = static_cast<cudaStream_t>(s);
+  if (p.tokens > 8)
+    Nvfp4PrefillMma<<<dim3(8, (3 * p.tokens + 63) / 64, splits), 128, 0, stream>>>(p);
+  else if (p.tokens == 1 && !p.match_batched_reductions)
+    Nvfp4DecodeT1<<<dim3(8, 1, splits), 256, 0, stream>>>(p);
+  else
+    Nvfp4DecodeMma<<<dim3(8, 1, splits), 128, 0, stream>>>(p);
+  auto status = cudaGetLastError();
+  if (status || splits == 1) return status;
+  CombineNvfp4<<<24 * p.tokens, 128, 0, stream>>>(p, splits);
+  return cudaGetLastError();
 }

@@ -34,9 +34,9 @@
 
 Text weights 按组件拆分为：`moe_experts` **9.30 GiB**（80.4%，有效 `3.266 bpw`）、`embed` **883.4 MiB**、`unembed` **883.4 MiB**、`attention` **492.4 MiB**、`loop_aux/router/norms` **69.1 MiB**；独立 drafter weights 占 **944.11 MiB**（`model-vision.safetensors` 607.0 MiB 当前跳过）。
 
-生产默认配置（DFlash 2、NVFP4 Full KV、BF16 SWA KV、450 MiB scratch、0 个 GPU snapshot、512 MiB reserve）在 RTX 5080（板卡 16,303 MiB，CUDA 进程可见 15,840.06 MiB）上实测 `max_context = 181,596`、启动空闲 VRAM **491.88 MiB**；超过 128K（131,072 tokens）仍有 50,524 tokens（约 **444 MiB**）余量。[NVFP4 rollout](findings/2026-11-28-nvfp4-full-kv.md)
+生产默认配置（DFlash 2、NVFP4 Full KV、BF16 SWA KV、450 MiB scratch、0 个 GPU snapshot、512 MiB reserve）在 RTX 5080（板卡 16,303 MiB，CUDA 进程可见 15,840.06 MiB）上实测 `max_context = 181,568`、启动空闲 VRAM **491.88 MiB**；超过 128K（131,072 tokens）仍有 50,496 tokens（约 **444 MiB**）余量。[NVFP4 rollout](findings/2026-11-28-nvfp4-full-kv.md) · [NVFP4 attention opt](findings/2026-11-30-nvfp4-full-attention-opt.md)
 
-NVFP4 Full KV 沿 `head_dim` 每 16 elements 分块，存 FP4 E2M1 packed pairs 与 1 B FP8 E4M3 scale（`scale_shift = 16`，`0.5625 B/element`），每 visit 分离存放 token-major、256 B 对齐的 K/V data 与 scale 平面。
+NVFP4 Full KV 沿 `head_dim` 每 16 elements 分块，存 FP4 E2M1 packed pairs 与 1 B FP8 E4M3 scale（`scale_shift = 16`，`0.5625 B/element`），每 visit 分离存放 block-major（`BLOCK_T = 64`，`[blocks][8 kv_heads][64][64 B / 8 B]`）、256 B 对齐的 K/V data 与 scale 平面，保持单段连续 prefix。
 
 | DFlash 2 KV 分项 | 生产 NVFP4（0 snapshot） | BF16 对照（0 snapshot） |
 |---|---:|---:|
@@ -45,7 +45,7 @@ NVFP4 Full KV 沿 `head_dim` 每 16 elements 分块，存 FP4 E2M1 packed pairs 
 | Fixed state 合计（亦即单个可选 GPU snapshot 大小） | 203.81 MiB | 203.81 MiB |
 | Target 8 个 Full visit 增量 | 9 KiB/token | 32 KiB/token |
 | 128K tokens Full KV / 含 Fixed state 总量 | 1,152 / 1,355.81 MiB | 4,096 / 4,299.81 MiB |
-| 512 MiB reserve 下实测 `max_context` | **181,596** | 51,074 |
+| 512 MiB reserve 下实测 `max_context` | **181,568** | 51,074 |
 
 Forge 有独立的内存布局（默认 NVFP4 Full KV）。RTX 5080 双模型启动时 weights Arena 为 **13,418,483,200 B**，自动分配 **173,619 tokens**，对应 KV **1,813,786,624 B**、scratch 450 MiB、I/O **69.11 MiB**，warmup 后剩余 **464,388,096 B**（442.88 MiB）。
 

@@ -9,6 +9,7 @@
 #include "common/cuda_check.h"
 #include "loader/model_constants.h"
 namespace flint {
+inline constexpr int kNvfp4BlockTokens = 64;
 inline constexpr int kNvfp4BlockSize = 16;
 inline constexpr float kNvfp4ScaleShift = 16.0f;
 inline constexpr float kNvfp4InvScaleShift = 0.0625f;
@@ -16,7 +17,8 @@ inline constexpr size_t kNvfp4DataBytesPerToken = model::kKvDim / 2;
 inline constexpr size_t kNvfp4ScaleBytesPerToken = model::kKvDim / kNvfp4BlockSize;
 
 inline constexpr size_t Nvfp4PlaneBytes(uint32_t capacity, size_t bytes_per_token) {
-  return (capacity * bytes_per_token + 255) & ~size_t(255);
+  size_t blocks = (size_t(capacity) + kNvfp4BlockTokens - 1) / kNvfp4BlockTokens;
+  return blocks * kNvfp4BlockTokens * bytes_per_token;
 }
 inline constexpr size_t Nvfp4FullVisitBytes(uint32_t capacity) {
   return 2 * (Nvfp4PlaneBytes(capacity, kNvfp4DataBytesPerToken) +
@@ -26,8 +28,10 @@ struct KvArenaSizes {
   size_t swa, per_token, kv_conv, sublayer_conv, draft_swa;
   FlintKvFormat full_kv_format = FLINT_KV_BF16;
   size_t FullBytes(uint32_t tokens) const {
-    return full_kv_format == FLINT_KV_NVFP4 ? model::kNumFullVisits * Nvfp4FullVisitBytes(tokens)
-                                            : tokens * per_token;
+    size_t packed = model::kNumFullVisits * Nvfp4FullVisitBytes(tokens);
+    // BF16 arenas may also back an NVFP4 view during teacher forcing. For
+    // fewer than 18 tokens one padded NVFP4 block is the larger allocation.
+    return full_kv_format == FLINT_KV_NVFP4 ? packed : std::max(packed, tokens * per_token);
   }
   size_t Fixed() const { return swa + kv_conv + sublayer_conv + draft_swa; }
 };
@@ -142,9 +146,16 @@ inline std::vector<KvByteRange> VisitSnapshotRanges(const KvStateArenaView& kv,
         static_cast<const std::byte*>(p) - static_cast<const std::byte*>(kv.arena_base);
     ranges.push_back({size_t(offset), bytes, kind, dtype});
   };
+  if (first_row > capacity) throw std::out_of_range("KV snapshot start");
+  size_t first = first_row, end = first_row + std::min(live_tokens, capacity - first_row);
+  if (packed) {
+    // A partial token interval covers all eight heads of its boundary blocks.
+    first = first_row / kNvfp4BlockTokens * kNvfp4BlockTokens;
+    end = end == first_row ? first
+                           : (end + kNvfp4BlockTokens - 1) / kNvfp4BlockTokens * kNvfp4BlockTokens;
+  }
   auto plane = [&](const void* p, size_t stride, KvSliceKind kind, KvSliceDType dtype) {
-    add(static_cast<const std::byte*>(p) + first_row * stride,
-        std::min(live_tokens, capacity - first_row) * stride, kind, dtype);
+    add(static_cast<const std::byte*>(p) + first * stride, (end - first) * stride, kind, dtype);
   };
   if (packed) {
     auto cache = VisitFullKvNvfp4(kv.full_kv, kv.max_full_seq_len, visit.kv_slot_idx);
