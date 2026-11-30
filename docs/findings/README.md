@@ -3,6 +3,7 @@
 Dated, evidence-backed notes from RTX 5080 experiments, numerical error analyses,
 and rejected dead ends. Naming convention: `YYYY-MM-DD-<short-topic>.md`.
 
+- [2026-11-30 · Decode profiling baseline & optimization roadmap](2026-11-30-decode-profiling-and-roadmap.md) — Full `L=27` & `L=55K` DFlash 2 (`T=8`) and AR (`T=1`) `nsys` stage/kernel attribution vs 960 GB/s SOL, bottleneck root causes (EXL3 SIMT, `rel_logits_proj` 1,152 launches, BF16 SWA SIMT, long-tail ops), and phased roadmap to ≥ 70% SOL.
 - [2026-11-30 · NVFP4 Full Attention optimization](2026-11-30-nvfp4-full-attention-opt.md) — `sm_120a` Tensor Core decode/prefill kernels (Scheme B), `BLOCK_T=64` block-major KV layout, Scheme C native FP4 MMA (`m16n8k64`) gain-vs-KLD experiment, and 128K/agent HTTP acceptance.
 - [2026-11-28 · NVFP4 Target Full KV rollout](2026-11-28-nvfp4-full-kv.md) — 128K NVFP4 Full KV layout, 4-tier numerical verification (op/kernel alignment, long-context KLD, DFlash 2/canary regression, 128K retrieval), and VRAM ledger.
 - [2026-11-28 · Verify width study](2026-11-28-verify-width-study.md) — width 4/6/8 HTTP and Forge measurements, the width-8 default decision, and final matched acceptance.
