@@ -114,7 +114,6 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
   auto project = [&](const void* input, const void* weight, void* output, int m, int n, int k,
                      bool transpose) {
     // Small BF16 prefill projections use the reference eight-row reduction.
-    // Relative logits have 24 GEMM rows per token and can still batch across heads.
     if (t > 8 && (cache.full_kv_format == FLINT_KV_NVFP4 || m > model::kAttentionChunkTokens))
       g.Multiply(input, weight, output, m, n, k, FLINT_BF16, FLINT_BF16, transpose);
     else
@@ -153,8 +152,13 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
   project(b.q, l.wr_du, rel, t, model::kRelProjDim, model::kHiddenSize, true);
   CheckCuda(flint_rel_norm_clip(
       {rel, l.rel_l2_clip_scale, rel, t, b.position, full, b.d_pos, chunk_offset}, s));
-  project(rel, l.rel_logits_proj, bias, t * model::kNumQHeads, model::kRelExtent, model::kRelDim,
-          false);
+  // All (token, head) rows in this visit share the same 16 x 1024 weight.
+  const int rel_rows = t * model::kNumQHeads;
+  if (g.match_batched_reductions())
+    project(rel, l.rel_logits_proj, bias, rel_rows, model::kRelExtent, model::kRelDim, false);
+  else
+    g.Multiply(rel, l.rel_logits_proj, bias, rel_rows, model::kRelExtent, model::kRelDim,
+               FLINT_BF16, FLINT_BF16, false);
   project(b.q, l.attn_sink_proj, sink, t, model::kNumQHeads, model::kHiddenSize, true);
   int splits = AttentionSplits(cache, full, t, b.d_pos ? -1 : b.position);
   // Partials are dead before the output projections reuse this workspace.
@@ -173,9 +177,10 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
         s));
   } else {
     auto [ck, cv, cap] = VisitKvCache(cache, b.visit);
-    CheckCuda(flint_attention_forward({q, ck, cv, bias, sink, gated, partials, t, b.position, cap,
-                                       !full, b.d_pos, k, v, chunk_offset},
-                                      s));
+    CheckCuda(
+        flint_attention_forward({q, ck, cv, bias, sink, gated, partials, t, b.position, cap, !full,
+                                 b.d_pos, k, v, chunk_offset, g.match_batched_reductions()},
+                                s));
     // Commit only after every query has consumed the old SWA window.
     CheckCuda(
         flint_kv_cache_write({k, v, ck, cv, t, b.position, cap, !full, b.d_pos, chunk_offset}, s));

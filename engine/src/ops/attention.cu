@@ -880,6 +880,140 @@ __global__ __maxnreg__(144) void Nvfp4PrefillMma(Nvfp4AttentionParams p) {
   }
 }
 
+__device__ void MmaBf16(FragC& c, FragA a, FragB b) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+      : "+f"(c.x[0]), "+f"(c.x[1]), "+f"(c.x[2]), "+f"(c.x[3])
+      : "r"(a.x[0]), "r"(a.x[1]), "r"(a.x[2]), "r"(a.x[3]), "r"(b.x[0]), "r"(b.x[1]));
+}
+
+// Two warps share each KV tile. Each warp covers sixteen (token, query-head) rows.
+template <bool draft>
+__global__ void SwaDecodeMma(AttentionParams p) {
+  constexpr int heads = draft ? 4 : 3;
+  __shared__ __align__(16) B keys[16][136], values[16][136];
+  int lane = threadIdx.x % 32, group = lane / 4, pair = lane % 4;
+  int row = threadIdx.x / 32 * 16 + group;
+  int split = blockIdx.z, kv = blockIdx.x;
+  int base = Position(p.position, p.d_pos, p.pos_offset);
+  int rows = p.tokens * heads, end = base + p.tokens;
+  int window = draft ? p.capacity - p.tokens : p.capacity;
+  int first = max(0, base + 1 - window);
+  int query[2], pos[2];
+  float peak[2], denom[2];
+  FragA q[8]{};
+  FragC acc[16]{};
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    int qr = row + r * 8;
+    pos[r] = base + qr / heads;
+    query[r] = (qr / heads * 8 + kv) * heads + qr % heads;
+    bool valid = qr < rows;
+    bool sink = !draft && valid && split == 0;
+    peak[r] = sink ? Get(p.sink, query[r]) : -CUDART_INF_F;
+    denom[r] = sink ? 1.f : 0.f;
+    if (valid) {
+      const unsigned* input = static_cast<const unsigned*>(p.q) + query[r] * 64 + pair;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        q[k].x[r] = input[k * 8];
+        q[k].x[r + 2] = input[k * 8 + 4];
+      }
+    }
+  }
+  // Anchor the reduction to absolute key tiles even when successive verify blocks overlap.
+  int first_tile = first / 16, splits = gridDim.z;
+  int tile = first_tile + (split - first_tile % splits + splits) % splits;
+  for (int start = tile * 16; start < end; start += splits * 16) {
+    for (int v = threadIdx.x; v < 16 * 16; v += blockDim.x) {
+      int key = start + v / 16;
+      bool fresh = !draft && key >= base;
+      int slot = fresh ? key - base : key % p.capacity;
+      int addr = (slot * 8 + kv) * 16 + v % 16;
+      const auto* k = static_cast<const uint4*>(fresh ? p.k_new : p.cache_k);
+      const auto* val = static_cast<const uint4*>(fresh ? p.v_new : p.cache_v);
+      reinterpret_cast<uint4*>(keys[v / 16])[v % 16] = key < end ? k[addr] : uint4{};
+      reinterpret_cast<uint4*>(values[v / 16])[v % 16] = key < end ? val[addr] : uint4{};
+    }
+    __syncthreads();
+    FragC scores[2]{};
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+      const auto* key = reinterpret_cast<const unsigned*>(keys[n * 8 + group]) + pair;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) MmaBf16(scores[n], q[k], {{key[k * 8], key[k * 8 + 4]}});
+    }
+    float old[2];
+    FragA prob;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      float next = peak[r];
+#pragma unroll
+      for (int n = 0; n < 2; ++n) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          int key = start + n * 8 + pair * 2 + j, dist = pos[r] - key;
+          float& x = scores[n].x[2 * r + j];
+          if (row + 8 * r >= rows || key >= end || dist >= window || (!draft && dist < 0))
+            x = -CUDART_INF_F;
+          else if constexpr (draft)
+            x *= 0.08838834764831845f;
+          else
+            x = Round(Round(Round(x) * 0.08838834764831845f) +
+                      (dist < 1024 ? Get(p.rel, query[r] * 1024 + dist) : 0.f));
+          next = fmaxf(next, x);
+        }
+      }
+      next = fmaxf(next, __shfl_xor_sync(~0u, next, 1));
+      next = fmaxf(next, __shfl_xor_sync(~0u, next, 2));
+      float safe = next == -CUDART_INF_F ? 0.f : next;
+      old[r] = expf(peak[r] - safe);
+      peak[r] = next;
+      float sum = 0;
+#pragma unroll
+      for (int n = 0; n < 2; ++n) {
+        float a = expf(scores[n].x[2 * r] - safe), b = expf(scores[n].x[2 * r + 1] - safe);
+        sum += a + b;
+        prob.x[n * 2 + r] = unsigned(__bfloat16_as_ushort(__float2bfloat16_rn(a))) |
+                            (unsigned(__bfloat16_as_ushort(__float2bfloat16_rn(b))) << 16);
+      }
+      sum += __shfl_xor_sync(~0u, sum, 1);
+      sum += __shfl_xor_sync(~0u, sum, 2);
+      denom[r] = fmaf(denom[r], old[r], sum);
+    }
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+      FragB val;
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        int key = pair * 2 + k * 8, col = c * 8 + group;
+        val.x[k] = __bfloat16_as_ushort(values[key][col]) |
+                   (unsigned(__bfloat16_as_ushort(values[key + 1][col])) << 16);
+      }
+#pragma unroll
+      for (int j = 0; j < 4; ++j) acc[c].x[j] *= old[j / 2];
+      MmaBf16(acc[c], prob, val);
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    if (row + r * 8 >= rows) continue;
+    float* out = p.scores + (split * 8 * rows + query[r]) * FLINT_ATTENTION_PARTIAL;
+    if (!pair) {
+      out[0] = peak[r];
+      out[1] = denom[r];
+    }
+#pragma unroll
+    for (int c = 0; c < 16; ++c)
+      if (denom[r]) {
+        out[2 + c * 8 + pair * 2] = acc[c].x[2 * r];
+        out[3 + c * 8 + pair * 2] = acc[c].x[2 * r + 1];
+      }
+  }
+}
+
 template <Mode mode, class Params>
 int LaunchFlash(Params p, int first, int splits, void* stream) {
   if (splits < 1 || splits > kMaxSplits) return cudaErrorInvalidValue;
@@ -887,7 +1021,11 @@ int LaunchFlash(Params p, int first, int splits, void* stream) {
   int rows = p.tokens < kQueryTile ? p.tokens : kQueryTile;
   dim3 grid(8, (p.tokens + kQueryTile - 1) / kQueryTile, splits);
   constexpr int group = mode == Mode::Draft ? 4 : 3;
-  Flash<mode><<<grid, rows * group * 32, 0, s>>>(p, first);
+  if (mode != Mode::Prewritten && p.sliding && p.tokens >= 2 && p.tokens <= 8 && splits > 1 &&
+      !first && !p.match_batched_reductions)
+    SwaDecodeMma<mode == Mode::Draft><<<dim3(8, 1, splits), 64, 0, s>>>(p);
+  else
+    Flash<mode><<<grid, rows * group * 32, 0, s>>>(p, first);
   auto status = cudaGetLastError();
   if (status || splits == 1) return status;
   Combine<<<dim3(8 * group, p.tokens), 128, 0, s>>>(p.scores, p.y, p.tokens, splits);

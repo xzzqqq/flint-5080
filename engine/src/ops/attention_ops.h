@@ -67,6 +67,7 @@ typedef struct {
   const void *k_new, *v_new;
 #endif
   int pos_offset;
+  int match_batched_reductions;  // Keep the same target reduction across verify widths.
 } AttentionParams;
 typedef struct {
   const void *x, *gate;

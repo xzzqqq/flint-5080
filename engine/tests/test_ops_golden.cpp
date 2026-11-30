@@ -426,6 +426,37 @@ void SyntheticConv() {
   }
 }
 
+// Uniform scores give an exact reference for the eight causal rows across a ring wrap.
+// The sink has unit mass; old slots and each uncommitted new row have distinct values.
+void VerifySlidingWindow() {
+  constexpr int window = 1024, base = 2 * window - 3, rows = 8;
+  std::vector<uint16_t> history(window * 1024), fresh(rows * 1024);
+  for (int t = 0; t < window; ++t)
+    for (int c = 0; c < 1024; ++c)
+      history[((base + t) % window) * 1024 + c] = B(t < rows ? 128 : c / 128);
+  for (int t = 0; t < rows; ++t)
+    for (int c = 0; c < 1024; ++c) fresh[t * 1024 + c] = B(16 * (t + 1));
+  Buffer<uint16_t> ck(window * 1024), cv(history), k(rows * 1024), v(fresh);
+  Buffer<uint16_t> q(rows * 3072), bias(rows * 24 * 1024), sink(rows * 24), out(rows * 3072);
+  Buffer<float> partials(flint_attention_splits(window) * rows * 24 * FLINT_ATTENTION_PARTIAL);
+  ck.zero();
+  k.zero();
+  q.zero();
+  bias.zero();
+  sink.zero();
+  Check(flint_attention_forward({q.get(), ck.get(), cv.get(), bias.get(), sink.get(), out.get(),
+                                 partials.get(), rows, base, window, 1, nullptr, k.get(), v.get()},
+                                nullptr));
+  auto result = out.read();
+  for (int row = 0; row < rows; ++row)
+    for (int h = 0; h < 24; ++h) {
+      int sum = (window - rows) * (h / 3) + (rows - row - 1) * 128 + 8 * (row + 1) * (row + 2);
+      auto ref = B(float(sum) / (window + 1));
+      for (int c = 0; c < 128; ++c)
+        Require(result[(row * 24 + h) * 128 + c] == ref, "verify SWA ring, mask or sink");
+    }
+}
+
 void SyntheticAttention() {
   for (int dim : {16, 128}) {
     int n = dim * 24;
@@ -750,6 +781,7 @@ void Synthetic(const Gemm& g) {
   SyntheticNorm();
   SyntheticConv();
   SyntheticAttention();
+  VerifySlidingWindow();
   SyntheticGrouping();
   SyntheticMoe();
   SyntheticLoop(g);
