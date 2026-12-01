@@ -20,6 +20,8 @@
 
 生产布局 `moe_gate_k12_down_k6` 将专家 trellis 排成 `[12, N/16, 3, 4*k2, K/576, 2]`，离线重排保留量化位流与缩放向量。在 T=2–8 的 grouped MMA 路径，每组最多四行，另外四个 MMA 列承载 FP16 输入残差，十二个 K 段按序在 FP32 中累加。gate/up 与 down 分别按 128 bit 和 64 bit 加载权重。原始 EXL3 checkpoint 仍可直接用于 SIMT。
 
+当一批超过 8 个 token 时，gate/up 和 down 均使用逐行 FP32 FMA。一个 warp 计算 16 个输出列，每个 lane 累加间隔 8 列的一对输出，通过 warp shuffle 交换解码后的 FP16 权重。四个 K 分段及段内累加顺序与原 SIMT 实现相同。原始权重与重排权重共享这一计算路径。
+
 ### 1.2 编写 op 最易踩坑的 5 项非标准特征
 
 1. **Target Attention（无 RoPE）**：采用 learned relative bias（`d_rel=16, rel_extent=1024`）+ Q/K per-head L2 clip（`16√2`）+ unweighted V-RMSNorm + Full physical layer log-position scaling（`floor=8192, alpha=0.1`，同时作用于 Q 和 R）+ per-head Attention Sink（Softmax 后丢弃）+ `sigmoid` output gate + causal depthwise short conv（`k=4`，SWA 静态除 $\sqrt{5}$，Full 动态除 $3$）。

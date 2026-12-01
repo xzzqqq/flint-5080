@@ -81,7 +81,7 @@ short_math 的实际路由为 649 个偶数和 641 个奇数专家实例，80% �
 
 同日三组对照中，候选构建使用 raw/SIMT 时的长提示 prefill 已达到未打补丁生产构建的 1.109 倍。在相同候选二进制内再切换 packed 权重，长提示 prefill 变化 +0.4%。因此应先对照两个构建的大批量 prefill 路径，再衡量重排本身的代价。
 
-生产使用已验收的 packed decode 路径。Prefill 回归单独优化。下一轮先复核 10.8K–55.2K 冷提示的 prefill、TTFT 与端到端延迟。源码中补偿 MMA 只覆盖最多 8 个 token 的分组计算，大块 prefill 走 SIMT，并按 packed 权重的字间距取数。这是下一次 profiling 应分开测的路径。HTTP 对照已确认回归，尚未把其全部耗时归因到某条加载指令。
+生产使用已验收的 packed decode 路径。Prefill 回归单独优化。 后续实现与复测见[MoE prefill 生产结果](2026-12-01-moe-register-prefill.md)。下一轮先复核 10.8K–55.2K 冷提示的 prefill、TTFT 与端到端延迟。源码中补偿 MMA 只覆盖最多 8 个 token 的分组计算，大块 prefill 走 SIMT，并按 packed 权重的字间距取数。这是下一次 profiling 应分开测的路径。HTTP 对照已确认回归，尚未把其全部耗时归因到某条加载指令。
 
 ## 复现与原始证据
 

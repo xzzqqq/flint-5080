@@ -21,6 +21,7 @@
 #include "model/submodules.h"
 #include "model/visit_plan.h"
 #include "ops/attention_ops.h"
+#include "ops/exl3_moe_ops.h"
 #include "ops/moe_ops.h"
 #include "ops/norm_ops.h"
 #include "ops/sconv_ops.h"
@@ -586,6 +587,49 @@ void SyntheticGrouping() {
   }
   Require(row == rows && i == active, "tile coverage");
 }
+// Compare every row-tail size to the independent shared-memory FP32 projection.
+void SyntheticPrefillProjection() {
+  constexpr int width = 2304, groups = 16, rows = groups * (groups + 1) / 2;
+  std::vector<int> expert_ids, starts, ends;
+  for (int count = 1, start = 0; count <= groups; ++count) {
+    expert_ids.push_back(count % 2);
+    starts.push_back(start);
+    start += count;
+    ends.push_back(start);
+  }
+  Buffer<int> ids(expert_ids), begin(starts), end(ends), num_tiles(std::vector<int>{groups});
+  std::vector<int16_t> bits((width / 16) * (width / 16) * 56);
+  uint32_t state = 8050;
+  for (auto& word : bits) {
+    state = state * 1664525u + 1013904223u;
+    word = static_cast<int16_t>(state >> 16);
+  }
+  Buffer<int16_t> weights(bits);
+  Buffer<float> expected(rows * width), actual(rows * width);
+  for (int k : {1152, 2304}) {
+    std::vector<float> values(rows * k);
+    for (auto& value : values) {
+      state = state * 1664525u + 1013904223u;
+      value = static_cast<int>(state >> 8) * 0x1p-24f - 0.5f;
+    }
+    Buffer<float> input(values);
+    for (bool segmented : {false, true}) {
+      const int sign = segmented ? -1 : 1;
+      Buffer<ExpertProjection> table(
+          std::vector<ExpertProjection>{{weights.get(), nullptr, nullptr, sign * 6},
+                                        {weights.get(), nullptr, nullptr, sign * 7}});
+      GroupedExl3GemmParams p{
+          table.get(),    ids.get(),  begin.get(), end.get(), num_tiles.get(), input.get(),
+          expected.get(), groups + 1, k,           width,     groups,          1};
+      Check(flint_exl3_grouped_gemm(p, nullptr));
+      p.projected = actual.get();
+      Check(flint_exl3_moe_prefill(p, segmented, nullptr));
+      const auto ref = expected.read(), got = actual.read();
+      Require(!std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)),
+              "prefill projection disagrees with ordered FP32 reference");
+    }
+  }
+}
 void SyntheticMoe() {
   std::vector<float> logits(128, -1), bias(128, 0);
   bias[120] = 1;
@@ -783,6 +827,7 @@ void Synthetic(const Gemm& g) {
   SyntheticAttention();
   VerifySlidingWindow();
   SyntheticGrouping();
+  SyntheticPrefillProjection();
   SyntheticMoe();
   SyntheticLoop(g);
   Buffer<float> x(std::vector<float>{1, 2, 3, 3, 100}), logits(4);

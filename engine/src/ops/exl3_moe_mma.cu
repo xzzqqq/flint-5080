@@ -1,6 +1,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include "exl3_fragment.cuh"
 #include "exl3_moe_ops.h"
 
 namespace {
@@ -117,32 +118,6 @@ __global__ void PrepareMoeInput(MoeMmaParams p, const int* experts, __half* dst,
 #pragma unroll
   for (int j = 0; j < 4; ++j) Store(dst, row, p.k, panel * 128 + j * 32 + lane, rows, x[j]);
 }
-template <int K2>
-__device__ void Decode(unsigned word, unsigned (&a)[4]) {
-  int lane = threadIdx.x % 32;
-  int bit = lane * (4 * K2), idx = bit / 32;
-  unsigned prev = __shfl_sync(0xffffffff, word, idx ? idx - 1 : 4 * K2 - 1);
-  unsigned cur = __shfl_sync(0xffffffff, word, idx);
-  unsigned next = __shfl_sync(0xffffffff, word, idx + 1);
-  unsigned history = __funnelshift_l(cur, prev, bit & 31);
-  unsigned upcoming = __funnelshift_l(next, cur, bit & 31);
-
-#pragma unroll
-  for (int pair = 0; pair < 4; ++pair) {
-    unsigned bits[2];
-#pragma unroll
-    for (int e = 0; e < 2; ++e) {
-      int advance = (2 * pair + e + 1) * K2 / 2;
-      unsigned code = __funnelshift_l(upcoming, history, advance) & 0xffff;
-      // 1024..2044 are exact FP16 integers with consecutive bit patterns.
-      bits[e] = __dp4a(code * 0x83DCD12Du, 0x01010101u, 0x6400u);
-    }
-    unsigned sums = __byte_perm(bits[0], bits[1], 0x5410);
-    asm("fma.rn.f16x2 %0,%1,%2,%3;"
-        : "=r"(a[pair])
-        : "r"(sums), "r"(0x1eee1eeeu), "r"(0xc931c931u));
-  }
-}
 __device__ void ApplyMma(const unsigned (&a)[4], const unsigned (&input)[2], float (&acc)[4]) {
   // A is W-transpose (16 output columns); B is up to eight token rows.
   asm volatile(
@@ -253,7 +228,7 @@ __device__ void Project(MoeMmaParams p, ExpertProjection expert, int begin, int 
       } else
         pre[t] = fetch((seg + 1) * tiles + t, seg + 1 < segments);
       unsigned a[4];
-      Decode<K2>(word, a);
+      flint::exl3::DecodeFragment<K2>(word, a);
       auto v = input[t / 2];
       unsigned b[2] = {t % 2 ? v.z : v.x, t % 2 ? v.w : v.y};
       ApplyMma(a, b, chunk);

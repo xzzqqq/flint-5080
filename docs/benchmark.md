@@ -115,6 +115,7 @@ unmatched conditions is diagnostic.
   Inspect individual cases and repeat matched runs when a regression crosses
   the threshold and the interval overlaps it. Confirm sustained changes before
   promotion.
+- For MoE, a measured C1 decode speedup with passing numerical and functional gates qualifies for production. Record prefill and TTFT changes against the same production build and track regressions as independent optimization work.
 - Whenever an optimization alters arithmetic order, precision (such as KV
   compression), or algorithms, verify numerical accuracy via `./bin/weights kld`
   (teacher-forced KLD and top-1 agreement; for long-context KV or attention changes, evaluate model-generated continuations via `--suite agent --continuation N` rather than prompt tails alone) alongside `canary` and

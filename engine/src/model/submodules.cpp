@@ -265,10 +265,20 @@ void GroupedMoe(cudaStream_t stream, ScratchWorkspace ws, const ExpertProjection
     CheckCuda(flint_exl3_grouped_rotate(selection,
                                         {input, nullptr, rotated, rows, k, FLINT_BF16, FLINT_F32},
                                         1, source_rows, 1, stream));
-    CheckCuda(flint_exl3_grouped_gemm(
-        {table, group.tile_expert, group.tile_begin, group.tile_end, group.num_tiles, rotated,
-         projected, max_tiles, k, kHiddenSize, std::min(t, tile_rows), splits},
-        stream));
+    GroupedExl3GemmParams projection{table,
+                                     group.tile_expert,
+                                     group.tile_begin,
+                                     group.tile_end,
+                                     group.num_tiles,
+                                     rotated,
+                                     projected,
+                                     max_tiles,
+                                     k,
+                                     kHiddenSize,
+                                     std::min(t, tile_rows),
+                                     splits};
+    CheckCuda(t > 8 ? flint_exl3_moe_prefill(projection, packed, stream)
+                    : flint_exl3_grouped_gemm(projection, stream));
     CheckCuda(flint_exl3_grouped_rotate(
         selection, {projected, nullptr, output, rows, kHiddenSize, FLINT_F32, FLINT_BF16}, 0,
         nullptr, splits, stream));

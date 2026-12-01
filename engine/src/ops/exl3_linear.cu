@@ -1,6 +1,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include "exl3_fragment.cuh"
 #include "exl3_ops.h"
 
 namespace {
@@ -43,12 +44,6 @@ __global__ void Decode(DecodeParams p) {
   static_cast<__half*>(p.inner)[r * n + c] = DecodeValue<K2>(words, step);
 }
 
-__device__ unsigned PackedWord(const short* src, int i) {
-  if ((reinterpret_cast<size_t>(src) & 3) == 0) return reinterpret_cast<const unsigned*>(src)[i];
-  auto h = reinterpret_cast<const unsigned short*>(src) + 2 * i;
-  return h[0] | (unsigned(h[1]) << 16);
-}
-
 template <bool Swizzled>
 __device__ float& ExpandedWeight(float (&weight)[16][17], int k, int col) {
   if constexpr (!Swizzled) return weight[k][col];
@@ -71,13 +66,13 @@ __device__ void ExpandTile(const short* src, float (&weight)[16][17], int word_s
     // the 48 new bits as a pair of registers for each lane.
     int base = (lane / 2) * 3;
     bool odd = lane & 1;
-    unsigned a = PackedWord(src, odd ? base + 1 : (base ? base - 1 : words - 1));
-    unsigned b = PackedWord(src, base + (odd ? 2 : 0));
+    unsigned a = flint::exl3::PackedWord(src, odd ? base + 1 : (base ? base - 1 : words - 1));
+    unsigned b = flint::exl3::PackedWord(src, base + (odd ? 2 : 0));
     unsigned peer = __shfl_xor_sync(0xffffffff, a, 1);
     history = odd ? a : __funnelshift_l(b, a, 16);
     upcoming = odd ? b : __funnelshift_l(peer, b, 16);
   } else {
-    unsigned word = lane < words ? PackedWord(src, lane * word_stride) : 0;
+    unsigned word = lane < words ? flint::exl3::PackedWord(src, lane * word_stride) : 0;
     int bit = lane * (4 * K2), idx = bit / 32;
     unsigned prev = __shfl_sync(0xffffffff, word, idx ? idx - 1 : words - 1);
     unsigned cur = __shfl_sync(0xffffffff, word, idx);

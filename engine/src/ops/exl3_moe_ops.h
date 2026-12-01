@@ -14,3 +14,5 @@ typedef struct {
 int flint_moe_mma_layout(MoeMmaParams p, const ExpertProjection* down, const int* grouped_expert,
                          const int* ids, const int* map, const float* weights, void* rotated,
                          int rows, void* stream, bool packed, MoeGroupParams group);
+
+int flint_exl3_moe_prefill(GroupedExl3GemmParams p, bool segmented, void* stream);
