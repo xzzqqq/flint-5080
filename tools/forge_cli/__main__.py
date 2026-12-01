@@ -29,7 +29,7 @@ def candidate(value):
 
 
 def savable(value):
-    if candidate(value) in {"baseline", "current"}:
+    if candidate(value) in {"baseline", "baseline-moe-k12k6", "current"}:
         raise argparse.ArgumentTypeError("reserved candidate name")
     return value
 
@@ -108,7 +108,12 @@ def build_parser():
                 action="store_true",
                 help="Verify a single frozen baseline proposal on each candidate",
             )
-            p.add_argument("--step", type=natural, default=0, help="0=prefill, 1=first decode")
+            p.add_argument(
+                "--step",
+                type=natural,
+                default=None if name == "profile" else 0,
+                help="0=prefill, 1=first decode",
+            )
             p.add_argument("--case")
             if name != "ab":
                 p.add_argument("--candidate", type=candidate, default="current")
@@ -125,6 +130,11 @@ def build_parser():
         if name == "profile":
             mode = p.add_mutually_exclusive_group()
             mode.add_argument("--nsys", action="store_true")
+            mode.add_argument(
+                "--moe",
+                action="store_true",
+                help="Measure full MoE wall time and matched logical SOL in the T=8 verify graph.",
+            )
             mode.add_argument("--compare", nargs=2, type=Path, metavar=("BASE.json", "CAND.json"))
         if name == "dump":
             p.add_argument("--with-state", action="store_true")

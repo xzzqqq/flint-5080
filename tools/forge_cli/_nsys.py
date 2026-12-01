@@ -2,6 +2,7 @@
 
 import csv
 import json
+import sqlite3
 import subprocess
 import tempfile
 from pathlib import Path
@@ -33,6 +34,67 @@ def _read_stats(path: Path, *, kernel: bool) -> list[dict]:
     if not rows:
         raise ValueError(f"Empty Nsight table {path.name}")
     return sorted(rows, key=lambda row: row["total_ms"], reverse=True)
+
+
+def _moe_windows(kernels):
+    """Find each router-to-weighted-output interval on a serial verify stream."""
+    windows = []
+    previous_end = -1
+    for i, (name, _, _) in enumerate(kernels):
+        if "::Route<" not in name and "::Route(" not in name:
+            continue
+        first = i - 1
+        if first >= 0 and "splitKreduce" in kernels[first][0]:
+            first -= 1
+        if first <= previous_end or not any(
+            tag in kernels[first][0] for tag in ("::RouterDot(", "cutlass::")
+        ):
+            raise ValueError("Unrecognized MoE router projection in Nsight timeline")
+        for j in range(i + 1, len(kernels)):
+            following = kernels[j][0]
+            if "::FinishAccum(" in following or "::Accum(" in following:
+                windows.append((kernels[first][1], kernels[j][2]))
+                previous_end = j
+                break
+            if "::Route<" in following or "::Route(" in following:
+                raise ValueError("Missing MoE weighted output before next router")
+        else:
+            raise ValueError("Missing MoE weighted output in Nsight timeline")
+    return windows
+
+
+def analyze_moe(report_path: Path, census: dict) -> dict:
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "verify.sqlite"
+        proc = subprocess.run(
+            ["nsys", "export", "--type", "sqlite", "-o", str(path), str(report_path)],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode:
+            raise RuntimeError(proc.stderr.strip() or "Nsight Systems export failed")
+        try:
+            with sqlite3.connect(path) as db:
+                rows = db.execute(
+                    "SELECT k.deviceId,k.contextId,k.streamId,s.value,k.start,k.end "
+                    "FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON s.id=k.demangledName "
+                    "ORDER BY k.start"
+                )
+                streams = {}
+                for device, context, stream, name, start, end in rows:
+                    streams.setdefault((device, context, stream), []).append((name, start, end))
+        except sqlite3.Error as exc:
+            raise ValueError("Missing CUDA kernel timeline in Nsight export") from exc
+    windows = sorted(window for kernels in streams.values() for window in _moe_windows(kernels))
+    if len(windows) != census["visits"] or not windows:
+        raise ValueError(f"Found {len(windows)} MoE intervals for {census['visits']} routed visits")
+    if any(
+        end <= start or (i and start < windows[i - 1][1]) for i, (start, end) in enumerate(windows)
+    ):
+        raise ValueError("Invalid or overlapping MoE intervals")
+    wall = sum(end - start for start, end in windows) / 1e6
+    floor = census["logical_bytes"] / (census["peak_bandwidth_gbs"] * 1e6)
+    return dict(census, wall_ms=wall, floor_ms=floor, sol_pct=100 * floor / wall)
 
 
 def analyze_report(report_path: Path, wall_ms: float | None = None, top_k: int = 20) -> dict:

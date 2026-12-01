@@ -80,6 +80,8 @@ This interval reflects variation across the fixed cases. A single pair gives
 a point interval. Zero or missing values have no log ratio and appear with
 their original values in the metric's exclusions.
 
+For T=8 MoE work, `./bin/forge profile --moe --case short_math --candidate current` reports the sum of the 48 router-to-weighted-output wall intervals, including gaps within each visit. Forge then restores the same prefix and frozen proposal and captures expert IDs on a separate graph replay of the same loaded candidate. Logical bytes include the BF16 router and the selected expert matrices and scales, deduplicated within each visit. Repeat captures under matched conditions. Saved DSOs built before route capture support need a rebuild for this measurement.
+
 Check warnings for model, selected suites, case filters, workload hashes, round and warmup
 counts, telemetry mode, canary status and available GPU/engine configuration.
 `bench compare` also warns on mismatched `metrics_version` or `client_location`

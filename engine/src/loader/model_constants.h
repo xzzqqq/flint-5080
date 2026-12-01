@@ -48,6 +48,10 @@ inline constexpr uint32_t kDraftContextWindow = kDraftConfig.sliding_window_size
 inline constexpr uint32_t DraftContextStart(uint32_t end) {
   return end > kDraftContextWindow ? end - kDraftContextWindow : 0;
 }
+inline uint64_t MatrixBytes(const Exl3MatrixView& m) {
+  return uint64_t(m.k) * m.n * m.k2 / 16 + 2ull * (m.k + m.n);
+}
+
 inline constexpr ModelConfig MakeDefaultInklingConfig() {
   ModelConfig c{};
   c.hidden_size = kHiddenSize;

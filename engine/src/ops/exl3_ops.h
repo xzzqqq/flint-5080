@@ -26,7 +26,8 @@ typedef struct {
 typedef struct {
   const short* trellis;
   const void *suh, *svh;
-  int k2;
+  int k2; /* Magnitude is twice the bitrate; negative selects the segmented expert trellis layout.
+           */
 } ExpertProjection;
 typedef struct {
   const ExpertProjection* table;

@@ -49,6 +49,8 @@ int32_t flint_forward_verify(ForwardContext* c, const ForwardRunSpec* spec,
 int32_t flint_forward_spec_round(ForwardContext*, const ForwardSpecRoundSpec*,
                                  const ForwardOptions*, ForwardSpecRoundResult*);
 int32_t flint_forward_commit(ForwardContext* c, uint32_t pos, uint32_t len, uint32_t accepted);
+/* Optional Forge diagnostic. Buffer: [48, width, top_k] device int32. */
+void flint_forward_set_moe_capture(ForwardContext*, int32_t* device_ids, uint32_t width);
 /* Optional graph diagnostics. */
 ForwardGraphStats flint_forward_graph_stats(const ForwardContext* context);
 void flint_forward_destroy(ForwardContext* context);

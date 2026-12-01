@@ -34,6 +34,8 @@ typedef struct {
   const int* row_map; /* Optional token-major slot -> expert_outputs row. */
 } AccumParams;
 int flint_moe_group_tokens(MoeGroupParams p, void* cuda_stream);
+int flint_moe_small_router(const void* x, const void* w, float* parts, RouterParams p,
+                           float* output_logits, void* s);
 int flint_moe_router_top8(RouterParams p, void* cuda_stream);
 int flint_softcapped_swiglu(SwigluParams p, void* cuda_stream);
 int flint_moe_weighted_accum(AccumParams p, void* cuda_stream);

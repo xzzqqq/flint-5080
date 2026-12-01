@@ -23,7 +23,7 @@ from tools.common.daemon import (
     wait_for,
 )
 
-from ._nsys import analyze_report
+from ._nsys import analyze_moe, analyze_report
 
 STATE = Path(".forge")
 INFO = STATE / "daemon.json"
@@ -73,6 +73,7 @@ def supervise(cfg: dict) -> None:
             status["pid"],
             dict(
                 session=session,
+                baseline=status.get("baseline", str(STATE / "candidates/baseline.so")),
                 host_started_epoch=time.time(),
                 no_model="--no-model" in cfg["argv"],
                 load_ms=(time.monotonic() - started) * 1000,
@@ -137,8 +138,16 @@ def run_and_save(q, name):
     return dict(data, saved=name)
 
 
+def active_baseline() -> Path:
+    default = STATE / "candidates/baseline.so"
+    try:
+        return Path(json.loads(INFO.read_text()).get("baseline", default))
+    except FileNotFoundError:
+        return default
+
+
 def freeze_baseline(src: Path) -> dict:
-    dst = STATE / "candidates/baseline.so"
+    dst = active_baseline()
     dst.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dst.parent) as directory:
         tmp = Path(directory) / dst.name
@@ -188,7 +197,12 @@ def capture(q):
         path = wait_for(
             lambda: next(iter(set(directory.glob(pattern)) - previous), None), 30, "Nsight report"
         )
-    data["nsys_summary"] = analyze_report(path, data.get("elapsed_ms", {}).get("median"))
+    if q.get("moe"):
+        if "moe_census" not in data:
+            raise RuntimeError("rebuild and restart forge-host to collect MoE routes")
+        data["moe"] = analyze_moe(path, data.pop("moe_census"))
+    else:
+        data["nsys_summary"] = analyze_report(path, data.get("elapsed_ms", {}).get("median"))
     data.update(report=str(path), report_bytes=path.stat().st_size)
     return data
 
@@ -230,6 +244,9 @@ def dispatch(op: str, q: dict) -> dict | None:
         return start(q)
     if op == "stop":
         return stop(q["force"])
+    for key in ("so_path", "so_a", "so_b", "so_ref", "so_cand"):
+        if q.get(key) == str(STATE / "candidates/baseline.so"):
+            q[key] = str(active_baseline())
     if op == "freeze-baseline":
         return freeze_baseline(Path(q["so_path"]))
     if op == "kld":
@@ -237,7 +254,12 @@ def dispatch(op: str, q: dict) -> dict | None:
     if op == "ls":
         return {"candidates": candidates()}
     if op == "rm":
-        (STATE / "candidates" / (q["name"] + ".so")).unlink()
+        target = (
+            active_baseline()
+            if q["name"] == "baseline"
+            else STATE / "candidates" / (q["name"] + ".so")
+        )
+        target.unlink()
         return {"removed": q["name"]}
     if op == "status":
         try:

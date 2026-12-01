@@ -7,9 +7,11 @@
 #include "loader/kv_layout.h"
 #include "loader/scratch_workspace.h"
 #include "ops/attention_ops.h"
+#include "ops/exl3_moe_ops.h"
 #include "ops/moe_ops.h"
 #include "ops/norm_ops.h"
 #include "ops/sconv_ops.h"
+
 namespace flint {
 
 void RunParityRowMatmul(const Gemm& g, ScratchArenaView scratch, const void* a, const void* b,
@@ -217,9 +219,11 @@ void Attention(const Gemm& g, ScratchArenaView scratch, const LayerWeightsView& 
   }
 }
 void GroupedMoe(cudaStream_t stream, ScratchWorkspace ws, const ExpertProjection* experts,
-                const void* x, void* y, const int* ids, const float* weights, int t) {
+                const void* x, void* y, const int* ids, const float* weights, int t, bool use_mma,
+                bool packed) {
   using namespace model;
-  int rows = t * kTopKExperts, tile_rows = flint_exl3_grouped_gemm_tile_rows();
+  int rows = t * kTopKExperts,
+      tile_rows = (use_mma && t <= 8) ? 4 : flint_exl3_grouped_gemm_tile_rows();
   int max_tiles = std::min(rows, rows / tile_rows + kNumExperts);
   MoeGroupParams group{ids,
                        ws.Take<int>(rows),
@@ -231,19 +235,32 @@ void GroupedMoe(cudaStream_t stream, ScratchWorkspace ws, const ExpertProjection
                        ws.Take<int>(1),
                        t,
                        tile_rows};
-  CheckCuda(flint_moe_group_tokens(group, stream));
+
   static_assert(kGateUpSize == kHiddenSize && kIntermediateSize <= kHiddenSize);
   size_t elements = size_t(rows) * kHiddenSize;
+  if (use_mma && t <= 8 && ws.rest.bytes >= elements * (2 * sizeof(uint16_t) + sizeof(float))) {
+    auto rotated = ws.Take<uint16_t>(2 * elements);
+    auto parts = ws.Take<float>(elements);
+    CheckCuda(flint_moe_mma_layout(
+        {experts, group.tile_expert, group.tile_begin, group.tile_end, group.num_tiles,
+         group.grouped_token, x, y, kHiddenSize, kHiddenSize, parts},
+        experts + kNumExperts, group.grouped_expert, ids, group.slot_to_grouped, weights, rotated,
+        rows, stream, packed, group));
+    return;
+  }
+  CheckCuda(flint_moe_group_tokens(group, stream));
   auto gate_up = ws.Take<uint16_t>(elements);
   auto act = ws.Take<uint16_t>(size_t(rows) * kIntermediateSize);
-  auto rotated = ws.Take<float>(elements);
-  constexpr int small_splits = FLINT_GROUPED_SMALL_SPLITS;
-  int splits = t <= 8 && max_tiles <= 64 && elements * small_splits * sizeof(float) <= ws.rest.bytes
-                   ? small_splits
-                   : 1;
-  auto projected = ws.Take<float>(elements * splits);
   auto linear = [&](const ExpertProjection* table, const void* input, uint16_t* output, int k,
                     const int* source_rows) {
+    auto scratch = ws;
+    auto rotated = scratch.Take<float>(elements);
+    constexpr int small_splits = FLINT_GROUPED_SMALL_SPLITS;
+    int splits =
+        t <= 8 && max_tiles <= 64 && elements * small_splits * sizeof(float) <= scratch.rest.bytes
+            ? small_splits
+            : 1;
+    auto projected = scratch.Take<float>(elements * splits);
     ExpertSelection selection{table, group.grouped_expert};
     CheckCuda(flint_exl3_grouped_rotate(selection,
                                         {input, nullptr, rotated, rows, k, FLINT_BF16, FLINT_F32},
@@ -292,15 +309,30 @@ void RunMessageGate(const Gemm& g, ScratchArenaView w, const ControllerWeightsVi
 }
 void RunSparseMoeBlock(const Gemm& g, ScratchArenaView w, const LayerWeightsView& l, const void* x,
                        void* y, int t, const ExpertProjection* experts, float* logits, int* ids,
-                       float* weights) {
+                       float* weights, int* capture_ids) {
   if (!experts) throw std::invalid_argument("missing expert projection table");
   ScratchWorkspace ws(w);
+  // Matched reductions must use the same accumulation path at every batch width.
+  const bool use_grouped_mma =
+      !g.match_batched_reductions() && (FLINT_RAW_MOE_MMA || l.gate_up_proj[0].trellis_segmented);
+  auto* output_logits = logits;
   if (!logits) logits = ws.Take<float>(t * model::kNumExperts);
   if (!ids) ids = ws.Take<int>(t * model::kTopKExperts);
   if (!weights) weights = ws.Take<float>(t * model::kTopKExperts);
-  RunFp32Linear(g, ws.rest, x, FLINT_BF16, l.router_weight, FLINT_BF16, logits, t,
-                model::kNumExperts, model::kHiddenSize);
-  CheckCuda(flint_moe_router_top8({logits, l.router_bias, ids, weights, t}, g.stream()));
+  if (t <= 8 && t > 1 && ws.rest.bytes >= size_t(t) * 9 * 128 * sizeof(float) && use_grouped_mma) {
+    auto tmp = ws;
+    float* parts = tmp.Take<float>(9 * t * 128);
+    CheckCuda(flint_moe_small_router(x, l.router_weight, parts,
+                                     {nullptr, l.router_bias, ids, weights, t}, output_logits,
+                                     g.stream()));
+  } else {
+    RunFp32Linear(g, ws.rest, x, FLINT_BF16, l.router_weight, FLINT_BF16, logits, t,
+                  model::kNumExperts, model::kHiddenSize);
+    CheckCuda(flint_moe_router_top8({logits, l.router_bias, ids, weights, t}, g.stream()));
+  }
+  if (capture_ids)
+    CheckCuda(cudaMemcpyAsync(capture_ids, ids, size_t(t) * model::kTopKExperts * sizeof(int),
+                              cudaMemcpyDeviceToDevice, g.stream()));
   if (t == 1 && !g.match_batched_reductions()) {
     auto outputs = ws.Take<uint16_t>(model::kTopKExperts * model::kHiddenSize);
     auto gate_up = ws.Take<uint16_t>(model::kTopKExperts * model::kGateUpSize),
@@ -340,7 +372,8 @@ void RunSparseMoeBlock(const Gemm& g, ScratchArenaView w, const LayerWeightsView
     size_t offset = size_t(row) * model::kHiddenSize;
     GroupedMoe(g.stream(), ws, experts, static_cast<const uint16_t*>(x) + offset,
                static_cast<uint16_t*>(y) + offset, ids + row * model::kTopKExperts,
-               weights + row * model::kTopKExperts, count);
+               weights + row * model::kTopKExperts, count, use_grouped_mma,
+               l.gate_up_proj[0].trellis_segmented);
     row += count;
   }
 }

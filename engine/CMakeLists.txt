@@ -47,7 +47,7 @@ target_include_directories(engine_loader PUBLIC src)
 target_link_libraries(engine_loader PUBLIC CUDA::cudart)
 
 add_library(engine_ops OBJECT
-    src/ops/exl3_linear.cu src/ops/norm_embed.cu src/ops/sconv.cu
+    src/ops/exl3_linear.cu src/ops/exl3_moe_mma.cu src/ops/norm_embed.cu src/ops/sconv.cu
     src/ops/dflash2.cu src/ops/spec_verify.cu src/ops/spec_rollback.cu src/ops/attention.cu src/ops/moe.cu src/ops/loop_res.cu
     src/ops/gemm_cublas.cpp)
 set_target_properties(engine_ops PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -57,6 +57,8 @@ target_compile_options(engine_ops PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-rdc=false
 flint_configure_cuda_target(engine_ops)
 
 add_library(engine_model OBJECT src/model/spec_round.cpp src/model/dflash2_forward.cpp src/model/inkling2_forward.cpp src/model/submodules.cpp)
+option(FLINT_RAW_MOE_MMA "Use experimental grouped FP16 MMA for raw EXL3 weights" OFF)
+target_compile_definitions(engine_model PRIVATE FLINT_RAW_MOE_MMA=$<BOOL:${FLINT_RAW_MOE_MMA}>)
 set_target_properties(engine_model PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(engine_model PUBLIC engine_ops CUDA::cudart CUDA::cublas)
 

@@ -41,13 +41,13 @@ typedef struct Exl3MatrixView {
   const int16_t* trellis;
   const uint16_t *suh, *svh;
   uint32_t k, n;
-  uint8_t k2;
+  uint8_t k2, trellis_segmented;
 } Exl3MatrixView;
 
 typedef struct Exl3ExpertDesc {
   const int16_t* trellis;
   const void *suh, *svh;
-  int32_t k2;
+  int32_t k2; /* Negative for the segmented expert trellis layout. */
 } Exl3ExpertDesc;
 
 typedef struct ControllerWeightsView {
