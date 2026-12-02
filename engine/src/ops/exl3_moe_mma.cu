@@ -25,6 +25,9 @@ constexpr int kPersistentBlocks = 84 * 8;  // Eight blocks per RTX 5080 SM.
 static_assert(kHiddenWidth % kPanelColumns == 0 && kIntermediateWidth % kHadamardWidth == 0);
 static_assert(kHadamardWidth == 4 * 32);
 
+using flint::exl3::ApplyMma;
+using flint::exl3::FragmentOffset;
+
 // One warp owns a full 128-element Hadamard vector (four floats per lane).
 __device__ void Hadamard(float (&v)[4]) {
 #pragma unroll
@@ -48,17 +51,12 @@ __device__ void Hadamard(float (&v)[4]) {
   }
 }
 
-// Lane order of the two FP16 B fragments (high part and scaled residual).
-__device__ size_t FragmentOffset(unsigned row, int k, int col, int low) {
-  int j = col % 32;
-  int inner = j / 2 % 4 * 8 + j / 16 * 4 + j / 8 % 2 * 2 + j % 2;
-  return size_t(row) * (2 * k) + (low * k + col / 32 * 32 + inner);
-}
 __device__ void StoreCompensated(__half* dst, int row, int k, int col, float x) {
   __half hi = __float2half_rn(x);
   dst[FragmentOffset(row, k, col, 0)] = hi;
   dst[FragmentOffset(row, k, col, 1)] = __float2half_rn((x - __half2float(hi)) * kResidualScale);
 }
+
 __global__ void PrepareMoeInput(MoeMmaParams p, __half* dst, int rows, MoeGroupParams g) {
   if (blockIdx.x == 0) {
     flint::BuildMoeGroups<true>(g);
@@ -81,15 +79,6 @@ __global__ void PrepareMoeInput(MoeMmaParams p, __half* dst, int rows, MoeGroupP
   for (int j = 0; j < 4; ++j)
     StoreCompensated(dst, row, p.k, panel * kHadamardWidth + j * 32 + lane, x[j]);
 }
-__device__ void ApplyMma(const unsigned (&a)[4], const unsigned (&input)[2], float (&acc)[4]) {
-  // A is W-transpose (16 output columns); B is up to eight token rows.
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-      : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
-      : "r"(a[0]), "r"(a[2]), "r"(a[1]), "r"(a[3]), "r"(input[0]), "r"(input[1]));
-}
-
 template <int K2, int K, int RowGroups>
 __device__ void Project(MoeMmaParams p, ExpertProjection expert, unsigned begin, int rows,
                         int panel) {

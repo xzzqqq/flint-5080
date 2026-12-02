@@ -66,8 +66,9 @@ __device__ void ExpandTile(const short* src, float (&weight)[16][17], int word_s
     // the 48 new bits as a pair of registers for each lane.
     int base = (lane / 2) * 3;
     bool odd = lane & 1;
-    unsigned a = flint::exl3::PackedWord(src, odd ? base + 1 : (base ? base - 1 : words - 1));
-    unsigned b = flint::exl3::PackedWord(src, base + (odd ? 2 : 0));
+    unsigned a = flint::exl3::PackedWord(
+        src, word_stride * (odd ? base + 1 : (base ? base - 1 : words - 1)));
+    unsigned b = flint::exl3::PackedWord(src, word_stride * (base + (odd ? 2 : 0)));
     unsigned peer = __shfl_xor_sync(0xffffffff, a, 1);
     history = odd ? a : __funnelshift_l(b, a, 16);
     upcoming = odd ? b : __funnelshift_l(peer, b, 16);
@@ -107,14 +108,14 @@ __device__ __forceinline__ void DotTiles(const short* trellis, const float* x, i
                                          bool segmented = false) {
   int lane = threadIdx.x % 32, half = lane / 16, col = lane % 16;
   const int ntiles = n / 16;
-  const int pack = segmented ? k / flint::exl3::kMoePackChannels : 1;
+  const int pack = segmented ? (K2 == 12 ? 4 : k / flint::exl3::kMoePackChannels) : 1;
   for (int kt = begin; kt < end; ++kt) {
     const short* src;
     if (segmented) {
       const int group = kt / pack;
-      const size_t offset = flint::exl3::SegmentedWordOffset<K2>(
-          group / flint::exl3::kMoeGroupsPerSegment, tile, ntiles,
-          group % flint::exl3::kMoeGroupsPerSegment, 0, pack);
+      const int groups = K2 == 12 ? k / 768 : flint::exl3::kMoeGroupsPerSegment;
+      const size_t offset =
+          ((size_t(group / groups) * ntiles + tile) * groups + group % groups) * (4 * K2 * pack);
       src = trellis + 2 * (offset + kt % pack);
     } else {
       src = trellis + (size_t(kt) * ntiles + tile) * (8 * K2);
@@ -244,7 +245,7 @@ __global__ void DenseMatmul(DenseExl3Params p) {
   int end = begin + chunk + (split < extra);
   float sums[row_pairs] = {};
   DotTiles<K2, TM>(p.trellis, p.rotated + size_t(first_row) * p.k, p.rows - first_row, p.k, p.n,
-                   tile, begin, end, weight[warp], sums);
+                   tile, begin, end, weight[warp], sums, p.trellis_segmented);
 #pragma unroll
   for (int pair = 0; pair < row_pairs; ++pair) {
     int r = 2 * pair + lane / 16;

@@ -21,6 +21,7 @@
 #include "model/submodules.h"
 #include "model/visit_plan.h"
 #include "ops/attention_ops.h"
+#include "ops/exl3_dense_ops.h"
 #include "ops/exl3_moe_ops.h"
 #include "ops/moe_ops.h"
 #include "ops/norm_ops.h"
@@ -253,6 +254,98 @@ void CheckPackedMoeTiles(const ExpertProjection* table, Fixture& f) {
   }
 }
 
+// Check the unrounded SIMT partials using the same weights in physical K-major order.
+void DenseLayoutParity(const Exl3MatrixView& mat) {
+  int k = mat.k, n = mat.n, groups = k / 768, nt = n / 16;
+  std::vector<uint32_t> packed(size_t(k / 16) * nt * 48), raw(packed.size());
+  Check(cudaMemcpy(packed.data(), mat.trellis, packed.size() * sizeof(uint32_t),
+                   cudaMemcpyDeviceToHost));
+  for (int kt = 0; kt < k / 16; ++kt) {
+    int segment = kt / (4 * groups), group = kt / 4 % groups;
+    for (int col = 0; col < nt; ++col)
+      for (int word = 0; word < 48; ++word)
+        raw[(kt * nt + col) * 48 + word] =
+            packed[(((segment * nt + col) * groups + group) * 48 + word) * 4 + kt % 4];
+  }
+  Buffer<uint32_t> unpacked(raw);
+  std::vector<float> x(20 * k);
+  for (size_t i = 0; i < x.size(); ++i) x[i] = float(int(i % 127) - 63) / 64;
+  Buffer<float> input(x);
+  for (int t : {1, 8, 20}) {
+    int splits = flint_exl3_dense_splits(t, k);
+    Buffer<float> out(t * splits * n);
+    for (bool match : {false, true}) {
+      DenseExl3Params p{mat.trellis, input.get(), out.get(), t, k, n, 12, splits, match, 1};
+      Check(flint_exl3_dense_matmul(p, nullptr));
+      auto a = out.read();
+      p.trellis = reinterpret_cast<const short*>(unpacked.get());
+      p.trellis_segmented = 0;
+      Check(flint_exl3_dense_matmul(p, nullptr));
+      auto b = out.read();
+      Require(!std::memcmp(a.data(), b.data(), a.size() * sizeof(float)),
+              "segmented SIMT partials");
+    }
+  }
+}
+
+void DenseMmaGolden(const LayerWeightsView& layer, const Gemm& g, ScratchArenaView ws) {
+  DenseLayoutParity(layer.q_proj);
+  DenseLayoutParity(layer.o_proj);
+  const Exl3MatrixView* matrices[]{&layer.q_proj, &layer.k_proj, &layer.v_proj, &layer.o_gate_proj};
+  DenseMmaParams empty{};
+  Require(flint_dense_qkvg(empty, nullptr) == cudaErrorInvalidValue &&
+              flint_dense_output(empty, nullptr) == cudaErrorInvalidValue,
+          "empty dense MMA");
+  for (int t : {1, 8, 20, 40}) {
+    std::vector<uint16_t> values(t * (3 * 2304 + 3072));
+    uint32_t state = 5080;
+    for (auto& x : values) {
+      state = 1664525u * state + 1013904223u;
+      x = B(float(int(state >> 24) - 128) / 128);
+    }
+    Buffer<uint16_t> inputs(values), outputs(t * 8192), gated(t * 3072), projected(t * 2304);
+    Buffer<uint16_t> fragments(t * 2 * 4 * 2304);
+    Buffer<float> partials(t * std::max(8192 * flint_dense_mma_splits(t, 2304),
+                                        2304 * flint_dense_mma_splits(t, 3072)));
+    DenseMmaParams p{.fragments = fragments.get(), .partials = partials.get(), .rows = t};
+    auto check = [&](const Exl3MatrixView& m, const DenseProjection& projection,
+                     const void* input) {
+      Buffer<uint16_t> ref(t * m.n);
+      RunExl3Linear(g, ws, m, input, ref.get(), t);
+      auto expected = ref.read();
+      std::vector<uint16_t> actual(expected.size());
+      Check(
+          cudaMemcpy(actual.data(), projection.output, actual.size() * 2, cudaMemcpyDeviceToHost));
+      double peak = 0, energy = 0;
+      for (auto bits : expected) {
+        double x = BFloat(bits);
+        peak = std::max(peak, std::abs(x));
+        energy += x * x;
+      }
+      CompareBF("dense MMA t=" + std::to_string(t) + " n=" + std::to_string(m.n), actual, expected,
+                0.008 * peak, 0.0003 * std::sqrt(energy / expected.size()));
+    };
+    size_t offset = 0;
+    for (int i = 0; i < 4; ++i) {
+      auto& m = *matrices[i];
+      p.matrix[i] = {m.trellis, m.suh, m.svh, inputs.get() + (i % 3) * t * 2304,
+                     outputs.get() + offset};
+      offset += t * m.n;
+    }
+    Check(flint_dense_qkvg(p, nullptr));
+    for (int i = 0; i < 4; ++i) check(*matrices[i], p.matrix[i], p.matrix[i].input);
+    const auto& o = layer.o_proj;
+    auto input = inputs.get() + 3 * t * 2304;
+    p.matrix[0] = {o.trellis, o.suh, o.svh, input, projected.get()};
+    Check(flint_dense_output(p, nullptr));
+    check(o, p.matrix[0], input);
+    p.gate = p.matrix[3].output;
+    Check(flint_gated_mul_sigmoid({input, p.gate, gated.get(), t * 3072}, nullptr));
+    Check(flint_dense_output(p, nullptr));
+    check(o, p.matrix[0], gated.get());
+  }
+}
+
 void Golden(const char* dir, const char* file, const Gemm& g) {
   Fixture f{SafetensorsFile::Open(file), {}};
   auto model = WeightsArena::Load(dir);
@@ -270,6 +363,7 @@ void Golden(const char* dir, const char* file, const Gemm& g) {
       g.stream()));
   CompareBF(f, "block_residual.layer_1.block", embed, 0, 0);
   Exl(f, g, ws.view());
+  if (m.layers[0].q_proj.trellis_segmented) DenseMmaGolden(m.layers[0], g, ws.view());
   for (int layer : {0, 5}) {
     const auto& l = m.layers[layer];
     bool full = layer == 5;
@@ -976,6 +1070,18 @@ int main(int argc, char** argv) {
       Buffer<float> tile(32 * 32), out(32 * 32);
       tile.zero();
       warm.Multiply(tile.get(), tile.get(), out.get(), 32, 32, 32, FLINT_F32, FLINT_F32, false);
+      if (argc == 5) {
+        auto file = SafetensorsFile::Open(std::filesystem::path(argv[2]) / "model.safetensors");
+        const auto tag = file.metadata().find("layout_tag");
+        if (tag != file.metadata().end() && tag->second == "moe_attn_segmented") {
+          // Prime the same dense, MoE and cuBLAS kernels as the measured fixture.
+          // CUDA retains lazily loaded code across independent arena lifetimes.
+          auto cold = FreeBytes();
+          Golden(argv[2], argv[4], warm);
+          std::cout << "cold golden warmup delta bytes " << int64_t(cold) - int64_t(FreeBytes())
+                    << std::endl;
+        }
+      }
       Check(cudaDeviceSynchronize());
     }
     size_t before = FreeBytes();

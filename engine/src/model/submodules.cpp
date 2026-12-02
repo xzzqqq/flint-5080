@@ -7,6 +7,7 @@
 #include "loader/kv_layout.h"
 #include "loader/scratch_workspace.h"
 #include "ops/attention_ops.h"
+#include "ops/exl3_dense_ops.h"
 #include "ops/exl3_moe_ops.h"
 #include "ops/moe_ops.h"
 #include "ops/norm_ops.h"
@@ -68,9 +69,9 @@ void RunExl3Linear(const Gemm& g, ScratchArenaView scratch, const Exl3MatrixView
   auto rotated = ws.Take<float>(size_t(rows) * k);
   auto projected = ws.Take<float>(size_t(rows) * splits * n);
   CheckCuda(flint_wht128_scale_in({x, mat.suh, rotated, rows, k, input, FLINT_F32}, s));
-  CheckCuda(flint_exl3_dense_matmul(
-      {mat.trellis, rotated, projected, rows, k, n, mat.k2, splits, g.match_batched_reductions()},
-      s));
+  CheckCuda(flint_exl3_dense_matmul({mat.trellis, rotated, projected, rows, k, n, mat.k2, splits,
+                                     g.match_batched_reductions(), mat.trellis_segmented},
+                                    s));
   CheckCuda(
       flint_wht128_scale_out_split({projected, mat.svh, y, rows, n, FLINT_F32, output}, splits, s));
 }
@@ -82,17 +83,34 @@ int AttentionSplits(const KvStateArenaView& cache, bool full, int rows, int posi
   return flint_attention_splits(full ? cache.max_full_seq_len : cache.swa_window);
 }
 
+constexpr int kCombinedWidth = 2 * (model::kQDim + model::kKvDim);
+
+DenseProjection Projection(const Exl3MatrixView& matrix, const void* input, void* output) {
+  return {matrix.trellis, matrix.suh, matrix.svh, input, output};
+}
+void DenseScratch(DenseMmaParams& p, ScratchWorkspace ws, int matrices, int k, int n) {
+  p.fragments = ws.Take<uint16_t>(size_t(p.rows) * 2 * matrices * k);
+  p.partials = ws.Take<float>(size_t(p.rows) * flint_dense_mma_splits(p.rows, k) * n);
+}
+
 // AttentionChunk's nine BF16 buffers stay live across projections. EXL3 and
 // the Flash partials use the same tail, so budget their maximum, not their sum.
-size_t PrefillAttentionBytes(int rows, int splits) {
+size_t PrefillAttentionBytes(int rows, int splits, bool dense_mma) {
   using namespace model;
   auto aligned = [](size_t bytes) { return (bytes + 255) & ~size_t(255); };
   auto bf = [&](int width) { return aligned(size_t(rows) * width * sizeof(uint16_t)); };
   size_t live = 3 * bf(kQDim) + 2 * bf(kKvDim) + bf(kRelProjDim) + bf(kNumQHeads * kRelExtent) +
                 bf(kNumQHeads) + bf(kDynConvProjDim);
-  // For rows > 8 EXL3 uses one split. Q and O have the largest (k+n).
+  // Canonical prefill uses one split, and Q and O have the largest (k+n).
   size_t projections = aligned(size_t(rows) * kHiddenSize * sizeof(float)) +
                        aligned(size_t(rows) * kQDim * sizeof(float));
+  if (dense_mma) {
+    auto dense_bytes = [&](int matrices, int k, int n) {
+      return size_t(rows) * sizeof(float) * (matrices * k + flint_dense_mma_splits(rows, k) * n);
+    };
+    projections =
+        std::max(dense_bytes(4, kHiddenSize, kCombinedWidth), dense_bytes(1, kQDim, kHiddenSize));
+  }
   size_t partials =
       splits == 1
           ? 0
@@ -122,13 +140,23 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
       RunParityRowMatmul(g, ws.rest, input, weight, output, m, n, k, FLINT_BF16, FLINT_BF16,
                          transpose);
   };
-  RunExl3Linear(g, ws.rest, l.q_proj, b.q, q, t);
+  const bool dense_mma = !g.match_batched_reductions() && l.q_proj.trellis_segmented;
+  if (dense_mma) {
+    DenseMmaParams p{.matrix = {Projection(l.q_proj, b.q, q), Projection(l.k_proj, b.k, k),
+                                Projection(l.v_proj, b.v, v), Projection(l.o_gate_proj, b.q, gate)},
+                     .output_trellis = l.o_proj.trellis,
+                     .rows = t};
+    DenseScratch(p, ws, 4, model::kHiddenSize, kCombinedWidth);
+    CheckCuda(flint_dense_qkvg(p, s));
+  } else {
+    RunExl3Linear(g, ws.rest, l.q_proj, b.q, q, t);
+  }
   CheckCuda(
       flint_q_norm_clip({q, l.q_l2_clip_scale, q, t, b.position, full, b.d_pos, chunk_offset}, s));
   for (int j = 0; j < 2; ++j) {
     const void* input = j ? b.v : b.k;
     auto kv = j ? v : k;
-    RunExl3Linear(g, ws.rest, j ? l.v_proj : l.k_proj, input, kv, t);
+    if (!dense_mma) RunExl3Linear(g, ws.rest, j ? l.v_proj : l.k_proj, input, kv, t);
     ConvParams conv{kv,
                     j ? l.v_sconv : l.k_sconv,
                     delta,
@@ -187,6 +215,12 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
     CheckCuda(
         flint_kv_cache_write({k, v, ck, cv, t, b.position, cap, !full, b.d_pos, chunk_offset}, s));
   }
+  if (dense_mma) {
+    DenseMmaParams p{.matrix = {Projection(l.o_proj, gated, b.y)}, .gate = gate, .rows = t};
+    DenseScratch(p, ws, 1, model::kQDim, model::kHiddenSize);
+    CheckCuda(flint_dense_output(p, s));
+    return;
+  }
   RunExl3Linear(g, ws.rest, l.o_gate_proj, b.q, gate, t);
   CheckCuda(flint_gated_mul_sigmoid({gated, gate, gated, t * model::kQDim}, s));
   RunExl3Linear(g, ws.rest, l.o_proj, gated, b.y, t);
@@ -205,8 +239,8 @@ void Attention(const Gemm& g, ScratchArenaView scratch, const LayerWeightsView& 
     int count = std::min(chunk_limit, t - row);
     while (count > 8 &&
            PrefillAttentionBytes(
-               count, AttentionSplits(cache, full, count, b.d_pos ? -1 : b.position + row)) >
-               scratch.bytes)
+               count, AttentionSplits(cache, full, count, b.d_pos ? -1 : b.position + row),
+               !g.match_batched_reductions() && l.q_proj.trellis_segmented) > scratch.bytes)
       count = (count - 1) / 8 * 8;
     size_t offset = size_t(row) * model::kHiddenSize;
     AttentionChunk(

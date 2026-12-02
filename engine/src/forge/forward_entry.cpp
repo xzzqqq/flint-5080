@@ -15,7 +15,7 @@ struct ForwardContext {
     if (w.has_draft) speculative.emplace(w, kv, draft_scratch, runner);
   }
 };
-extern "C" int flint_forward_supports_moe_k12k6() { return 2; }
+extern "C" int flint_forward_supports_moe_k12k6() { return 3; }
 uint32_t flint_forward_abi_version() { return FLINT_FORWARD_ABI_VERSION; }
 ForwardContext* flint_forward_create(const ModelWeightsView* weights, const KvStateArenaView* kv,
                                      const ScratchArenaView* scratch, void* stream) {
