@@ -189,3 +189,182 @@ int flint_residual_softmax(float* scores, int rows, int states, float scale, voi
   Softmax<<<rows, 8, 0, static_cast<cudaStream_t>(s)>>>(scores, states, scale);
   return cudaGetLastError();
 }
+
+namespace {
+// One squared norm per state, followed by one dot-product row per query.
+constexpr int kMaxStats = 5 * kStates;
+constexpr int kChannels = 2304;
+constexpr int kStripeQuads = kWarps * 32 / 4;
+constexpr int kStripes = kChannels / (kWarps * 32);
+constexpr int kWarpQuads = kStripes * 8;
+constexpr int ResidualSplits(int t) { return t > 16 ? 1 : t <= 3 ? 16 : 8; }
+__device__ float4 LoadB4(const void* ptr, int i) {
+  uint2 v = static_cast<const uint2*>(ptr)[i];
+  auto lo =
+      __bfloat1622float2(__nv_bfloat162_raw{(unsigned short)v.x, (unsigned short)(v.x >> 16)});
+  auto hi =
+      __bfloat1622float2(__nv_bfloat162_raw{(unsigned short)v.y, (unsigned short)(v.y >> 16)});
+  return {lo.x, lo.y, hi.x, hi.y};
+}
+__device__ float4 State4(const ResidualParams& r, int b, int row, int i) {
+  int offset = row * (r.width / 4) + i;
+  if (b < r.num_blocks) return LoadB4(r.blocks, b * r.tokens * (r.width / 4) + offset);
+  if (r.partial_type == FLINT_F32) return static_cast<const float4*>(r.partial)[offset];
+  return LoadB4(r.partial, offset);
+}
+__device__ const float4* Query4(const FastResidualParams& p, int q) {
+  if (p.base.query) return reinterpret_cast<const float4*>(p.base.query + q * p.base.width);
+  const float* src = q == 1 || q == 2 ? p.kv : p.qm;
+  return reinterpret_cast<const float4*>(src + (2 * p.cross_pass_layer + (q >= 2)) * p.base.width);
+}
+// An eight-lane group owns one statistic for one of the original eight
+// channel warps. Each lane accumulates four adjacent columns independently,
+// preserving the old FMA chains and warp tree for the scores and diagonal.
+template <bool Prefill>
+__device__ void ResidualStats(const FastResidualParams& p, int t, float* stats) {
+  const int nb = p.base.num_blocks + 1, count = nb * (1 + p.base.queries);
+  int lane = threadIdx.x % 8;
+  int first = Prefill ? 0 : blockIdx.x % 8;
+  int partitions = Prefill ? 1 : gridDim.x / 8;
+  int partition = Prefill ? 0 : blockIdx.x / 8;
+  __shared__ float4 tile[Prefill ? 1 : (kStates + 4) * kWarpQuads];
+  if constexpr (!Prefill) {
+    for (int i = threadIdx.x; i < (nb + p.base.queries) * kWarpQuads; i += blockDim.x) {
+      int col = i % kWarpQuads, row = i / kWarpQuads,
+          c = (col / 8) * kStripeQuads + first * 8 + col % 8;
+      tile[i] = row < nb ? State4(p.base, row, t, c) : Query4(p, row - nb)[c];
+    }
+    __syncthreads();
+  }
+  for (int task = threadIdx.x / 8; task < (Prefill ? 8 : 1) * count; task += blockDim.x / 8) {
+    int warp = first + task / count, stat = task % count;
+    if (stat % partitions != partition) continue;
+    const int a = stat % nb, row = stat / nb;
+    float4 v{};
+#pragma unroll
+    for (int i = 0; i < kStripes; ++i) {
+      int c = i * kStripeQuads + warp * 8 + lane;
+      float4 x, y;
+      if constexpr (Prefill) {
+        x = State4(p.base, a, t, c);
+        y = row ? Query4(p, row - 1)[c] : x;
+      } else {
+        x = tile[a * kWarpQuads + i * 8 + lane];
+        y = row ? tile[(nb + row - 1) * kWarpQuads + i * 8 + lane] : x;
+      }
+      v = {fmaf(x.x, y.x, v.x), fmaf(x.y, y.y, v.y), fmaf(x.z, y.z, v.z), fmaf(x.w, y.w, v.w)};
+    }
+    unsigned mask = 0xffu << ((threadIdx.x % 32) - lane);
+    for (int d = 4; d; d /= 2) {
+      v.x += __shfl_down_sync(mask, v.x, d, 8);
+      v.y += __shfl_down_sync(mask, v.y, d, 8);
+      v.z += __shfl_down_sync(mask, v.z, d, 8);
+      v.w += __shfl_down_sync(mask, v.w, d, 8);
+    }
+    if (!lane) stats[warp * kMaxStats + stat] = (v.x + v.z) + (v.y + v.w);
+  }
+}
+__global__ void BlockResidualStats(FastResidualParams p, float* stats) {
+  ResidualStats<false>(p, blockIdx.y, stats + blockIdx.y * 8 * kMaxStats);
+}
+template <bool Prefill>
+__global__ void BlockResidualApply(FastResidualParams p, const float* partials) {
+  __shared__ float stats[kMaxStats], weights[4][8];
+  const auto& r = p.base;
+  int t = Prefill ? blockIdx.x : blockIdx.y;
+  int span = r.width / 4, nb = r.num_blocks + 1;
+  if constexpr (Prefill) {
+    __shared__ float warp_stats[8 * kMaxStats];
+    ResidualStats<true>(p, t, warp_stats);
+    __syncthreads();
+    partials = warp_stats;
+  } else
+    partials += t * 8 * kMaxStats;
+  if (threadIdx.x < nb * (r.queries + 1)) {
+    float sum = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) sum += partials[w * kMaxStats + threadIdx.x];
+    stats[threadIdx.x] = sum;
+  }
+  __syncthreads();
+  int q = threadIdx.x / 8, b = threadIdx.x % 8;
+  if (q < r.queries) {
+    unsigned mask = 0xffu << ((q % 4) * 8);
+    float inv = 0, score = -CUDART_INF_F;
+    if (b < nb) {
+      inv = rsqrtf(stats[b] / r.width + 1e-6f);
+      score = stats[(q + 1) * nb + b] * inv * rsqrtf(float(r.width));
+    }
+    float peak = score;
+    for (int d = 4; d; d /= 2) peak = fmaxf(peak, __shfl_xor_sync(mask, peak, d, 8));
+    float e = expf(score - peak), total = e;
+    for (int d = 4; d; d /= 2) total += __shfl_xor_sync(mask, total, d, 8);
+    weights[q][b] = (e / total) * inv;
+  }
+  __syncthreads();
+  // Each apply CTA owns an entire row. Keeping the FP32 mixture in shared
+  // memory lets it use the reference RMS tree, including the rounded mixture.
+  __shared__ float4 mixed[kChannels / 4];
+  __shared__ float sums[512];
+  int first_query = Prefill ? 0 : blockIdx.x;
+  int end_query = Prefill ? r.queries : first_query + 1;
+  for (int j = first_query; j < end_query; ++j) {
+    auto store = [&](int i, float4 y, float inv) {
+      int dst = (j * r.tokens + t) * (r.width / 4) + i;
+      if (p.normalized) {
+        float4 w = LoadB4(p.norm_weights[j], i);
+        auto* out = static_cast<__nv_bfloat162*>(p.normalized) + 2 * dst;
+        out[0] = __floats2bfloat162_rn(y.x * inv * w.x, y.y * inv * w.y);
+        out[1] = __floats2bfloat162_rn(y.z * inv * w.z, y.w * inv * w.w);
+      } else
+        reinterpret_cast<float4*>(r.y)[dst] = y;
+    };
+    for (int i = threadIdx.x; i < span; i += blockDim.x) {
+      float4 y{};
+      for (int a = 0; a < nb; ++a) {
+        float4 x = State4(r, a, t, i);
+        float w = weights[j][a];
+        y = {fmaf(w, x.x, y.x), fmaf(w, x.y, y.y), fmaf(w, x.z, y.z), fmaf(w, x.w, y.w)};
+      }
+      mixed[i] = y;
+    }
+    {
+      __syncthreads();
+      float inv = flint::row::InvRms(
+          r.width, [&](int c) { return reinterpret_cast<const float*>(mixed)[c]; }, sums);
+      if (!threadIdx.x && p.inv_rms_out) p.inv_rms_out[j * r.tokens + t] = inv;
+      for (int i = threadIdx.x; i < span; i += blockDim.x) store(i, mixed[i], inv);
+      __syncthreads();
+    }
+  }
+}
+}  // namespace
+size_t flint_block_residual_scratch_bytes(int tokens) {
+  return tokens > 0 && tokens <= 16 ? size_t(tokens) * 8 * kMaxStats * sizeof(float) : 0;
+}
+int flint_block_residual_fast(FastResidualParams p, void* scratch, void* s) {
+  const auto& r = p.base;
+  if (r.width != kChannels || r.tokens < 1 || r.num_blocks < 0 || r.num_blocks >= 8 ||
+      r.queries < 1 || r.queries > (p.normalized ? 3 : 4) || r.block_type != FLINT_BF16 ||
+      (r.partial_type != FLINT_F32 && r.partial_type != FLINT_BF16) ||
+      (!r.query && (!p.qm || !p.kv || p.cross_pass_layer < 0 || p.cross_pass_layer >= 12)))
+    return cudaErrorInvalidValue;
+  if (!r.partial || (r.num_blocks && !r.blocks)) return cudaErrorInvalidValue;
+  if (p.normalized) {
+    for (int q = 0; q < r.queries; ++q)
+      if (!p.norm_weights[q]) return cudaErrorInvalidValue;
+  } else if (!r.y || !p.inv_rms_out)
+    return cudaErrorInvalidValue;
+  auto stream = static_cast<cudaStream_t>(s);
+  if (r.tokens > 16) {
+    BlockResidualApply<true><<<r.tokens, 512, 0, stream>>>(p, nullptr);
+  } else {
+    if (!scratch) return cudaErrorInvalidValue;
+    dim3 grid(ResidualSplits(r.tokens), r.tokens);
+    auto* parts = static_cast<float*>(scratch);
+    BlockResidualStats<<<grid, 128, 0, stream>>>(p, parts);
+    if (auto err = cudaGetLastError()) return err;
+    BlockResidualApply<false><<<dim3(r.queries, r.tokens), 512, 0, stream>>>(p, parts);
+  }
+  return cudaGetLastError();
+}

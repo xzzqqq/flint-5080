@@ -26,6 +26,7 @@
 #include "ops/moe_ops.h"
 #include "ops/norm_ops.h"
 #include "ops/sconv_ops.h"
+#include "ops/small_bf16_ops.h"
 
 namespace {
 using namespace flint;
@@ -1036,7 +1037,261 @@ void SyntheticComposition(const Gemm& g) {
             "synthetic controller");
 }
 
+// Dyadic samples keep data movement and the small projection oracles exact.
+// Independent seeds distinguish heads, gates, history, and adjacent token rows.
+std::vector<float> Samples(size_t n, unsigned seed, float scale = 1.f / 16) {
+  std::vector<float> v(n);
+  for (auto& x : v) {
+    seed = 1664525u * seed + 1013904223u;
+    x = (int(seed >> 27) - 16) * scale;
+  }
+  return v;
+}
+std::vector<uint16_t> BfSamples(size_t n, unsigned seed, float scale = 1.f / 16) {
+  auto src = Samples(n, seed, scale);
+  std::vector<uint16_t> v(n);
+  std::transform(src.begin(), src.end(), v.begin(), B);
+  return v;
+}
+std::vector<float> RowInverses(const std::vector<float>& x, int width) {
+  std::vector<float> inv(x.size() / width);
+  for (size_t t = 0; t < inv.size(); ++t) {
+    double ss = 0;
+    for (int c = 0; c < width; ++c) {
+      double value = x[t * width + c];
+      ss += value * value;
+    }
+    inv[t] = 1 / std::sqrt(ss / width + 1e-6);
+  }
+  return inv;
+}
+void FastResidualTest(int t) {
+  constexpr int h = 2304, nb = 7, layer = 9;
+  int n = t * h;
+  Buffer<uint16_t> blocks(BfSamples(nb * n, 11)), norms(BfSamples(3 * h, 12)),
+      last(BfSamples(n, 13));
+  Buffer<float> partial(Samples(n, 13)), qm(Samples(24 * h, 14)), kv(Samples(24 * h, 15)),
+      merged(4 * h);
+  Check(flint_merge_cross_pass_queries({qm.get(), kv.get(), merged.get(), layer, h}, nullptr));
+  Buffer<char> scratch(std::max<size_t>(1, flint_block_residual_scratch_bytes(t)));
+  for (int q : {1, 3, 4}) {
+    Buffer<float> ref(q * n), out(q * n), inv(q * t);
+    ResidualParams r{
+        blocks.get(), partial.get(), q == 4 ? merged.get() : qm.get(), ref.get(), nb, t, h, q,
+        FLINT_BF16,   FLINT_F32};
+    if (q == 4) {
+      r.partial = last.get();
+      r.partial_type = FLINT_BF16;
+      r.num_blocks = 1;
+    }
+    Check(flint_block_residual_fused(r, 1, nullptr));
+    FastResidualParams p{.base = r,
+                         .qm = qm.get(),
+                         .kv = kv.get(),
+                         .cross_pass_layer = layer,
+                         .inv_rms_out = inv.get()};
+    p.base.y = out.get();
+    if (q == 4) p.base.query = nullptr;
+    Check(flint_block_residual_fast(p, scratch.get(), nullptr));
+    auto expected = ref.read();
+    Compare("fast residual", out.read(), expected, 0, 0);
+    Compare("residual inverse RMS", inv.read(), RowInverses(expected, h), 2e-6, 6e-7);
+    if (q == 4) continue;
+    Buffer<uint16_t> normalized(q * n), reference(q * n);
+    for (int j = 0; j < q; ++j) {
+      p.norm_weights[j] = norms.get() + j * h;
+      Check(flint_rmsnorm({ref.get() + j * n, p.norm_weights[j], reference.get() + j * n, nullptr,
+                           t, h, FLINT_F32, FLINT_BF16},
+                          nullptr));
+    }
+    p.base.y = nullptr;
+    p.inv_rms_out = nullptr;
+    p.normalized = normalized.get();
+    Check(flint_block_residual_fast(p, scratch.get(), nullptr));
+    CompareBF("residual weighted norm", normalized.read(), reference.read(), t > 16 ? 0 : 0.015625,
+              t > 16 ? 0 : 0.00015);
+  }
+}
+void SublayerConvTest(int t) {
+  constexpr int h = 2304;
+  int n = t * h;
+  auto hidden = BfSamples(n, 21);
+  auto partial = Samples(n, 22), history = Samples(h * 3, 23);
+  Buffer<uint16_t> x(BfSamples(n, 24)), weight(BfSamples(4 * h, 25)), rounded(n), original(hidden);
+  for (bool trace : {false, true})
+    for (int mode = 0; mode < 3; ++mode) {
+      Buffer<float> state(history), ref_state(history), log(h * (3 + t)), ref_log(h * (3 + t)),
+          p(partial), r(partial);
+      Buffer<uint16_t> y(hidden), expected(hidden), saved(n);
+      ConvParams conv{x.get(),
+                      weight.get(),
+                      nullptr,
+                      ref_state.get(),
+                      rounded.get(),
+                      t,
+                      h,
+                      FLINT_BF16,
+                      FLINT_BF16,
+                      trace ? ref_log.get() : nullptr};
+      Check(flint_static_sconv(conv, nullptr));
+      if (mode == 2)
+        Check(flint_add_residual(r.get(), rounded.get(), expected.get(), n, FLINT_BF16, nullptr));
+      else {
+        Check(flint_cast({rounded.get(), r.get(), n, FLINT_BF16, FLINT_F32}, nullptr));
+        if (mode == 0)
+          Check(flint_add_residual(r.get(), original.get(), r.get(), n, FLINT_F32, nullptr));
+      }
+      conv.state = state.get();
+      conv.trace = trace ? log.get() : nullptr;
+      Check(flint_fused_sublayer_sconv(
+          {conv, y.get(), p.get(), mode == 1 ? saved.get() : nullptr, mode == 2}, nullptr));
+      Require(y.read() == expected.read() && p.read() == r.read(), "sublayer residual");
+      if (mode == 1) Require(saved.read() == hidden, "sublayer boundary carry");
+      Require(state.read() == ref_state.read(), "sublayer state");
+      if (trace) Require(log.read() == ref_log.read(), "sublayer trace");
+    }
+}
+// Several exact products from different K splits, with distinct K and V matrices.
+std::vector<uint16_t> SparseProjection(int rows, int cols, unsigned seed) {
+  std::vector<uint16_t> w(rows * cols);
+  for (int r = 0; r < rows; ++r)
+    for (int j = 0; j < 4; ++j) {
+      seed = 1664525u * seed + 1013904223u;
+      w[r * cols + j * (cols / 4) + (seed >> 12) % (cols / 4)] = B((int(seed >> 29) - 3) * 0.125f);
+    }
+  return w;
+}
+void QkvPrepTest(const Gemm& g, int t) {
+  constexpr int h = 2304, c = 1024, qdim = 3072;
+  auto q = BfSamples(t * qdim, 31, 0.25f);
+  auto history = Samples(2 * 3 * c, 32);
+  Buffer<uint16_t> x(BfSamples(2 * t * c, 33, 0.25f)), w(BfSamples(2 * 4 * c, 34)),
+      scale(BfSamples(qdim, 35, 0.25f)), inputs(BfSamples(2 * t * h, 36)),
+      kw(SparseProjection(32, h, 37)), vw(SparseProjection(32, h, 38)), delta(2 * t * 32);
+  for (int j = 0; j < 2; ++j)
+    g.Multiply(inputs.get() + j * t * h, j ? vw.get() : kw.get(), delta.get() + j * t * 32, t, 32,
+               h, FLINT_BF16, FLINT_BF16, true);
+  int splits = flint_kv_weight_splits(t);
+  Buffer<float> parts(2 * splits * t * 32);
+  if (t <= 16) {
+    Check(flint_kv_weight_proj_fused(
+        {{inputs.get(), inputs.get() + t * h}, {kw.get(), vw.get()}, parts.get(), t}, nullptr));
+    auto split = parts.read();
+    auto expected = delta.read();
+    for (int j = 0; j < 2; ++j)
+      for (int i = 0; i < t * 32; ++i) {
+        float sum = 0;
+        for (int s = 0; s < splits; ++s) sum += split[(j * splits + s) * t * 32 + i];
+        Require(B(sum) == expected[j * t * 32 + i], "KV split projection");
+      }
+  }
+  for (bool full : {false, true})
+    for (bool trace : {false, true}) {
+      Buffer<uint16_t> qout(q), qref(q), out(2 * t * c), ref(2 * t * c);
+      Buffer<float> state(history), ref_state(history), log(2 * c * (3 + t)),
+          ref_log(2 * c * (3 + t));
+      FusedQkvPrepParams p{
+          .q = qout.get(), .q_scale = scale.get(), .position = 22000, .full = full};
+      Check(flint_q_norm_clip({qref.get(), scale.get(), qref.get(), t, p.position, full}, nullptr));
+      for (int j = 0; j < 2; ++j) {
+        ConvParams conv{x.get() + j * t * c,
+                        w.get() + j * 4 * c,
+                        delta.get() + j * t * 32,
+                        ref_state.get() + 3 * j * c,
+                        ref.get() + j * t * c,
+                        t,
+                        c,
+                        FLINT_BF16,
+                        FLINT_BF16,
+                        trace ? ref_log.get() + j * c * (3 + t) : nullptr};
+        Check(full ? flint_dynamic_sconv(conv, nullptr) : flint_static_sconv(conv, nullptr));
+        conv.y = out.get() + j * t * c;
+        conv.state = state.get() + 3 * j * c;
+        conv.trace = trace ? log.get() + j * c * (3 + t) : nullptr;
+        p.kv[j] = conv;
+      }
+      if (full && t <= 16) {
+        p.delta_parts = parts.get();
+        p.delta_splits = splits;
+      }
+      Check(flint_k_l2_clip({ref.get(), nullptr, ref.get(), t}, nullptr));
+      Check(flint_unweighted_rmsnorm({ref.get() + t * c, nullptr, ref.get() + t * c, nullptr, t * 8,
+                                      128, FLINT_BF16, FLINT_BF16},
+                                     nullptr));
+      Check(flint_fused_qkv_prep(p, nullptr));
+      Require(qout.read() == qref.read() && out.read() == ref.read(), "QKV prep");
+      Require(state.read() == ref_state.read(), "KV history");
+      if (trace) Require(log.read() == ref_log.read(), "KV trace");
+    }
+}
+void RelSinkTest(const Gemm& g, int t) {
+  Buffer<uint16_t> q(BfSamples(t * 2304, 41)), wr(SparseProjection(384, 2304, 42)),
+      ws(SparseProjection(24, 2304, 43)), scale(BfSamples(384, 44, 2.f)),
+      weights(BfSamples(16 * 1024, 45)), rel(t * 384), sink(t * 24), sink_ref(t * 24),
+      bias(t * 24 * 1024), bias_ref(t * 24 * 1024);
+  Buffer<char> scratch(flint_attn_rel_sink_scratch_bytes(t));
+  Buffer<int> pos(std::vector<int>{32000});
+  for (bool full : {false, true}) {
+    g.Multiply(q.get(), wr.get(), rel.get(), t, 384, 2304, FLINT_BF16, FLINT_BF16, true);
+    g.Multiply(q.get(), ws.get(), sink_ref.get(), t, 24, 2304, FLINT_BF16, FLINT_BF16, true);
+    Check(flint_rel_norm_clip({rel.get(), scale.get(), rel.get(), t, 100, full, pos.get(), 17},
+                              nullptr));
+    g.Multiply(rel.get(), weights.get(), bias_ref.get(), 24 * t, 1024, 16, FLINT_BF16, FLINT_BF16,
+               false);
+    Check(flint_attn_rel_sink_fused({q.get(), wr.get(), ws.get(), scale.get(), weights.get(),
+                                     bias.get(), sink.get(), t, full, 100, 17, pos.get()},
+                                    scratch.get(), nullptr));
+    Require(sink.read() == sink_ref.read(), "attention sink");
+    CompareBF("relative logits", bias.read(), bias_ref.read(), 0.03125, 0.0003);
+  }
+}
+void MessageGateTest(const Gemm& g, int t) {
+  constexpr int h = 2304;
+  int n = t * h;
+  auto xs = Samples(3 * n, 51), ms = Samples(3 * n, 52);
+  Buffer<float> x(xs), msg(ms), xi(RowInverses(xs, h)), mi(RowInverses(ms, h)), mixed(n);
+  Buffer<uint16_t> down(SparseProjection(3 * 64, 2 * h, 53)),
+      forget(BfSamples(3 * h * 64, 54, 1.f / 128)), gain(BfSamples(3 * h * 64, 55, 1.f / 128)),
+      norm(BfSamples(3 * h, 56)), y(3 * n), ref(3 * n);
+  auto scratch = ScratchArena::Allocate(2 << 20);
+  Buffer<char> work(flint_message_gate_scratch_bytes(3, t));
+  for (int gates : {1, 3})
+    for (bool shared : {false, true}) {
+      if (shared && gates == 1) continue;
+      MessageGateFusedParams p{.num_gates = gates, .tokens = t};
+      for (int j = 0; j < gates; ++j) {
+        int r = shared ? 0 : j;
+        ControllerWeightsView ctl{down.get() + j * 64 * 2 * h, forget.get() + j * h * 64,
+                                  gain.get() + j * h * 64};
+        p.gates[j] = {x.get() + r * n,  msg.get() + j * n,  xi.get() + r * t,
+                      mi.get() + j * t, ctl.down_weight,    ctl.forget_weight,
+                      ctl.gain_weight,  norm.get() + r * h, y.get() + j * n};
+        RunMessageGate(g, scratch.view(), ctl, p.gates[j].x, p.gates[j].msg, mixed.get(), t);
+        Check(flint_rmsnorm({mixed.get(), p.gates[j].norm_weight, ref.get() + j * n, nullptr, t, h,
+                             FLINT_F32, FLINT_BF16},
+                            nullptr));
+      }
+      Check(flint_message_gate_fused(p, work.get(), nullptr));
+      auto actual = y.read(), expected = ref.read();
+      actual.resize(gates * n);
+      expected.resize(gates * n);
+      CompareBF("batched gate norm", actual, expected, 0.03125, 0.001);
+    }
+}
+
+void FusedOperatorTests(const Gemm& g) {
+  for (int t : {1, 8, 16, 32}) {
+    FastResidualTest(t);
+    SublayerConvTest(t);
+    QkvPrepTest(g, t);
+    if (t <= 16) {
+      RelSinkTest(g, t);
+      MessageGateTest(g, t);
+    }
+  }
+}
 void Synthetic(const Gemm& g) {
+  FusedOperatorTests(g);
   SyntheticComposition(g);
   SyntheticExl();
   SyntheticNorm();
@@ -1070,6 +1325,8 @@ int main(int argc, char** argv) {
       Buffer<float> tile(32 * 32), out(32 * 32);
       tile.zero();
       warm.Multiply(tile.get(), tile.get(), out.get(), 32, 32, 32, FLINT_F32, FLINT_F32, false);
+      // Prime every synthetic kernel before measuring a second independent lifetime.
+      if (argc == 1) Synthetic(warm);
       if (argc == 5) {
         auto file = SafetensorsFile::Open(std::filesystem::path(argv[2]) / "model.safetensors");
         const auto tag = file.metadata().find("layout_tag");

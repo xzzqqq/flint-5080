@@ -12,6 +12,7 @@
 #include "ops/moe_ops.h"
 #include "ops/norm_ops.h"
 #include "ops/sconv_ops.h"
+#include "ops/small_bf16_ops.h"
 
 namespace flint {
 
@@ -95,12 +96,13 @@ void DenseScratch(DenseMmaParams& p, ScratchWorkspace ws, int matrices, int k, i
 
 // AttentionChunk's nine BF16 buffers stay live across projections. EXL3 and
 // the Flash partials use the same tail, so budget their maximum, not their sum.
-size_t PrefillAttentionBytes(int rows, int splits, bool dense_mma) {
+size_t PrefillAttentionBytes(int rows, int splits, bool dense_mma, bool fused_full) {
   using namespace model;
   auto aligned = [](size_t bytes) { return (bytes + 255) & ~size_t(255); };
   auto bf = [&](int width) { return aligned(size_t(rows) * width * sizeof(uint16_t)); };
   size_t live = 3 * bf(kQDim) + 2 * bf(kKvDim) + bf(kRelProjDim) + bf(kNumQHeads * kRelExtent) +
                 bf(kNumQHeads) + bf(kDynConvProjDim);
+  if (fused_full) live += bf(kDynConvProjDim);
   // Canonical prefill uses one split, and Q and O have the largest (k+n).
   size_t projections = aligned(size_t(rows) * kHiddenSize * sizeof(float)) +
                        aligned(size_t(rows) * kQDim * sizeof(float));
@@ -118,19 +120,27 @@ size_t PrefillAttentionBytes(int rows, int splits, bool dense_mma) {
   return live + std::max(projections, partials);
 }
 void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsView& l,
-                    const KvStateArenaView& cache, AttentionBatch b, bool full, int chunk_offset) {
+                    const KvStateArenaView& cache, AttentionBatch b, bool full, int chunk_offset,
+                    bool small_bf16) {
   int t = b.tokens;
   auto s = g.stream();
   ScratchWorkspace ws(scratch);
   auto q = ws.Take<uint16_t>(size_t(t) * model::kQDim),
        k = ws.Take<uint16_t>(size_t(t) * model::kKvDim),
        v = ws.Take<uint16_t>(size_t(t) * model::kKvDim);
-  auto rel = ws.Take<uint16_t>(size_t(t) * model::kRelProjDim),
+  auto rel = small_bf16 ? nullptr : ws.Take<uint16_t>(size_t(t) * model::kRelProjDim),
        bias = ws.Take<uint16_t>(size_t(t) * model::kNumQHeads * model::kRelExtent),
        sink = ws.Take<uint16_t>(size_t(t) * model::kNumQHeads);
   auto gated = ws.Take<uint16_t>(size_t(t) * model::kQDim),
        gate = ws.Take<uint16_t>(size_t(t) * model::kQDim);
-  auto delta = ws.Take<uint16_t>(t * model::kDynConvProjDim);
+  auto delta = small_bf16 ? nullptr : ws.Take<uint16_t>(t * model::kDynConvProjDim);
+  const bool fused = !g.match_batched_reductions();
+  auto* delta_v =
+      fused && full && !small_bf16 ? ws.Take<uint16_t>(t * model::kDynConvProjDim) : nullptr;
+  // The gated-attention output is dead until both convolutions have read their inputs.
+  static_assert(2 * model::kKvDim <= model::kQDim);
+  auto* projected_k = fused ? gated : k;
+  auto* projected_v = fused ? gated + size_t(t) * model::kKvDim : v;
   auto project = [&](const void* input, const void* weight, void* output, int m, int n, int k,
                      bool transpose) {
     // Small BF16 prefill projections use the reference eight-row reduction.
@@ -142,54 +152,101 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
   };
   const bool dense_mma = !g.match_batched_reductions() && l.q_proj.trellis_segmented;
   if (dense_mma) {
-    DenseMmaParams p{.matrix = {Projection(l.q_proj, b.q, q), Projection(l.k_proj, b.k, k),
-                                Projection(l.v_proj, b.v, v), Projection(l.o_gate_proj, b.q, gate)},
-                     .output_trellis = l.o_proj.trellis,
-                     .rows = t};
+    DenseMmaParams p{
+        .matrix = {Projection(l.q_proj, b.q, q), Projection(l.k_proj, b.k, projected_k),
+                   Projection(l.v_proj, b.v, projected_v), Projection(l.o_gate_proj, b.q, gate)},
+        .output_trellis = l.o_proj.trellis,
+        .rows = t};
     DenseScratch(p, ws, 4, model::kHiddenSize, kCombinedWidth);
     CheckCuda(flint_dense_qkvg(p, s));
   } else {
     RunExl3Linear(g, ws.rest, l.q_proj, b.q, q, t);
   }
-  CheckCuda(
-      flint_q_norm_clip({q, l.q_l2_clip_scale, q, t, b.position, full, b.d_pos, chunk_offset}, s));
-  for (int j = 0; j < 2; ++j) {
-    const void* input = j ? b.v : b.k;
-    auto kv = j ? v : k;
-    if (!dense_mma) RunExl3Linear(g, ws.rest, j ? l.v_proj : l.k_proj, input, kv, t);
-    ConvParams conv{kv,
-                    j ? l.v_sconv : l.k_sconv,
-                    delta,
+  if (fused) {
+    FusedQkvPrepParams prep{.q = q,
+                            .q_scale = l.q_l2_clip_scale,
+                            .position = b.position,
+                            .pos_offset = chunk_offset,
+                            .full = full,
+                            .d_pos = b.d_pos};
+    for (int j = 0; j < 2; ++j) {
+      auto* input = j ? b.v : b.k;
+      auto* projected = j ? projected_v : projected_k;
+      if (!dense_mma) RunExl3Linear(g, ws.rest, j ? l.v_proj : l.k_proj, input, projected, t);
+      auto* d = j ? delta_v : delta;
+      if (full && !small_bf16)
+        project(input, j ? l.v_weight_proj : l.k_weight_proj, d, t, model::kDynConvProjDim,
+                model::kHiddenSize, true);
+      prep.kv[j] = {projected,
+                    full ? (j ? l.v_static_w : l.k_static_w) : (j ? l.v_sconv : l.k_sconv),
+                    d,
                     VisitKvConvState(cache, b.visit.visit_idx, j),
-                    kv,
+                    j ? v : k,
                     t,
                     model::kKvDim,
                     FLINT_BF16,
-                    FLINT_BF16};
-    if (b.kv_trace) conv.trace = b.kv_trace + j * model::kKvDim * (3 + t);
-    if (full) {
-      project(input, j ? l.v_weight_proj : l.k_weight_proj, delta, t, model::kDynConvProjDim,
-              model::kHiddenSize, true);
-      conv.weight = j ? l.v_static_w : l.k_static_w;
-      CheckCuda(flint_dynamic_sconv(conv, s));
-    } else
-      CheckCuda(flint_static_sconv(conv, s));
+                    FLINT_BF16,
+                    b.kv_trace ? b.kv_trace + j * model::kKvDim * (3 + t) : nullptr};
+    }
+    if (full && small_bf16) {
+      auto kv_ws = ws;
+      int splits = flint_kv_weight_splits(t);
+      auto parts = kv_ws.Take<float>(2 * splits * t * model::kDynConvProjDim);
+      CheckCuda(flint_kv_weight_proj_fused(
+          {{b.k, b.v}, {l.k_weight_proj, l.v_weight_proj}, parts, t}, s));
+      prep.delta_parts = parts;
+      prep.delta_splits = splits;
+    }
+    CheckCuda(flint_fused_qkv_prep(prep, s));
+  } else {
+    CheckCuda(flint_q_norm_clip(
+        {q, l.q_l2_clip_scale, q, t, b.position, full, b.d_pos, chunk_offset}, s));
+    for (int j = 0; j < 2; ++j) {
+      const void* input = j ? b.v : b.k;
+      auto kv = j ? v : k;
+      if (!dense_mma) RunExl3Linear(g, ws.rest, j ? l.v_proj : l.k_proj, input, kv, t);
+      ConvParams conv{kv,
+                      j ? l.v_sconv : l.k_sconv,
+                      delta,
+                      VisitKvConvState(cache, b.visit.visit_idx, j),
+                      kv,
+                      t,
+                      model::kKvDim,
+                      FLINT_BF16,
+                      FLINT_BF16};
+      if (b.kv_trace) conv.trace = b.kv_trace + j * model::kKvDim * (3 + t);
+      if (full) {
+        project(input, j ? l.v_weight_proj : l.k_weight_proj, delta, t, model::kDynConvProjDim,
+                model::kHiddenSize, true);
+        conv.weight = j ? l.v_static_w : l.k_static_w;
+        CheckCuda(flint_dynamic_sconv(conv, s));
+      } else
+        CheckCuda(flint_static_sconv(conv, s));
+    }
+    CheckCuda(flint_k_l2_clip({k, nullptr, k, t, b.position, 0, b.d_pos, chunk_offset}, s));
+    CheckCuda(flint_unweighted_rmsnorm(
+        {v, nullptr, v, nullptr, t * model::kNumKvHeads, model::kHeadDim, FLINT_BF16, FLINT_BF16},
+        s));
   }
-  CheckCuda(flint_k_l2_clip({k, nullptr, k, t, b.position, 0, b.d_pos, chunk_offset}, s));
-  CheckCuda(flint_unweighted_rmsnorm(
-      {v, nullptr, v, nullptr, t * model::kNumKvHeads, model::kHeadDim, FLINT_BF16, FLINT_BF16},
-      s));
-  project(b.q, l.wr_du, rel, t, model::kRelProjDim, model::kHiddenSize, true);
-  CheckCuda(flint_rel_norm_clip(
-      {rel, l.rel_l2_clip_scale, rel, t, b.position, full, b.d_pos, chunk_offset}, s));
-  // All (token, head) rows in this visit share the same 16 x 1024 weight.
-  const int rel_rows = t * model::kNumQHeads;
-  if (g.match_batched_reductions())
-    project(rel, l.rel_logits_proj, bias, rel_rows, model::kRelExtent, model::kRelDim, false);
-  else
-    g.Multiply(rel, l.rel_logits_proj, bias, rel_rows, model::kRelExtent, model::kRelDim,
-               FLINT_BF16, FLINT_BF16, false);
-  project(b.q, l.attn_sink_proj, sink, t, model::kNumQHeads, model::kHiddenSize, true);
+  if (small_bf16) {
+    auto rel_ws = ws;
+    CheckCuda(flint_attn_rel_sink_fused(
+        {b.q, l.wr_du, l.attn_sink_proj, l.rel_l2_clip_scale, l.rel_logits_proj, bias, sink, t,
+         full, b.position, chunk_offset, b.d_pos},
+        rel_ws.Take<char>(flint_attn_rel_sink_scratch_bytes(t)), s));
+  } else {
+    project(b.q, l.wr_du, rel, t, model::kRelProjDim, model::kHiddenSize, true);
+    CheckCuda(flint_rel_norm_clip(
+        {rel, l.rel_l2_clip_scale, rel, t, b.position, full, b.d_pos, chunk_offset}, s));
+    // All (token, head) rows in this visit share the same 16 x 1024 weight.
+    const int rel_rows = t * model::kNumQHeads;
+    if (g.match_batched_reductions())
+      project(rel, l.rel_logits_proj, bias, rel_rows, model::kRelExtent, model::kRelDim, false);
+    else
+      g.Multiply(rel, l.rel_logits_proj, bias, rel_rows, model::kRelExtent, model::kRelDim,
+                 FLINT_BF16, FLINT_BF16, false);
+    project(b.q, l.attn_sink_proj, sink, t, model::kNumQHeads, model::kHiddenSize, true);
+  }
   int splits = AttentionSplits(cache, full, t, b.d_pos ? -1 : b.position);
   // Partials are dead before the output projections reuse this workspace.
   ScratchWorkspace attention_ws(ws.rest);
@@ -240,7 +297,8 @@ void Attention(const Gemm& g, ScratchArenaView scratch, const LayerWeightsView& 
     while (count > 8 &&
            PrefillAttentionBytes(
                count, AttentionSplits(cache, full, count, b.d_pos ? -1 : b.position + row),
-               !g.match_batched_reductions() && l.q_proj.trellis_segmented) > scratch.bytes)
+               !g.match_batched_reductions() && l.q_proj.trellis_segmented,
+               !g.match_batched_reductions() && full) > scratch.bytes)
       count = (count - 1) / 8 * 8;
     size_t offset = size_t(row) * model::kHiddenSize;
     AttentionChunk(
@@ -248,7 +306,7 @@ void Attention(const Gemm& g, ScratchArenaView scratch, const LayerWeightsView& 
         {static_cast<const uint16_t*>(b.q) + offset, static_cast<const uint16_t*>(b.k) + offset,
          static_cast<const uint16_t*>(b.v) + offset, static_cast<uint16_t*>(b.y) + offset, count,
          b.position + row, b.visit, b.d_pos, b.kv_trace},
-        full, row);
+        full, row, !g.match_batched_reductions() && t <= 16);
     row += count;
   }
 }

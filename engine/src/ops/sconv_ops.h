@@ -1,4 +1,6 @@
 #pragma once
+#include <stdint.h>
+
 #include "op_types.h"
 
 #ifdef __cplusplus
@@ -20,6 +22,26 @@ typedef struct {
   float* trace;
 #endif
 } ConvParams;
+typedef struct {
+  void* q;
+  const void* q_scale;
+  /* K and V have distinct BF16 input and output planes (8 heads x 128). */
+  ConvParams kv[2];
+  int position, pos_offset, full;
+  const int32_t* d_pos;
+  /* Optional FP32 [K/V, split, token, head, tap], rounded to BF16 after summing. */
+  const float* delta_parts;
+  int delta_splits;
+} FusedQkvPrepParams;
+typedef struct {
+  ConvParams conv; /* BF16 projection input. The fused operation writes hidden or partial. */
+  void* hidden;
+  float* partial;
+  void* saved_block; /* Attention boundary saves hidden and starts a new partial. */
+  int mlp;
+} FusedSublayerSconvParams;
+int flint_fused_qkv_prep(FusedQkvPrepParams p, void* stream);
+int flint_fused_sublayer_sconv(FusedSublayerSconvParams p, void* stream);
 int flint_static_sconv(ConvParams p, void* cuda_stream);
 int flint_dynamic_sconv(ConvParams p, void* cuda_stream);
 

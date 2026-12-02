@@ -15,6 +15,7 @@
 #include "model/visit_plan.h"
 #include "ops/norm_ops.h"
 #include "ops/sconv_ops.h"
+#include "ops/small_bf16_ops.h"
 #include "ops/spec_rollback.h"
 
 namespace flint {
@@ -157,6 +158,9 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
   const int t = s.seq_len, h = w.config.hidden_size, n = t * h;
   ScratchWorkspace ws(activations);
   auto* hidden = static_cast<uint16_t*>(s.d_hidden_out);
+  // ABI callers may supply a BF16 buffer with only element alignment.
+  if (!g.match_batched_reductions() && reinterpret_cast<uintptr_t>(hidden) % 8)
+    hidden = ws.Take<uint16_t>(n);
   auto* carry = ws.Take<uint16_t>(size_t(model::kCarryPlanes) * n);
   auto block = [&](unsigned idx) { return carry + size_t(idx) * n; };
   auto copy = [&](void* dst, const void* src, size_t bytes) {
@@ -202,14 +206,34 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
   } else
     copy(hidden, s.d_hidden_in, plane);
 
-  auto* queries = ws.Take<float>(4 * h);
+  const bool fast = !g.match_batched_reductions();
+  auto* queries = fast ? nullptr : ws.Take<float>(4 * h);
   auto* messages = ws.Take<float>(size_t(4) * n);
   auto* attn = ws.Take<float>(size_t(3) * n);
   auto* normalized = ws.Take<uint16_t>(size_t(3) * n);
   auto* partial = ws.Take<float>(n);
   auto* tmp = ws.Take<uint16_t>(n);
+  // Each gate pairs an attention (or MLP) row with a cross-pass message row.
+  auto* attn_inv = fast ? ws.Take<float>(3 * t) : nullptr;
+  auto* message_inv = fast ? ws.Take<float>(4 * t) : nullptr;
+  auto residual_ws = ws;
+  auto* residual_scratch =
+      fast ? residual_ws.Take<char>(flint_block_residual_scratch_bytes(t)) : nullptr;
   auto aggregate = [&](const uint16_t* blocks, int nb, const void* x, FlintType type,
-                       const float* query, int q, float* dst) {
+                       const float* query, int q, float* dst, float* inv = nullptr,
+                       uint16_t* output = nullptr, std::array<const void*, 3> norms = {},
+                       int cross_layer = -1) {
+    if (fast) {
+      FastResidualParams p{{blocks, x, query, dst, nb, t, h, q, FLINT_BF16, type},
+                           w.cross_pass_queries,
+                           w.cross_pass_kv_queries,
+                           cross_layer,
+                           {norms[0], norms[1], norms[2]},
+                           output,
+                           inv};
+      CheckCuda(flint_block_residual_fast(p, residual_scratch, stream));
+      return;
+    }
     CheckCuda(flint_block_residual_fused({blocks, x, query, dst, nb, t, h, q, FLINT_BF16, type}, 1,
                                          stream));
   };
@@ -228,25 +252,51 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
     }
     if (visit.draft_tap_idx >= 0) tap(visit.draft_tap_idx);
     int nq = visit.is_full_attention ? 3 : 1;
-    if (visit.physical_layer) aggregate(carry, count, hidden, FLINT_BF16, l.attn_query, nq, attn);
+    std::array<const void*, 3> norms{nq == 1 ? l.attn_norm : l.q_input_norm, l.k_input_norm,
+                                     l.v_input_norm};
+    const bool fused_norm = fast && !visit.has_messages && visit.physical_layer;
+    if (visit.physical_layer)
+      aggregate(carry, count, hidden, FLINT_BF16, l.attn_query, nq, fused_norm ? nullptr : attn,
+                visit.has_messages ? attn_inv : nullptr, fused_norm ? normalized : nullptr, norms);
     if (visit.has_messages) {
-      CheckCuda(
-          flint_merge_cross_pass_queries({w.cross_pass_queries, w.cross_pass_kv_queries, queries,
-                                          int(visit.physical_layer - w.config.loop_core_start), h},
-                                         stream));
-      aggregate(block(7), 1, block(6), FLINT_BF16, queries, 4, messages);
+      int cross_layer = visit.physical_layer - w.config.loop_core_start;
+      if (!fast)
+        CheckCuda(flint_merge_cross_pass_queries(
+            {w.cross_pass_queries, w.cross_pass_kv_queries, queries, cross_layer, h}, stream));
+      aggregate(block(7), 1, block(6), FLINT_BF16, fast ? nullptr : queries, 4, messages,
+                message_inv, nullptr, {}, cross_layer);
     }
-    const void* norms[] = {l.q_input_norm, l.k_input_norm, l.v_input_norm};
-    for (int j = 0; j < (visit.has_messages ? 3 : nq); ++j) {
-      auto* src = attn + (nq == 1 ? 0 : j * n);
-      if (visit.has_messages) {
-        RunMessageGate(g, ws.rest, l.controllers[j], src, messages + j * n, partial, t);
-        src = partial;
+    const bool small_gates = fast && visit.has_messages && t <= 16;
+    auto run_gates = [&](int first, int gates) {
+      MessageGateFusedParams p{.num_gates = gates, .tokens = t};
+      for (int j = 0; j < gates; ++j) {
+        int row = gates == 1 || nq == 1 ? 0 : j;
+        const void* norm_weight = gates == 1 ? l.mlp_norm : norms[nq == 1 ? 0 : j];
+        const auto& ctl = l.controllers[first + j];
+        p.gates[j] = {attn + row * n,     messages + (first + j) * n,
+                      attn_inv + row * t, message_inv + (first + j) * t,
+                      ctl.down_weight,    ctl.forget_weight,
+                      ctl.gain_weight,    norm_weight,
+                      normalized + j * n};
       }
-      if (visit.physical_layer)
-        norm(src, FLINT_F32, nq == 1 ? l.attn_norm : norms[j], normalized + j * n);
-      else
-        norm(hidden, FLINT_BF16, l.attn_norm, normalized);
+      auto gate_ws = ws;
+      CheckCuda(flint_message_gate_fused(
+          p, gate_ws.Take<char>(flint_message_gate_scratch_bytes(gates, t)), stream));
+    };
+    if (small_gates) {
+      run_gates(0, 3);
+    } else if (!fused_norm) {
+      for (int j = 0; j < (visit.has_messages ? 3 : nq); ++j) {
+        auto* src = attn + (nq == 1 ? 0 : j * n);
+        if (visit.has_messages) {
+          RunMessageGate(g, ws.rest, l.controllers[j], src, messages + j * n, partial, t);
+          src = partial;
+        }
+        if (visit.physical_layer)
+          norm(src, FLINT_F32, nq == 1 ? l.attn_norm : norms[j], normalized + j * n);
+        else
+          norm(hidden, FLINT_BF16, l.attn_norm, normalized);
+      }
     }
     int stride = (visit.has_messages || nq == 3) ? n : 0;
     AttentionBatch batch{normalized,
@@ -260,21 +310,39 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
                          recording ? kv_trace + 2 * v * model::kKvDim * (3 + t) : nullptr};
     (visit.is_full_attention ? RunFullAttention : RunSlidingAttention)(g, ws.rest, l, kv, batch);
     auto conv = [&](const void* weight, float* state, int sublayer) {
-      CheckCuda(
-          flint_static_sconv({tmp, weight, nullptr, state, tmp, t, h, FLINT_BF16, FLINT_BF16,
-                              recording ? sub_trace + (2 * v + sublayer) * h * (3 + t) : nullptr},
-                             stream));
+      ConvParams params{
+          tmp,        weight,
+          nullptr,    state,
+          tmp,        t,
+          h,          FLINT_BF16,
+          FLINT_BF16, recording ? sub_trace + (2 * v + sublayer) * h * (3 + t) : nullptr};
+      if (fast) {
+        void* saved = !sublayer && visit.is_block_boundary ? block(count++) : nullptr;
+        CheckCuda(flint_fused_sublayer_sconv({params, hidden, partial, saved, sublayer}, stream));
+      } else
+        CheckCuda(flint_static_sconv(params, stream));
     };
     conv(l.attn_sconv, VisitSublayerConvState(kv, v), 0);
-    CheckCuda(flint_cast({tmp, partial, n, FLINT_BF16, FLINT_F32}, stream));
-    if (visit.is_block_boundary)
-      copy(block(count++), hidden, plane);
-    else
-      CheckCuda(flint_add_residual(partial, hidden, partial, n, FLINT_F32, stream));
-    aggregate(carry, count, partial, FLINT_F32, l.mlp_query, 1, attn);
-    if (visit.has_messages)
-      RunMessageGate(g, ws.rest, l.controllers[3], attn, messages + 3 * n, attn, t);
-    norm(attn, FLINT_F32, l.mlp_norm, normalized);
+    if (!fast) {
+      CheckCuda(flint_cast({tmp, partial, n, FLINT_BF16, FLINT_F32}, stream));
+      if (visit.is_block_boundary)
+        copy(block(count++), hidden, plane);
+      else
+        CheckCuda(flint_add_residual(partial, hidden, partial, n, FLINT_F32, stream));
+    }
+    if (fast && !visit.has_messages)
+      aggregate(carry, count, partial, FLINT_F32, l.mlp_query, 1, nullptr, nullptr, normalized,
+                {l.mlp_norm});
+    else {
+      aggregate(carry, count, partial, FLINT_F32, l.mlp_query, 1, attn, attn_inv);
+      if (small_gates)
+        run_gates(3, 1);
+      else {
+        if (visit.has_messages)
+          RunMessageGate(g, ws.rest, l.controllers[3], attn, messages + 3 * n, attn, t);
+        norm(attn, FLINT_F32, l.mlp_norm, normalized);
+      }
+    }
     const auto* experts = w.expert_table + visit.physical_layer * 2 * model::kNumExperts;
     RunSparseMoeBlock(g, ws.rest, l, normalized, tmp, t,
                       reinterpret_cast<const ExpertProjection*>(experts), nullptr, nullptr, nullptr,
@@ -282,7 +350,7 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
                           ? moe_capture + size_t(v) * t * model::kTopKExperts
                           : nullptr);
     conv(l.mlp_sconv, VisitSublayerConvState(kv, v, 1), 1);
-    CheckCuda(flint_add_residual(partial, tmp, hidden, n, FLINT_BF16, stream));
+    if (!fast) CheckCuda(flint_add_residual(partial, tmp, hidden, n, FLINT_BF16, stream));
     if (visit.is_prologue_end) {
       copy(block(4), hidden, plane);
       copy(block(5), carry, plane);
@@ -295,10 +363,13 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
   copy(s.d_block_out, carry, plane * model::kCarryPlanes);
   result.num_block_out = count;
   if (s.run_lm_head || (s.d_taps_out && s.end_visit == plan.size())) {
-    aggregate(carry, count, hidden, FLINT_BF16, w.output_query, 1, attn);
-    norm(attn, FLINT_F32, w.final_norm_weight, hidden);
+    aggregate(carry, count, hidden, FLINT_BF16, w.output_query, 1, fast ? nullptr : attn, nullptr,
+              fast ? hidden : nullptr, {w.final_norm_weight});
+    if (!fast) norm(attn, FLINT_F32, w.final_norm_weight, hidden);
     tap(3);
-    if (!s.run_lm_head) return;
+  }
+  copy(s.d_hidden_out, hidden, plane);
+  if (s.run_lm_head) {
     int rows = s.all_token_logits ? t : 1;
     int vocab = w.config.unpadded_vocab_size;
     // Bound head scratch when returning every logit row for long prompts.
