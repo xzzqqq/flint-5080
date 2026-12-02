@@ -97,8 +97,11 @@ Replay::Replay(DaemonConfig cfg) : config_(std::move(cfg)) {
   next_ = ids_ + capacity_;
   for (auto dir : {"candidates", "loaded"}) fs::create_directories(config_.state_dir / dir);
   const bool packed = weights_ && weights_->view().layers[0].gate_up_proj[0].trellis_segmented;
-  auto baseline =
-      config_.state_dir / "candidates" / (packed ? "baseline-moe-k12k6.so" : "baseline.so");
+  const bool dense = weights_ && weights_->view().layers[0].q_proj.trellis_segmented;
+  const char* filename = dense    ? "baseline-moe-attn-segmented.so"
+                         : packed ? "baseline-moe-k12k6.so"
+                                  : "baseline.so";
+  auto baseline = config_.state_dir / "candidates" / filename;
   baseline_preserved_ = fs::exists(baseline) && !config_.reset_baseline;
   if (!baseline_preserved_) {
     fs::copy_file(config_.baseline, baseline.string() + ".tmp",
@@ -439,8 +442,15 @@ Replay::Measurement Replay::ParseMeasurement(const Json& q, const std::string& c
   if (ids.empty() || (!context_len && ids.size() > capacity_))
     throw std::runtime_error("input exceeds resident I/O capacity");
   auto step = q.get<unsigned>("step", 0);
-  if (context_len) step = std::max(step, 1u);
-  if (!context_len && ids.size() + size_t(step) > kv_->view().max_full_seq_len)
+  if (context_len && !q.get("prefill_context", false)) step = std::max(step, 1u);
+  if (context_len && step == 0) {
+    if (context_len > capacity_)
+      throw std::invalid_argument("prefill exceeds resident I/O capacity");
+    const size_t prompt = ids.size();
+    ids.resize(context_len);
+    for (size_t i = prompt; i < ids.size(); ++i) ids[i] = ids[i % prompt];
+  }
+  if ((!context_len || !step) && ids.size() + size_t(step) > kv_->view().max_full_seq_len)
     throw std::invalid_argument("decode exceeds KV capacity; increase --kv-seq-len");
   auto warmup = Count(q, "warmup", 1, 0, 10000), iters = Count(q, "iters", 5, 1, 10000);
   auto rounds = cmd == "ab" ? Count(q, "rounds", 5, 1, 10000) : 1;
@@ -822,6 +832,17 @@ Object Replay::MeasureSpeculative(const Json& q, const std::string& cmd, const M
   }
   a->ReportGraphStats(reply, b ? "graph_a" : "graph");
   if (b) b->ReportGraphStats(reply, "graph_b");
+  if (b && fixed) {
+    // Collect full verify logits after timing; both modules replay the frozen prefix.
+    profiler_range = false;
+    auto read_logits = [&](ForwardModule& module) {
+      module.speculative_options.return_logits = 1;
+      round(module);
+      return Read(logits_, size_t(m.verify_len) * vocab_);
+    };
+    auto reference = read_logits(*a);
+    reply["logits_error"] = ComputeDiff(reference, read_logits(*b));
+  }
   if (route_buffer) {
     // Replay the same proposal on the same DSO after cudaProfilerStop.
     profiler_range = false;
@@ -914,8 +935,9 @@ Object Replay::Measure(const Json& q, const std::string& cmd) {
   };
   auto record_start = Clock::now();
   Recording uncached;
-  if (m.context_len) PreparePrefix(m, false, reply);
-  const auto& r = m.context_len ? prefix_->recording : ResolveRecording(m, reply, uncached);
+  const bool decode_prefix = m.context_len && m.step;
+  if (decode_prefix) PreparePrefix(m, false, reply);
+  const auto& r = decode_prefix ? prefix_->recording : ResolveRecording(m, reply, uncached);
   reply["recording_ms"] = elapsed_ms(record_start);
   auto spec = Spec(m.begin, m.end, r.ids.size(), r.position, e2e, e2e, r.blocks);
   UploadHidden(r.hidden);

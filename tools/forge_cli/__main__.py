@@ -29,7 +29,12 @@ def candidate(value):
 
 
 def savable(value):
-    if candidate(value) in {"baseline", "baseline-moe-k12k6", "current"}:
+    if candidate(value) in {
+        "baseline",
+        "baseline-moe-k12k6",
+        "baseline-moe-attn-segmented",
+        "current",
+    }:
         raise argparse.ArgumentTypeError("reserved candidate name")
     return value
 
@@ -98,7 +103,7 @@ def build_parser():
                 p.add_argument(
                     "--context-len",
                     type=positive,
-                    help="Tile the prompt to N tokens. Steps 0 and 1 decode immediately. "
+                    help="Tile the prompt to N tokens. Step 0 prefills, step 1 (default) decodes. "
                     "Later steps advance step - 1 tokens first.",
                 )
                 p.add_argument("--no-spec", action="store_true")
@@ -111,7 +116,7 @@ def build_parser():
             p.add_argument(
                 "--step",
                 type=natural,
-                default=None if name == "profile" else 0,
+                default=None,
                 help="0=prefill, 1=first decode",
             )
             p.add_argument("--case")

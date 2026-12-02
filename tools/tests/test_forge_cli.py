@@ -147,6 +147,11 @@ class ForgeCLI(unittest.TestCase):
                 self.assertEqual(q["verify_len"], 6)
                 self.assertTrue(q["fixed_proposal"])
                 self.assertEqual((q["begin_visit"], q["end_visit"]), (0, 4))
+                self.assertEqual(q["step"], 1)
+                execute(["run", "--no-build", "--context-len", "16", "--step", "0"])
+                prefill = json.loads(ex.run.call_args.kwargs["input_text"])
+                self.assertEqual((prefill["step"], prefill["context_len"]), (0, 16))
+                self.assertTrue(prefill["prefill_context"])
                 for args in [
                     ["ab", "baseline", "trial"],
                     ["profile", "--no-build"],
