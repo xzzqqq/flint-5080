@@ -144,6 +144,19 @@ def execute(cfg, args, result):
     if args.command == "profile" and args.compare:
         result.data["nsys_compare"] = compare_profiles(*args.compare)
         return
+    if args.command == "profile":
+        if args.step is None:
+            args.step = 1 if args.moe else 0
+        if args.moe:
+            if (
+                not args.step
+                or args.layers != (0, 48)
+                or args.no_spec
+                or args.no_graph
+                or args.verify_len != 8
+            ):
+                raise ValueError("MoE SOL uses a full T=8 speculative decode graph (step >= 1)")
+            args.fixed_proposal = True
     ex = Executor(cfg)
     cmd, data = args.command, result.data
     if cmd == "ptxas":
@@ -161,7 +174,9 @@ def execute(cfg, args, result):
     elif cmd == "ls":
         data.update(host_call(ex, cmd, {}))
     elif cmd == "rm":
-        if args.name == "current" or (args.name == "baseline" and not args.force):
+        if args.name == "current" or (
+            args.name in {"baseline", "baseline-moe-k12k6"} and not args.force
+        ):
             raise ValueError("current is a build target; removing baseline requires --force")
         data.update(host_call(ex, cmd, {"name": args.name}))
     else:
@@ -215,7 +230,9 @@ def execute(cfg, args, result):
         if cmd == "run":
             q.update(save=args.save)
         elif cmd == "profile":
-            q.update(nsys=args.nsys)
+            q.update(nsys=args.nsys or args.moe)
+            if args.moe:
+                q["moe"] = True
         elif cmd == "dump":
             q.update(
                 with_state=args.with_state,
@@ -292,6 +309,15 @@ def human_format(result):
             lines.extend(_table(fields, [[str(row[f]) for f in fields] for row in value]))
         elif key == "host_stale_warning":
             lines.append("WARNING " + value)
+        elif key == "moe":
+            lines.append(
+                f"MoE  {value['wall_ms']:.3f} ms, {value['floor_ms']:.3f} ms floor, "
+                f"{value['sol_pct']:.2f}% SOL  ({value['visits']} visits)"
+            )
+            lines.append(
+                f"Experts  {value['unique_even']} even + {value['unique_odd']} odd  ·  "
+                f"{value['logical_bytes']:,} logical bytes"
+            )
         elif key == "nsys_summary":
             lines.extend(_profile_tables(value))
         elif key == "nsys_compare":

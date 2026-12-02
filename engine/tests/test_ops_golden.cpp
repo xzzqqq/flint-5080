@@ -21,6 +21,7 @@
 #include "model/submodules.h"
 #include "model/visit_plan.h"
 #include "ops/attention_ops.h"
+#include "ops/exl3_moe_ops.h"
 #include "ops/moe_ops.h"
 #include "ops/norm_ops.h"
 #include "ops/sconv_ops.h"
@@ -188,6 +189,70 @@ void Exl(Fixture& f, const Gemm& g, ScratchArenaView ws) {
     Compare(p + "y", out.read(), f.host<float>(p + "y"), 4e-6, 8e-7);
   }
 }
+struct MmaResult {
+  std::vector<uint16_t> output;
+  std::vector<float> slot_projections;
+};
+MmaResult RunMmaTile(const ExpertProjection* table, const uint16_t* input, const int* ids,
+                     const float* weights, int tokens, int tile_rows) {
+  constexpr int width = 2304;
+  const int rows = 8 * tokens, max_tiles = std::min(rows, rows / tile_rows + 128);
+  Buffer<int> experts(rows), sources(rows), inverse(rows), tiles(max_tiles), begin(max_tiles),
+      end(max_tiles), count(1);
+  Buffer<uint16_t> output(tokens * width), rotated(2 * size_t(rows) * width);
+  Buffer<float> projected(size_t(rows) * width);
+  MoeGroupParams group{ids,         experts.get(), sources.get(), inverse.get(), tiles.get(),
+                       begin.get(), end.get(),     count.get(),   tokens,        tile_rows};
+  Check(flint_moe_mma_layout({table, tiles.get(), begin.get(), end.get(), count.get(),
+                              sources.get(), input, output.get(), width, width, projected.get()},
+                             table + 128, weights, rotated.get(), group, nullptr));
+  // Atomic grouping may scatter in a different order on each launch. Compare the
+  // unrounded down projection by token-major slot before the final WHT and BF16 cast.
+  auto projection = projected.read();
+  auto grouped = inverse.read();
+  MmaResult result{output.read(), std::vector<float>(projection.size())};
+  for (int slot = 0; slot < rows; ++slot)
+    std::copy_n(projection.data() + size_t(grouped[slot]) * width, width,
+                result.slot_projections.data() + size_t(slot) * width);
+  return result;
+}
+
+// Repeat the independent four-row golden fixture with a nonperiodic row order.
+void CheckPackedMoeTiles(const ExpertProjection* table, Fixture& f) {
+  constexpr int width = 2304, top_k = 8;
+  const auto x = f.host<uint16_t>("moe.x"), y = f.host<uint16_t>("moe.y");
+  const auto ids = f.host<int>("moe.top8_ids");
+  const auto weights = f.host<float>("moe.weights");
+  const int fixture_rows = f.entry("moe.x").shape.at(0);
+  uint32_t state = 5080;
+  for (int tokens : {16, 256}) {
+    std::vector<uint16_t> input(tokens * width), expected(tokens * width);
+    std::vector<int> selected(tokens * top_k);
+    std::vector<float> scales(tokens * top_k);
+    for (int row = 0; row < tokens; ++row) {
+      state = 1664525u * state + 1013904223u;
+      const int source = (state >> 16) % fixture_rows;
+      std::copy_n(x.data() + source * width, width, input.data() + row * width);
+      std::copy_n(y.data() + source * width, width, expected.data() + row * width);
+      std::copy_n(ids.data() + source * top_k, top_k, selected.data() + row * top_k);
+      std::copy_n(weights.data() + source * top_k, top_k, scales.data() + row * top_k);
+    }
+    Buffer<uint16_t> src(input);
+    Buffer<int> routes(selected);
+    Buffer<float> probabilities(scales);
+    auto run = [&](int tile_rows) {
+      return RunMmaTile(table, src.get(), routes.get(), probabilities.get(), tokens, tile_rows);
+    };
+    auto small = run(4), large = run(kMoeMmaPrefillRows);
+    Require(small.output == large.output &&
+                !std::memcmp(small.slot_projections.data(), large.slot_projections.data(),
+                             small.slot_projections.size() * sizeof(float)),
+            "compensated MMA row-group parity");
+    CompareBF("packed MMA vs golden t=" + std::to_string(tokens), large.output, expected, 0.016,
+              0.0003);
+  }
+}
+
 void Golden(const char* dir, const char* file, const Gemm& g) {
   Fixture f{SafetensorsFile::Open(file), {}};
   auto model = WeightsArena::Load(dir);
@@ -271,6 +336,19 @@ void Golden(const char* dir, const char* file, const Gemm& g) {
   std::cout << "moe.top8_ids exact " << ref_ids.size() << "\n";
   Compare("moe.weights", weights.read(), f.host<float>("moe.weights"), 8e-6, 2.5e-6);
   CompareBF(f, "moe.y", y, 0.016, 0.0003);
+  if (m.layers[0].gate_up_proj[0].trellis_segmented) {
+    CheckPackedMoeTiles(reinterpret_cast<const ExpertProjection*>(m.expert_table), f);
+    Buffer<float> expected(128), parts(9 * 128), actual(128);
+    for (int row = 0; row < t; ++row) {
+      const auto* x = f.data<uint16_t>("moe.x") + row * 2304;
+      const auto& layer = m.layers[0];
+      g.Multiply(x, layer.router_weight, expected.get(), 1, 128, 2304, FLINT_BF16, FLINT_F32, true);
+      Check(flint_moe_small_router(x, layer.router_weight, parts.get(),
+                                   {nullptr, layer.router_bias, ids.get(), weights.get(), 1},
+                                   actual.get(), nullptr));
+      Require(actual.read() == expected.read(), "singleton router disagrees with FP32 GEMV");
+    }
+  }
   for (int layer : {1, 5, 6}) {
     std::string p = layer == 6 ? "message_residual.layer_6_pass_1."
                                : "block_residual.layer_" + std::to_string(layer) + ".";
@@ -586,7 +664,95 @@ void SyntheticGrouping() {
   }
   Require(row == rows && i == active, "tile coverage");
 }
+// Compare every row-tail size to the independent shared-memory FP32 projection.
+void SyntheticPrefillProjection() {
+  constexpr int width = 2304, tile_rows = 16, groups = 2 * tile_rows,
+                rows = tile_rows * (tile_rows + 1);
+  std::vector<int> expert_ids, starts, ends;
+  for (int tile = 0, start = 0; tile < groups; ++tile) {
+    const int count = tile / 2 + 1;
+    expert_ids.push_back(tile % 2);
+    starts.push_back(start);
+    start += count;
+    ends.push_back(start);
+  }
+  Buffer<int> ids(expert_ids), begin(starts), end(ends), num_tiles(std::vector<int>{groups});
+  std::vector<int16_t> bits((width / 16) * (width / 16) * 56);
+  uint32_t state = 8050;
+  for (auto& word : bits) {
+    state = state * 1664525u + 1013904223u;
+    word = static_cast<int16_t>(state >> 16);
+  }
+  Buffer<int16_t> weights(bits);
+  Buffer<float> expected(rows * width), actual(rows * width);
+  for (int k : {1152, 2304}) {
+    std::vector<float> values(rows * k);
+    for (auto& value : values) {
+      state = state * 1664525u + 1013904223u;
+      value = static_cast<int>(state >> 8) * 0x1p-24f - 0.5f;
+    }
+    Buffer<float> input(values);
+    for (bool segmented : {false, true}) {
+      Buffer<ExpertProjection> table(
+          std::vector<ExpertProjection>{{weights.get(), nullptr, nullptr, 6, segmented},
+                                        {weights.get(), nullptr, nullptr, 7, segmented}});
+      GroupedExl3GemmParams p{
+          table.get(),    ids.get(),  begin.get(), end.get(), num_tiles.get(), input.get(),
+          expected.get(), groups + 1, k,           width,     tile_rows,       1};
+      Check(flint_exl3_grouped_gemm(p, nullptr));
+      p.projected = actual.get();
+      Check(flint_exl3_moe_prefill(p, segmented, nullptr));
+      const auto ref = expected.read(), got = actual.read();
+      Require(!std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)),
+              "prefill projection disagrees with ordered FP32 reference");
+    }
+  }
+}
+void SyntheticRouterProjection() {
+  constexpr int width = 2304, experts = 128;
+  // Dyadic operands give an exact FP32 dot product, including the nine partial sums.
+  std::vector<uint16_t> w(experts * width);
+  uint32_t state = 5080;
+  auto sample = [&] {
+    state = 1664525 * state + 1013904223;
+    return B((static_cast<int>(state >> 27) - 16) * 0x1p-6f);
+  };
+  std::generate(w.begin(), w.end(), sample);
+  Buffer<uint16_t> matrix(w);
+  Buffer<float> bias(experts);
+  bias.zero();
+  for (int tokens : {1, 8, 9, 16, 17}) {
+    std::vector<uint16_t> x(tokens * width);
+    std::generate(x.begin(), x.end(), sample);
+    std::vector<float> expected(tokens * experts);
+    for (int row = 0; row < tokens; ++row)
+      for (int e = 0; e < experts; ++e)
+        for (int col = 0; col < width; ++col)
+          expected[row * experts + e] += BFloat(x[row * width + col]) * BFloat(w[e * width + col]);
+    Buffer<uint16_t> input(x);
+    Buffer<float> reference(expected), logits(expected.size()), parts(9 * expected.size()),
+        weights(tokens * 8), expected_weights(tokens * 8);
+    Buffer<int> ids(tokens * 8), expected_ids(tokens * 8);
+    Check(flint_moe_router_top8(
+        {reference.get(), bias.get(), expected_ids.get(), expected_weights.get(), tokens},
+        nullptr));
+    Check(flint_moe_small_router(input.get(), matrix.get(), parts.get(),
+                                 {nullptr, bias.get(), ids.get(), weights.get(), tokens},
+                                 logits.get(), nullptr));
+    Require(logits.read() == expected && ids.read() == expected_ids.read() &&
+                weights.read() == expected_weights.read(),
+            "tiled router disagrees with FP32 reference");
+  }
+}
+
 void SyntheticMoe() {
+  for (int tokens : {-1, 0}) {
+    RouterParams router{};
+    router.tokens = tokens;
+    Require(flint_moe_small_router(nullptr, nullptr, nullptr, router, nullptr, nullptr) ==
+                cudaErrorInvalidValue,
+            "small router token count");
+  }
   std::vector<float> logits(128, -1), bias(128, 0);
   bias[120] = 1;
   logits[2] = 1;
@@ -673,7 +839,8 @@ Buffer<ExpertProjection> UploadSyntheticExperts(const LayerWeightsView& layer) {
   std::vector<ExpertProjection> table;
   for (auto projection : {std::span(layer.gate_up_proj), std::span(layer.down_proj)})
     for (const auto& matrix : projection)
-      table.push_back({matrix.trellis, matrix.suh, matrix.svh, matrix.k2});
+      table.push_back(
+          {matrix.trellis, matrix.suh, matrix.svh, matrix.k2, matrix.trellis_segmented});
   return Buffer<ExpertProjection>(table);
 }
 void SyntheticComposition(const Gemm& g) {
@@ -783,6 +950,8 @@ void Synthetic(const Gemm& g) {
   SyntheticAttention();
   VerifySlidingWindow();
   SyntheticGrouping();
+  SyntheticPrefillProjection();
+  SyntheticRouterProjection();
   SyntheticMoe();
   SyntheticLoop(g);
   Buffer<float> x(std::vector<float>{1, 2, 3, 3, 100}), logits(4);

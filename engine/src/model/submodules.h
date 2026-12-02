@@ -27,7 +27,8 @@ void RunFullAttention(const Gemm&, ScratchArenaView, const LayerWeightsView&,
 // Optional diagnostic outputs use the same token-major layout as the router.
 void RunSparseMoeBlock(const Gemm&, ScratchArenaView, const LayerWeightsView&, const void* x,
                        void* y, int tokens, const ExpertProjection* experts,
-                       float* logits = nullptr, int* ids = nullptr, float* weights = nullptr);
+                       float* logits = nullptr, int* ids = nullptr, float* weights = nullptr,
+                       int* capture_ids = nullptr);
 void RunBlockResidual(const Gemm&, ScratchArenaView, ResidualParams);
 void RunMessageGate(const Gemm&, ScratchArenaView, const ControllerWeightsView&, const float* x,
                     const float* message, float* y, int tokens);

@@ -1,6 +1,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include "exl3_fragment.cuh"
 #include "exl3_ops.h"
 
 namespace {
@@ -43,15 +44,9 @@ __global__ void Decode(DecodeParams p) {
   static_cast<__half*>(p.inner)[r * n + c] = DecodeValue<K2>(words, step);
 }
 
-__device__ unsigned PackedWord(const short* src, int i) {
-  if ((reinterpret_cast<size_t>(src) & 3) == 0) return reinterpret_cast<const unsigned*>(src)[i];
-  auto h = reinterpret_cast<const unsigned short*>(src) + 2 * i;
-  return h[0] | (unsigned(h[1]) << 16);
-}
-
-template <bool SingleRow>
+template <bool Swizzled>
 __device__ float& ExpandedWeight(float (&weight)[16][17], int k, int col) {
-  if constexpr (!SingleRow) return weight[k][col];
+  if constexpr (!Swizzled) return weight[k][col];
   // The four K rows written at each decode step occupy disjoint eight-bank
   // spans. Shift even rows into the padding to compensate for stride 17.
   int parity = ((k >> 1) ^ (k >> 3)) & 1;
@@ -61,8 +56,8 @@ __device__ float& ExpandedWeight(float (&weight)[16][17], int k, int col) {
 
 // Each lane decodes eight consecutive steps from the cyclic bitstream, then
 // exchanges the expanded weights with the other lanes through shared memory.
-template <int K2, bool SingleRow>
-__device__ void ExpandTile(const short* src, float (&weight)[16][17]) {
+template <int K2, bool Swizzled>
+__device__ void ExpandTile(const short* src, float (&weight)[16][17], int word_stride) {
   constexpr int words = 4 * K2;
   int lane = threadIdx.x % 32;
   unsigned history, upcoming;
@@ -71,13 +66,13 @@ __device__ void ExpandTile(const short* src, float (&weight)[16][17]) {
     // the 48 new bits as a pair of registers for each lane.
     int base = (lane / 2) * 3;
     bool odd = lane & 1;
-    unsigned a = PackedWord(src, odd ? base + 1 : (base ? base - 1 : words - 1));
-    unsigned b = PackedWord(src, base + (odd ? 2 : 0));
+    unsigned a = flint::exl3::PackedWord(src, odd ? base + 1 : (base ? base - 1 : words - 1));
+    unsigned b = flint::exl3::PackedWord(src, base + (odd ? 2 : 0));
     unsigned peer = __shfl_xor_sync(0xffffffff, a, 1);
     history = odd ? a : __funnelshift_l(b, a, 16);
     upcoming = odd ? b : __funnelshift_l(peer, b, 16);
   } else {
-    unsigned word = lane < words ? PackedWord(src, lane) : 0;
+    unsigned word = lane < words ? flint::exl3::PackedWord(src, lane * word_stride) : 0;
     int bit = lane * (4 * K2), idx = bit / 32;
     unsigned prev = __shfl_sync(0xffffffff, word, idx ? idx - 1 : words - 1);
     unsigned cur = __shfl_sync(0xffffffff, word, idx);
@@ -97,7 +92,7 @@ __device__ void ExpandTile(const short* src, float (&weight)[16][17]) {
     unsigned sum = __dp4a(code * 0x83DCD12Du, 0x01010101u, 1024u);
     constexpr float scale = 0x1.bb8p-8f, bias = -0x1.4c4p+3f;
     int k = 2 * (lane % 4) + (j & 1) + ((j & 2) * 4);
-    ExpandedWeight<SingleRow>(weight, k, lane / 4 + (j / 4) * 8) =
+    ExpandedWeight<Swizzled>(weight, k, lane / 4 + (j / 4) * 8) =
         __half2float(__float2half_rn(fmaf(float(sum), scale, bias)));
   }
   __syncwarp();
@@ -105,14 +100,26 @@ __device__ void ExpandTile(const short* src, float (&weight)[16][17]) {
 
 // The two half-warps share one output column. For a single input row they
 // split the K work, otherwise each half-warp owns one row of each pair.
-template <int K2, int TM>
+template <int K2, int TM, bool Swizzled = (TM == 1)>
 __device__ __forceinline__ void DotTiles(const short* trellis, const float* x, int rows, int k,
                                          int n, int tile, int begin, int end,
-                                         float (&weight)[16][17], float (&sums)[(TM + 1) / 2]) {
+                                         float (&weight)[16][17], float (&sums)[(TM + 1) / 2],
+                                         bool segmented = false) {
   int lane = threadIdx.x % 32, half = lane / 16, col = lane % 16;
+  const int ntiles = n / 16;
+  const int pack = segmented ? k / flint::exl3::kMoePackChannels : 1;
   for (int kt = begin; kt < end; ++kt) {
-    auto* src = trellis + (size_t(kt) * (n / 16) + tile) * (8 * K2);
-    ExpandTile<K2, TM == 1>(src, weight);
+    const short* src;
+    if (segmented) {
+      const int group = kt / pack;
+      const size_t offset = flint::exl3::SegmentedWordOffset<K2>(
+          group / flint::exl3::kMoeGroupsPerSegment, tile, ntiles,
+          group % flint::exl3::kMoeGroupsPerSegment, 0, pack);
+      src = trellis + 2 * (offset + kt % pack);
+    } else {
+      src = trellis + (size_t(kt) * ntiles + tile) * (8 * K2);
+    }
+    ExpandTile<K2, Swizzled>(src, weight, pack);
 #pragma unroll
     for (int pair = 0; pair < (TM + 1) / 2; ++pair) {
       int row = TM == 1 ? 0 : 2 * pair + half;
@@ -125,10 +132,10 @@ __device__ __forceinline__ void DotTiles(const short* trellis, const float* x, i
 #pragma unroll
       for (int j = first; j < first + count; j += 4) {
         float4 v = *reinterpret_cast<const float4*>(input + j);
-        sums[pair] = fmaf(v.x, ExpandedWeight<TM == 1>(weight, j, col), sums[pair]);
-        sums[pair] = fmaf(v.y, ExpandedWeight<TM == 1>(weight, j + 1, col), sums[pair]);
-        sums[pair] = fmaf(v.z, ExpandedWeight<TM == 1>(weight, j + 2, col), sums[pair]);
-        sums[pair] = fmaf(v.w, ExpandedWeight<TM == 1>(weight, j + 3, col), sums[pair]);
+        sums[pair] = fmaf(v.x, ExpandedWeight<Swizzled>(weight, j, col), sums[pair]);
+        sums[pair] = fmaf(v.y, ExpandedWeight<Swizzled>(weight, j + 1, col), sums[pair]);
+        sums[pair] = fmaf(v.z, ExpandedWeight<Swizzled>(weight, j + 2, col), sums[pair]);
+        sums[pair] = fmaf(v.w, ExpandedWeight<Swizzled>(weight, j + 3, col), sums[pair]);
       }
     }
     __syncwarp();
@@ -147,15 +154,18 @@ __global__ void IndexedGemv(ExpertSelection selection, const float* x, float* pa
   x += slot * k;
   float sum[1] = {};
   if (expert.k2 == 6)
-    DotTiles<6, 1>(expert.trellis, x, 1, k, n, tile, begin, begin + chunk, weight[warp], sum);
+    DotTiles<6, 1>(expert.trellis, x, 1, k, n, tile, begin, begin + chunk, weight[warp], sum,
+                   expert.trellis_segmented);
   else
-    DotTiles<7, 1>(expert.trellis, x, 1, k, n, tile, begin, begin + chunk, weight[warp], sum);
+    DotTiles<7, 1>(expert.trellis, x, 1, k, n, tile, begin, begin + chunk, weight[warp], sum,
+                   expert.trellis_segmented);
   if (lane < 16) partial[(slot * kExpertKSplits + split) * n + tile * 16 + lane] = sum[0];
 }
 
 template <int K2, int TM, int splits>
 __device__ __forceinline__ void GroupedRows(GroupedExl3GemmParams p, const short* trellis,
-                                            int begin, int rows, float (&weight)[16][17]) {
+                                            int begin, int rows, float (&weight)[16][17],
+                                            bool segmented) {
   int tile = blockIdx.x * kColumnWarps + threadIdx.x / 32, lane = threadIdx.x % 32;
   float sums[(TM + 1) / 2] = {};
   int split = splits > 1 ? blockIdx.z : 0;
@@ -167,8 +177,8 @@ __device__ __forceinline__ void GroupedRows(GroupedExl3GemmParams p, const short
     float partial[(TM + 1) / 2] = {};
     int begin_k = split * chunk + part * chunk / inner_splits;
     int end_k = split * chunk + (part + 1) * chunk / inner_splits;
-    DotTiles<K2, TM>(trellis, p.rotated + size_t(begin) * p.k, rows, p.k, p.n, tile, begin_k, end_k,
-                     weight, partial);
+    DotTiles<K2, TM, (splits > 1)>(trellis, p.rotated + size_t(begin) * p.k, rows, p.k, p.n, tile,
+                                   begin_k, end_k, weight, partial, segmented);
 #pragma unroll
     for (int pair = 0; pair < (TM + 1) / 2; ++pair) sums[pair] += partial[pair];
   }
@@ -182,15 +192,15 @@ __device__ __forceinline__ void GroupedRows(GroupedExl3GemmParams p, const short
 
 template <int K2, bool small, int splits>
 __device__ __forceinline__ void GroupedDot(GroupedExl3GemmParams p, const short* trellis, int begin,
-                                           int rows, float (&weight)[16][17]) {
+                                           int rows, float (&weight)[16][17], bool segmented) {
   // A later draft can select this expert too. Keep the dot reduction of
   // an earlier row independent of how many other rows route here.
   if (rows <= 4)
-    GroupedRows<K2, 4, splits>(p, trellis, begin, rows, weight);
+    GroupedRows<K2, 4, splits>(p, trellis, begin, rows, weight, segmented);
   else if (small || rows <= 8)
-    GroupedRows<K2, 8, splits>(p, trellis, begin, rows, weight);
+    GroupedRows<K2, 8, splits>(p, trellis, begin, rows, weight, segmented);
   else
-    GroupedRows<K2, 16, splits>(p, trellis, begin, rows, weight);
+    GroupedRows<K2, 16, splits>(p, trellis, begin, rows, weight, segmented);
 }
 
 template <bool small, int splits>
@@ -202,9 +212,11 @@ __device__ __forceinline__ void GroupedGemm(GroupedExl3GemmParams p) {
   const auto& expert = p.table[p.tile_expert[tile]];
   int begin = p.tile_begin[tile], rows = p.tile_end[tile] - begin;
   if (expert.k2 == 6)
-    GroupedDot<6, small, splits>(p, expert.trellis, begin, rows, weight[warp]);
+    GroupedDot<6, small, splits>(p, expert.trellis, begin, rows, weight[warp],
+                                 expert.trellis_segmented);
   else
-    GroupedDot<7, small, splits>(p, expert.trellis, begin, rows, weight[warp]);
+    GroupedDot<7, small, splits>(p, expert.trellis, begin, rows, weight[warp],
+                                 expert.trellis_segmented);
 }
 
 template <int splits>

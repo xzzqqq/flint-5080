@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import patch
@@ -76,3 +77,67 @@ def test_compare_is_local(tmp_path):
     paths[0].write_text("{}")
     with pytest.raises(ValueError, match="nsys data"):
         _nsys.compare_profiles(*paths)
+
+
+def test_moe_attribution_includes_gaps_and_uses_measured_routes(tmp_path):
+    calls = [
+        ("cutlass::Kernel2", 10, 12),
+        ("cublasLt::splitKreduce", 13, 14),
+        ("flint::Route(RouterParams)", 15, 20),
+        ("flint::Accum(AccumParams)", 22, 24),
+        ("flint::Norm()", 30, 35),
+        ("flint::RouterDot()", 40, 45),
+        ("flint::Route<true>(RouterParams)", 46, 49),
+        ("flint::FinishAccum()", 55, 57),
+    ]
+
+    def export(cmd, **kwargs):
+        with sqlite3.connect(cmd[cmd.index("-o") + 1]) as db:
+            db.executescript(
+                "CREATE TABLE StringIds(id,value);"
+                "CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(deviceId,contextId,streamId,"
+                "demangledName,start,end);"
+            )
+            for i, (name, start, end) in enumerate(calls):
+                db.execute("INSERT INTO StringIds VALUES (?,?)", (i, name))
+                db.execute(
+                    "INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (0,1,2,?,?,?)",
+                    (i, start * 1000, end * 1000),
+                )
+        return CompletedProcess(cmd, 0)
+
+    census = dict(
+        visits=2, unique_even=3, unique_odd=2, logical_bytes=24000000, peak_bandwidth_gbs=960
+    )
+    with patch.object(_nsys.subprocess, "run", side_effect=export):
+        result = _nsys.analyze_moe(tmp_path / "capture.nsys-rep", census)
+        assert result["wall_ms"] == pytest.approx(0.031)
+        assert result["sol_pct"] == pytest.approx(100 * 0.025 / 0.031)
+        with pytest.raises(ValueError, match="2 MoE intervals for 3"):
+            _nsys.analyze_moe(tmp_path / "capture.nsys-rep", dict(census, visits=3))
+    with pytest.raises(ValueError, match="router projection"):
+        _nsys._moe_windows(calls[2:])
+    with pytest.raises(ValueError, match="weighted output"):
+        _nsys._moe_windows(calls[:-1])
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["cutlass::Kernel", "nvjet_gemm", "cublasLt::gemm", "ampere_bf16_gemm", "sm90_xmma_gemm"],
+)
+def test_router_projection_names(name):
+    kernels = [(name, 1, 3), ("model::Route<false>()", 5, 6), ("model::Accum()", 8, 9)]
+    assert _nsys._moe_windows(kernels) == [(1, 9)]
+
+
+@pytest.mark.parametrize("key", ["so_path", "so_a", "so_b", "so_ref", "so_cand"])
+def test_dispatch_uses_active_packed_baseline(tmp_path, monkeypatch, key):
+    from tools.forge_cli import host
+
+    monkeypatch.chdir(tmp_path)
+    host.STATE.mkdir()
+    packed = ".forge/candidates/baseline-moe-k12k6.so"
+    host.INFO.write_text(json.dumps({"baseline": packed}))
+    with patch.object(host, "ipc", return_value={}) as ipc:
+        host.dispatch("run", {key: ".forge/candidates/baseline.so", "other": "current"})
+    ipc.assert_called_once_with({key: packed, "other": "current"})

@@ -24,6 +24,7 @@ class ForwardModule {
   ForwardDraftResult Draft(const ForwardDraftSpec& spec);
   ForwardRunResult Verify(const ForwardRunSpec& spec, const ForwardOptions&);
   ForwardSpecRoundResult SpecRound(const ForwardSpecRoundSpec&);
+  void SetMoeCapture(int* device_ids, unsigned width);
   void Commit(uint32_t pos, uint32_t len, uint32_t accepted);
   void ReportGraphStats(Object& reply, const char* key) const;
 

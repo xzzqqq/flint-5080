@@ -35,6 +35,23 @@ def inspect(cfg, args, result):
         result.data["draft"] = inventory(draft)
 
 
+def repack(cfg, args, result):
+    if args.local:
+        cfg = replace(cfg, remote=replace(cfg.remote, enabled=False))
+    ex = Executor(cfg)
+    if cfg.is_remote:
+        ex.sync()
+    python = cfg.weights.python or ("python3" if cfg.is_remote else sys.executable)
+    cmd = [
+        python,
+        "-m",
+        "tools.weights_cli._repack",
+        str(cfg.resolve_model_dir(args.path)),
+        args.out,
+    ]
+    result.data.update(json.loads(ex.run(shlex.join(cmd), check=True).stdout))
+
+
 def golden(cfg, args, result):
     if args.local:
         cfg = replace(cfg, remote=replace(cfg.remote, enabled=False))
@@ -176,6 +193,8 @@ def human_format(result):
     if not result.ok:
         return f"{result.command} FAILED\n{result.error}"
     data = result.data
+    if result.command == "weights repack":
+        return f"Repacked {data['experts']} expert trellises in {data['checkpoint']}"
     if result.command == "weights kld":
         lines = [f"weights kld OK  {data['ref']} → {data['cand']}"]
         ref, cand = data["ref_sha256"][:12], data["cand_sha256"][:12]

@@ -20,23 +20,23 @@
 namespace flint {
 
 namespace {
-static_assert(sizeof(Exl3ExpertDesc) == sizeof(ExpertProjection) &&
+static_assert(sizeof(Exl3ExpertDesc) == 32 && sizeof(Exl3ExpertDesc) == sizeof(ExpertProjection) &&
               alignof(Exl3ExpertDesc) == alignof(ExpertProjection) &&
               offsetof(Exl3ExpertDesc, trellis) == offsetof(ExpertProjection, trellis) &&
               offsetof(Exl3ExpertDesc, suh) == offsetof(ExpertProjection, suh) &&
               offsetof(Exl3ExpertDesc, svh) == offsetof(ExpertProjection, svh) &&
-              offsetof(Exl3ExpertDesc, k2) == offsetof(ExpertProjection, k2));
-uint64_t MatrixBytes(const Exl3MatrixView& m) {
-  return uint64_t(m.k) * m.n * m.k2 / 16 + 2ull * (m.k + m.n);
-}
+              offsetof(Exl3ExpertDesc, k2) == offsetof(ExpertProjection, k2) &&
+              offsetof(Exl3ExpertDesc, trellis_segmented) ==
+                  offsetof(ExpertProjection, trellis_segmented));
 // Single-token logical weight traffic (model.md 6.1). Average the two expert
 // bitrates and count only controllers and vocabulary rows used by this visit.
 uint64_t VisitBytes(const ModelConfig& c, const LayerWeightsView& l, VisitPlanEntry v) {
   uint64_t h = c.hidden_size, kv = c.num_key_value_heads * c.head_dim,
            heads = c.num_attention_heads;
   uint64_t rel = heads * c.d_rel;
-  uint64_t bytes = MatrixBytes(l.q_proj) + MatrixBytes(l.k_proj) + MatrixBytes(l.v_proj) +
-                   MatrixBytes(l.o_gate_proj) + MatrixBytes(l.o_proj);
+  uint64_t bytes = model::MatrixBytes(l.q_proj) + model::MatrixBytes(l.k_proj) +
+                   model::MatrixBytes(l.v_proj) + model::MatrixBytes(l.o_gate_proj) +
+                   model::MatrixBytes(l.o_proj);
   bytes += 2 * (h * rel + c.d_rel * c.rel_extent + heads * c.head_dim + rel +
                 heads * h);  // relative, clip and sink
   bytes += 2 * (2 * (kv + h) * c.sconv_kernel_size +
@@ -47,7 +47,8 @@ uint64_t VisitBytes(const ModelConfig& c, const LayerWeightsView& l, VisitPlanEn
       4 * h * (1 + (v.physical_layer ? (v.is_full_attention ? 3 : 1) : 0));  // residual queries
   if (v.has_messages) bytes += 4 * 4 * h + 4 * 2 * 4 * h * c.loop_gate_rank;
   uint64_t pair = 0;
-  for (int e = 0; e < 2; ++e) pair += MatrixBytes(l.gate_up_proj[e]) + MatrixBytes(l.down_proj[e]);
+  for (int e = 0; e < 2; ++e)
+    pair += model::MatrixBytes(l.gate_up_proj[e]) + model::MatrixBytes(l.down_proj[e]);
   return bytes + pair * c.num_experts_per_tok / 2;
 }
 struct GraphKey {
@@ -62,6 +63,7 @@ struct GraphKey {
   void* taps_out;
   uint8_t all_token_logits;
   bool recording;
+  int* moe_capture;
   uint8_t use_cuda_graph, use_speculative, return_logits, enable_profiling, profiler_range;
 
   bool operator==(const GraphKey&) const = default;
@@ -75,6 +77,8 @@ struct InklingRunner::Impl {
   float *kv_trace{}, *sub_trace{};
   uint32_t verify_pos{}, verify_len{};
   bool recording{};
+  int* moe_capture{};
+  unsigned moe_capture_width{};
   ScratchArenaView activations{};
   std::unique_ptr<Gemm> gemm;
   int32_t *d_next_token{}, *d_decode_pos{}, *host_token{};
@@ -137,6 +141,10 @@ InklingRunner::InklingRunner(const ModelWeightsView& w, const KvStateArenaView& 
 cudaStream_t InklingRunner::stream() const { return impl_->stream; }
 ScratchArenaView InklingRunner::scratch_tail() const { return impl_->activations; }
 InklingRunner::~InklingRunner() = default;
+void InklingRunner::SetMoeCapture(int* device_ids, unsigned width) {
+  impl_->moe_capture = device_ids;
+  impl_->moe_capture_width = width;
+}
 ForwardGraphStats InklingRunner::graph_stats() const { return impl_->stats; }
 void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptions& o,
                                      ForwardRunResult& result, const ForwardCapture* capture,
@@ -269,7 +277,10 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
     norm(attn, FLINT_F32, l.mlp_norm, normalized);
     const auto* experts = w.expert_table + visit.physical_layer * 2 * model::kNumExperts;
     RunSparseMoeBlock(g, ws.rest, l, normalized, tmp, t,
-                      reinterpret_cast<const ExpertProjection*>(experts));
+                      reinterpret_cast<const ExpertProjection*>(experts), nullptr, nullptr, nullptr,
+                      recording && moe_capture && s.seq_len == moe_capture_width
+                          ? moe_capture + size_t(v) * t * model::kTopKExperts
+                          : nullptr);
     conv(l.mlp_sconv, VisitSublayerConvState(kv, v, 1), 1);
     CheckCuda(flint_add_residual(partial, tmp, hidden, n, FLINT_BF16, stream));
     if (visit.is_prologue_end) {
@@ -313,28 +324,30 @@ void InklingRunner::Impl::PrepareGraph(GraphSlot& slot, const ForwardRunSpec& ba
   auto captured = batch;
   captured.pos_offset = 0;
   captured.reset_kv = 0;
-  const GraphKey requested{.begin_visit = batch.begin_visit,
-                           .end_visit = batch.end_visit,
-                           .seq_len = batch.seq_len,
-                           .num_block_in = batch.num_block_in,
-                           .run_embed = batch.run_embed,
-                           .run_lm_head = batch.run_lm_head,
-                           .is_decode = batch.is_decode,
-                           .input_ids = batch.d_input_ids,
-                           .hidden_in = batch.d_hidden_in,
-                           .block_in = batch.d_block_in,
-                           .hidden_out = batch.d_hidden_out,
-                           .block_out = batch.d_block_out,
-                           .logits_out = batch.d_logits_out,
-                           .next_token = batch.d_next_token,
-                           .taps_out = batch.d_taps_out,
-                           .all_token_logits = batch.all_token_logits,
-                           .recording = recording,
-                           .use_cuda_graph = opts.use_cuda_graph,
-                           .use_speculative = opts.use_speculative,
-                           .return_logits = opts.return_logits,
-                           .enable_profiling = opts.enable_profiling,
-                           .profiler_range = opts.profiler_range};
+  const GraphKey requested{
+      .begin_visit = batch.begin_visit,
+      .end_visit = batch.end_visit,
+      .seq_len = batch.seq_len,
+      .num_block_in = batch.num_block_in,
+      .run_embed = batch.run_embed,
+      .run_lm_head = batch.run_lm_head,
+      .is_decode = batch.is_decode,
+      .input_ids = batch.d_input_ids,
+      .hidden_in = batch.d_hidden_in,
+      .block_in = batch.d_block_in,
+      .hidden_out = batch.d_hidden_out,
+      .block_out = batch.d_block_out,
+      .logits_out = batch.d_logits_out,
+      .next_token = batch.d_next_token,
+      .taps_out = batch.d_taps_out,
+      .all_token_logits = batch.all_token_logits,
+      .recording = recording,
+      .moe_capture = recording && batch.seq_len == moe_capture_width ? moe_capture : nullptr,
+      .use_cuda_graph = opts.use_cuda_graph,
+      .use_speculative = opts.use_speculative,
+      .return_logits = opts.return_logits,
+      .enable_profiling = opts.enable_profiling,
+      .profiler_range = opts.profiler_range};
   auto& [graph, source_graph, key, graph_output] = slot;
   if (graph && key == requested) return;
   if (graph) {

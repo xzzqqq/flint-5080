@@ -47,7 +47,8 @@ target_include_directories(engine_loader PUBLIC src)
 target_link_libraries(engine_loader PUBLIC CUDA::cudart)
 
 add_library(engine_ops OBJECT
-    src/ops/exl3_linear.cu src/ops/norm_embed.cu src/ops/sconv.cu
+    src/ops/exl3_linear.cu src/ops/exl3_moe_mma.cu src/ops/exl3_moe_prefill.cu
+    src/ops/norm_embed.cu src/ops/sconv.cu
     src/ops/dflash2.cu src/ops/spec_verify.cu src/ops/spec_rollback.cu src/ops/attention.cu src/ops/moe.cu src/ops/loop_res.cu
     src/ops/gemm_cublas.cpp)
 set_target_properties(engine_ops PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -117,7 +118,7 @@ target_link_libraries(ops_tests PRIVATE engine_model engine_ops engine_loader)
 add_test(NAME ops_tests COMMAND ops_tests)
 
 add_executable(e2e_tests tests/test_e2e_golden.cpp)
-target_link_libraries(e2e_tests PRIVATE engine_loader ${CMAKE_DL_LIBS})
+target_link_libraries(e2e_tests PRIVATE engine_model engine_ops engine_loader ${CMAKE_DL_LIBS})
 add_dependencies(e2e_tests forward)
 add_test(NAME e2e_tests COMMAND e2e_tests --forward $<TARGET_FILE:forward>)
 

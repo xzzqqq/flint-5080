@@ -18,6 +18,10 @@
 | Vocab 与采样点 | `vocab=201024`（有效 `200058`），`embed`/`unembed` 不共享，softcap `30.0` | 共用 backbone `embed`/`embed_norm`/`unembed[:200058]`；采样 logical steps `[5,23,41,48]` |
 | 量化构成 | EXL3 `mul1`（偶 expert `3.0b`、奇 expert `3.5b`、Attention `6.0b`）+ 其余 BF16/F32 | 81 个 BF16 tensor，candidate selector `rank=256`, `top-k=16` |
 
+生产布局 `moe_gate_k12_down_k6` 将 expert trellis 排成 `[12, N/16, 3, 4*k2, K/576, 2]`，离线重排保留量化位流与缩放向量。在生产路径下，全部 batch 宽度（`T = 1..256`，含 C1/C2 decode 与 chunked prefill）统一走 22-bit compensated FP16 MMA（每 4 行携带 4 列 `4096×` FP16 输入残差，12 个 K 段按序在 FP32 中累加，`T <= 32` 用 4-row tile、`T > 32` 用 16-row tile 复用解码权重，两者算术逐位一致）；gate/up 与 down 分别按 128-bit 和 64-bit `ld.global.cs` 加载权重；`T <= 16` router 走 8-row-tiled BF16 MMA 小 kernel，`T > 16` 走 cuBLAS。
+
+原始 `raw_exl3` checkpoint 以及 `match_batched_reductions` 诊断模式继续保留 canonical ordered FP32 路径：大 batch (`T > 8`) 走 warp-register FP32 FMA（按 `count == 16` 外层分流无分支 full-tile 与早退 tail-tile，一个 warp 计算 16 个输出列、四段 K 归约顺序与原 SIMT 逐位一致），小 batch 走原 SIMT 路径。
+
 ### 1.2 编写 op 最易踩坑的 5 项非标准特征
 
 1. **Target Attention（无 RoPE）**：采用 learned relative bias（`d_rel=16, rel_extent=1024`）+ Q/K per-head L2 clip（`16√2`）+ unweighted V-RMSNorm + Full physical layer log-position scaling（`floor=8192, alpha=0.1`，同时作用于 Q 和 R）+ per-head Attention Sink（Softmax 后丢弃）+ `sigmoid` output gate + causal depthwise short conv（`k=4`，SWA 静态除 $\sqrt{5}$，Full 动态除 $3$）。

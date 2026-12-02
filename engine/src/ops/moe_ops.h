@@ -17,10 +17,10 @@ typedef struct {
   int rows, width;
 } SwigluParams;
 typedef struct {
-  const int* ids;                           /* [tokens * 8], token-major */
-  int* grouped_expert;                      /* expert ID per grouped row */
-  int* grouped_token;                       /* source token per grouped row */
-  int* slot_to_grouped;                     /* inverse permutation of token-major slots */
+  const int* ids;       /* [tokens * 8], token-major */
+  int* grouped_expert;  /* expert ID per grouped row */
+  int* grouped_source;  /* StoreSlot selects slot index; otherwise token index */
+  int* slot_to_grouped; /* inverse permutation of token-major slots */
   int *tile_expert, *tile_begin, *tile_end; /* half-open grouped row ranges */
   int* num_tiles;
   int tokens, tile_rows;
@@ -34,6 +34,8 @@ typedef struct {
   const int* row_map; /* Optional token-major slot -> expert_outputs row. */
 } AccumParams;
 int flint_moe_group_tokens(MoeGroupParams p, void* cuda_stream);
+int flint_moe_small_router(const void* x, const void* w, float* parts, RouterParams p,
+                           float* output_logits, void* s);
 int flint_moe_router_top8(RouterParams p, void* cuda_stream);
 int flint_softcapped_swiglu(SwigluParams p, void* cuda_stream);
 int flint_moe_weighted_accum(AccumParams p, void* cuda_stream);

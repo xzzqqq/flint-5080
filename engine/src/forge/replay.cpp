@@ -96,7 +96,9 @@ Replay::Replay(DaemonConfig cfg) : config_(std::move(cfg)) {
   ids_ = reinterpret_cast<int*>(taps_ + (draft ? 4 * elements : 0));
   next_ = ids_ + capacity_;
   for (auto dir : {"candidates", "loaded"}) fs::create_directories(config_.state_dir / dir);
-  auto baseline = config_.state_dir / "candidates/baseline.so";
+  const bool packed = weights_ && weights_->view().layers[0].gate_up_proj[0].trellis_segmented;
+  auto baseline =
+      config_.state_dir / "candidates" / (packed ? "baseline-moe-k12k6.so" : "baseline.so");
   baseline_preserved_ = fs::exists(baseline) && !config_.reset_baseline;
   if (!baseline_preserved_) {
     fs::copy_file(config_.baseline, baseline.string() + ".tmp",
@@ -756,6 +758,14 @@ Object Replay::MeasureSpeculative(const Json& q, const std::string& cmd, const M
     auto baseline = Load(config_.baseline);
     block = FreezeProposal(*baseline, prefix.generated.back(), prefix.position, m.verify_len);
   }
+  DeviceBuffer route_buffer;
+  const size_t route_count = plan_.size() * m.verify_len * model::kTopKExperts;
+  if (q.get("moe", false)) {
+    if (cmd != "profile" || !fixed || !q.get("profiler_range", false) ||
+        !q.get("use_cuda_graph", true))
+      throw std::invalid_argument("MoE attribution requires a fixed-proposal graph capture");
+    route_buffer = AllocateDeviceBuffer(route_count * sizeof(int));
+  }
   auto a = Load(q.at(cmd == "ab" ? "so_a" : "so_path").as<std::string>());
   auto b = cmd == "ab" ? Load(q.at("so_b").as<std::string>()) : std::nullopt;
   a->speculative_options.use_cuda_graph = q.get("use_cuda_graph", true);
@@ -812,6 +822,47 @@ Object Replay::MeasureSpeculative(const Json& q, const std::string& cmd, const M
   }
   a->ReportGraphStats(reply, b ? "graph_a" : "graph");
   if (b) b->ReportGraphStats(reply, "graph_b");
+  if (route_buffer) {
+    // Replay the same proposal on the same DSO after cudaProfilerStop.
+    profiler_range = false;
+    auto* routes = static_cast<int*>(route_buffer.get());
+    CheckCuda(cudaMemsetAsync(routes, 0xff, route_count * sizeof(int), stream_));
+    a->SetMoeCapture(routes, m.verify_len);
+    auto census = round(*a);
+    if (census.verified != last_a.verified || census.emitted != last_a.emitted)
+      throw std::runtime_error("MoE route capture changed verify output");
+    auto ids = Read(routes, route_count);
+    const size_t stride = m.verify_len * model::kTopKExperts;
+    uint64_t even = 0, odd = 0;
+    uint64_t bytes = plan_.size() * uint64_t(model::kNumExperts) * width_ * sizeof(uint16_t);
+    for (size_t visit = 0; visit < plan_.size(); ++visit) {
+      const auto& layer = weights_->view().layers[plan_[visit].physical_layer];
+      std::array<bool, model::kNumExperts> seen{};
+      auto visit_ids = std::span(ids).subspan(visit * stride, stride);
+      for (size_t slot = 0; slot < visit_ids.size(); ++slot) {
+        int id = visit_ids[slot];
+        if (id < 0 || id >= model::kNumExperts)
+          throw std::runtime_error("missing or invalid MoE route");
+        auto earlier =
+            visit_ids.subspan(slot - slot % model::kTopKExperts, slot % model::kTopKExperts);
+        if (std::find(earlier.begin(), earlier.end(), id) != earlier.end())
+          throw std::runtime_error("duplicate expert in a token's top-k route");
+        if (seen[id]) continue;
+        seen[id] = true;
+        if (id % 2)
+          ++odd;
+        else
+          ++even;
+        bytes +=
+            model::MatrixBytes(layer.gate_up_proj[id]) + model::MatrixBytes(layer.down_proj[id]);
+      }
+    }
+    reply["moe_census"] = Object{{"visits", plan_.size()},
+                                 {"unique_even", even},
+                                 {"unique_odd", odd},
+                                 {"logical_bytes", bytes},
+                                 {"peak_bandwidth_gbs", kRtx5080PeakBandwidthGbs}};
+  }
   const auto& emitted = last_a.emitted;
   reply["spec_accepted"] = emitted.size() - 1;
   reply["tokens_emitted"] = emitted.size();

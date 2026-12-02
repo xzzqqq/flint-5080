@@ -15,6 +15,7 @@ struct ForwardContext {
     if (w.has_draft) speculative.emplace(w, kv, draft_scratch, runner);
   }
 };
+extern "C" int flint_forward_supports_moe_k12k6() { return 2; }
 uint32_t flint_forward_abi_version() { return FLINT_FORWARD_ABI_VERSION; }
 ForwardContext* flint_forward_create(const ModelWeightsView* weights, const KvStateArenaView* kv,
                                      const ScratchArenaView* scratch, void* stream) {
@@ -24,6 +25,9 @@ ForwardContext* flint_forward_create(const ModelWeightsView* weights, const KvSt
   } catch (const std::exception&) {
     return nullptr;
   }
+}
+void flint_forward_set_moe_capture(ForwardContext* c, int32_t* device_ids, uint32_t width) {
+  c->runner.SetMoeCapture(device_ids, width);
 }
 void flint_forward_destroy(ForwardContext* c) { delete c; }
 ForwardGraphStats flint_forward_graph_stats(const ForwardContext* c) {
