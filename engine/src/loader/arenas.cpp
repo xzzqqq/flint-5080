@@ -47,7 +47,8 @@ class Fields {
     dst.k2 = k2;
     dst.trellis_segmented = segmented;
     Add(name + ".trellis", D::kI16,
-        segmented ? Shape{12, n / 16, 3, 4 * k2, k / 576, 2} : Shape{k / 16, n / 16, 8 * k2},
+        segmented ? Shape{12, n / 16, k2 == 12 ? k / 768 : 3, 4 * k2, k2 == 12 ? 4 : k / 576, 2}
+                  : Shape{k / 16, n / 16, 8 * k2},
         dst.trellis);
     Add(name + ".suh", D::kF16, {k}, dst.suh);
     Add(name + ".svh", D::kF16, {n}, dst.svh);
@@ -63,7 +64,7 @@ class Fields {
   std::string prefix_;
 };
 
-Schema WeightSchema(ModelWeightsView& model, bool segmented) {
+Schema WeightSchema(ModelWeightsView& model, bool segmented, bool attention) {
   Schema schema;
   Fields global(schema, "model.llm.");
   global.Add("embed.weight", D::kBF16, {model::kVocabSize, model::kHiddenSize}, model.embed_weight);
@@ -126,11 +127,12 @@ Schema WeightSchema(ModelWeightsView& model, bool segmented) {
           layer.router_weight);
     f.Add("mlp.gate.bias", D::kF32, {model::kNumExperts}, layer.router_bias);
     Fields attn(schema, id + ".self_attn.");
-    attn.Matrix("q_proj.linear", model::kHiddenSize, model::kQDim, 12, layer.q_proj);
-    attn.Matrix("k_proj.linear", model::kHiddenSize, model::kKvDim, 12, layer.k_proj);
-    attn.Matrix("v_proj.linear", model::kHiddenSize, model::kKvDim, 12, layer.v_proj);
-    attn.Matrix("o_proj.gate_proj", model::kHiddenSize, model::kQDim, 12, layer.o_gate_proj);
-    attn.Matrix("o_proj.linear", model::kQDim, model::kHiddenSize, 12, layer.o_proj);
+    attn.Matrix("q_proj.linear", model::kHiddenSize, model::kQDim, 12, layer.q_proj, attention);
+    attn.Matrix("k_proj.linear", model::kHiddenSize, model::kKvDim, 12, layer.k_proj, attention);
+    attn.Matrix("v_proj.linear", model::kHiddenSize, model::kKvDim, 12, layer.v_proj, attention);
+    attn.Matrix("o_proj.gate_proj", model::kHiddenSize, model::kQDim, 12, layer.o_gate_proj,
+                attention);
+    attn.Matrix("o_proj.linear", model::kQDim, model::kHiddenSize, 12, layer.o_proj, attention);
     Fields experts(schema, id + ".experts.");
     for (int j = 0; j < model::kNumExperts; ++j) {
       experts.Matrix("gate_up_proj." + std::to_string(j), model::kHiddenSize, model::kGateUpSize,
@@ -288,11 +290,12 @@ WeightsArena WeightsArena::Load(const std::filesystem::path& dir, cudaStream_t s
   auto file = SafetensorsFile::Open(dir / "model.safetensors");
   const auto& metadata = file.metadata();
   auto tag = metadata.find("layout_tag");
-  bool segmented = tag != metadata.end() && tag->second == "moe_gate_k12_down_k6";
+  bool attention = tag != metadata.end() && tag->second == "moe_attn_segmented";
+  bool segmented = attention || (tag != metadata.end() && tag->second == "moe_gate_k12_down_k6");
   if (tag != metadata.end() && tag->second != "raw_exl3" && !segmented)
     throw std::runtime_error("unsupported weight layout_tag: " + tag->second);
   std::vector<Copy> plan;
-  PlanWeights(file, view, WeightSchema(view, segmented), plan);
+  PlanWeights(file, view, WeightSchema(view, segmented, attention), plan);
   view.mapped_tensor_count = file.tensors().size();
   std::optional<SafetensorsFile> draft;
   if (!draft_dir.empty()) {

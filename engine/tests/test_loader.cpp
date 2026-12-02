@@ -247,6 +247,7 @@ void TestBadWeights(const fs::path& dir) {
   };
   check("{}", "", "missing tensor");
   check(R"({"__metadata__":{"layout_tag":"raw_exl3"}})", "", "missing tensor");
+  check(R"({"__metadata__":{"layout_tag":"moe_attn_segmented"}})", "", "missing tensor");
   check(R"({"__metadata__":{"layout_tag":"unknown"}})", "",
         "unsupported weight layout_tag: unknown");
   check(R"({"0.self_attn.q_proj.linear.mul1":{"dtype":"I32","shape":[],"data_offsets":[0,4]}})",
@@ -401,6 +402,18 @@ void TestModel(const fs::path& dir) {
                 kv_budget >= peak_free && kv_budget - peak_free >= kv.view().arena_bytes,
             "device memory accounting");
     auto file = SafetensorsFile::Open(dir / "model.safetensors");
+    const auto tag = file.metadata().find("layout_tag");
+    const bool dense = tag != file.metadata().end() && tag->second == "moe_attn_segmented";
+    const bool experts =
+        dense || (tag != file.metadata().end() && tag->second == "moe_gate_k12_down_k6");
+    for (const auto& layer : w.layers) {
+      for (const auto* matrix :
+           {&layer.q_proj, &layer.k_proj, &layer.v_proj, &layer.o_gate_proj, &layer.o_proj})
+        Require(matrix->trellis_segmented == dense && matrix->k2 == 12, "attention layout binding");
+      for (const auto matrices : {std::span(layer.gate_up_proj), std::span(layer.down_proj)})
+        for (const auto& matrix : matrices)
+          Require(matrix.trellis_segmented == experts, "expert layout binding");
+    }
     auto payload = file.payload_bytes() - sizeof(uint32_t) * w.verified_mul1_count;
     std::cout << std::fixed << std::setprecision(6) << "mapped=" << w.mapped_tensor_count
               << " markers=" << w.verified_mul1_count

@@ -127,9 +127,7 @@ class Inkling2LoopReference:
         self.taps = [5, 23, 41, 48]
         self.device = torch.device(device)
         self.file = safe_open(path / "model.safetensors", framework="pt", device="cpu")
-        self.expert_segmented = (self.file.metadata() or {}).get(
-            "layout_tag"
-        ) == "moe_gate_k12_down_k6"
+        self.layout = (self.file.metadata() or {}).get("layout_tag", "raw_exl3")
         self.cache = []
         self.position = 0
 
@@ -144,7 +142,9 @@ class Inkling2LoopReference:
         if mul1 & 0xFFFFFFFF != MUL1:
             raise ValueError(f"Unsupported multiplier in {base}")
         trellis = self.file.get_tensor(base + ".trellis")
-        if self.expert_segmented and ".experts." in base:
+        if self.layout == "moe_attn_segmented" or (
+            self.layout == "moe_gate_k12_down_k6" and ".experts." in base
+        ):
             segments, columns, groups, words, pack, _ = trellis.shape
             trellis = trellis.permute(0, 2, 4, 1, 3, 5).reshape(
                 segments * groups * pack, columns, words * 2

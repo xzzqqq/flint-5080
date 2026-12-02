@@ -194,7 +194,10 @@ def human_format(result):
         return f"{result.command} FAILED\n{result.error}"
     data = result.data
     if result.command == "weights repack":
-        return f"Repacked {data['experts']} expert trellises in {data['checkpoint']}"
+        return (
+            f"{data['checkpoint']} ({data['layout_tag']}): {data['experts']} expert and "
+            f"{data.get('attention', 0)} attention trellises"
+        )
     if result.command == "weights kld":
         lines = [f"weights kld OK  {data['ref']} → {data['cand']}"]
         ref, cand = data["ref_sha256"][:12], data["cand_sha256"][:12]
