@@ -72,28 +72,29 @@ cudaError_t MakeWorkspace(Layout& layout, Workspace& w, int len, int vocab, Spec
   }
   return cudaSuccess;
 }
-__global__ void AdvanceInput(ForwardDraftSpec* draft, SpecVerifyInput* verify,
-                             const SpecVerifyOutput* prev, const SpecStopConfig* stops) {
-  if (prev->error_code != SPEC_VERIFY_OK) {
-    verify->verify_len = 0;
-    return;
+__global__ void AdvanceInputConditional(cudaGraphConditionalHandle handle, ForwardDraftSpec* draft,
+                                        SpecVerifyInput* verify, SpecVerifyOutput* prev,
+                                        const SpecStopConfig* stops) {
+  bool run = prev->error_code == SPEC_VERIFY_OK;
+  if (run) {
+    const int accepted = prev->accepted_draft_count;
+    const int pos = draft->pos + accepted + 1;
+    run = verify->verify_len <= stops->max_context - pos;
+    for (int i = 0; i <= accepted && run; ++i) {
+      int id = prev->tokens[i];
+      run = id != stops->eos_token_id;
+      for (int j = 0; j < stops->num_stops && run; ++j) run = id != stops->stop_token_ids[j];
+    }
+    if (run) {
+      draft->pos = verify->pos = pos;
+      draft->anchor = verify->anchor = prev->tokens[accepted];
+      draft->seed = prev->next_seed;
+      verify->seed =
+          draft->seed + (stops->stochastic ? kDraftTokens * flint::kSplitMixIncrement : 0);
+    }
   }
-  const int accepted = prev->accepted_draft_count;
-  const int pos = draft->pos + accepted + 1;
-  draft->pos = verify->pos = pos;
-  bool stop = verify->verify_len > stops->max_context - pos;
-  for (int i = 0; i <= accepted && !stop; ++i) {
-    int id = prev->tokens[i];
-    stop = id == stops->eos_token_id;
-    for (int j = 0; j < stops->num_stops && !stop; ++j) stop = id == stops->stop_token_ids[j];
-  }
-  if (stop) {
-    verify->verify_len = 0;
-    return;
-  }
-  draft->anchor = verify->anchor = prev->tokens[accepted];
-  draft->seed = prev->next_seed;
-  verify->seed = draft->seed + (stops->stochastic ? kDraftTokens * flint::kSplitMixIncrement : 0);
+  if (!run) prev->error_code = SPEC_VERIFY_SKIPPED;
+  cudaGraphSetConditional(handle, run);
 }
 
 __global__ void PrepareIds(const int* anchor, const ForwardDraftResult* draft, int* ids) {
@@ -298,11 +299,25 @@ __global__ void Sample(SpecVerifyOutput* out, Workspace w, int len, int vocab, i
 }
 }  // namespace
 
-int flint_spec_advance_input(ForwardDraftSpec* draft, SpecVerifyInput* verify,
-                             const SpecVerifyOutput* prev, const SpecStopConfig* stops,
-                             void* stream) {
-  AdvanceInput<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(draft, verify, prev, stops);
-  return cudaGetLastError();
+int flint_spec_advance_input_cond(cudaGraph_t graph, cudaGraph_t body, ForwardDraftSpec* draft,
+                                  SpecVerifyInput* verify, SpecVerifyOutput* prev,
+                                  const SpecStopConfig* stops) {
+  cudaGraphConditionalHandle handle;
+  if (auto e = cudaGraphConditionalHandleCreate(&handle, graph)) return e;
+  void* args[] = {&handle, &draft, &verify, &prev, &stops};
+  cudaKernelNodeParams kernel{};
+  kernel.func = reinterpret_cast<void*>(AdvanceInputConditional);
+  kernel.gridDim = kernel.blockDim = dim3(1);
+  kernel.kernelParams = args;
+  cudaGraphNode_t advance, gate, child;
+  if (auto e = cudaGraphAddKernelNode(&advance, graph, nullptr, 0, &kernel)) return e;
+  cudaGraphNodeParams node{};
+  node.type = cudaGraphNodeTypeConditional;
+  node.conditional.handle = handle;
+  node.conditional.type = cudaGraphCondTypeIf;
+  node.conditional.size = 1;
+  if (auto e = cudaGraphAddNode(&gate, graph, &advance, nullptr, 1, &node)) return e;
+  return cudaGraphAddChildGraphNode(&child, node.conditional.phGraph_out[0], nullptr, 0, body);
 }
 
 int flint_spec_prepare_verify_ids(const int* anchor, const ForwardDraftResult* draft, int* ids,

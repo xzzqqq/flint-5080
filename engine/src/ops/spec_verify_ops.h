@@ -18,7 +18,8 @@ typedef enum SpecVerifyError {
   SPEC_VERIFY_NO_FINITE_LOGITS,
   SPEC_VERIFY_DRAFT_OUTSIDE_SUPPORT,
   SPEC_VERIFY_INVALID_CANDIDATE,
-  SPEC_VERIFY_EMPTY_RESIDUAL
+  SPEC_VERIFY_EMPTY_RESIDUAL,
+  SPEC_VERIFY_SKIPPED
 } SpecVerifyError;
 typedef struct SpecVerifyInput {
   int32_t anchor, pos;
@@ -40,9 +41,11 @@ typedef struct SpecStopConfig {
   int32_t max_context, stochastic;
 } SpecStopConfig;
 
-int flint_spec_advance_input(ForwardDraftSpec* draft, SpecVerifyInput* verify,
-                             const SpecVerifyOutput* prev, const SpecStopConfig* stops,
-                             void* stream);
+struct CUgraph_st;
+// Add the advance kernel and a conditional child containing the captured round.
+int flint_spec_advance_input_cond(struct CUgraph_st* graph, struct CUgraph_st* body,
+                                  ForwardDraftSpec* draft, SpecVerifyInput* verify,
+                                  SpecVerifyOutput* prev, const SpecStopConfig* stops);
 int flint_spec_prepare_verify_ids(const int32_t* anchor, const ForwardDraftResult* draft,
                                   int32_t* ids, int verify_len, void* stream);
 // Scratch must be 256-byte aligned. Greedy verification requires no scratch.
