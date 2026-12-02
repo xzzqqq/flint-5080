@@ -1008,8 +1008,13 @@ __global__ void SwaDecodeMma(AttentionParams p) {
 #pragma unroll
     for (int c = 0; c < 16; ++c)
       if (denom[r]) {
-        out[2 + c * 8 + pair * 2] = acc[c].x[2 * r];
-        out[3 + c * 8 + pair * 2] = acc[c].x[2 * r + 1];
+        if (draft && !(reinterpret_cast<uintptr_t>(p.scores) & 7)) {
+          *reinterpret_cast<float2*>(out + 2 + c * 8 + pair * 2) =
+              make_float2(acc[c].x[2 * r], acc[c].x[2 * r + 1]);
+        } else {
+          out[2 + c * 8 + pair * 2] = acc[c].x[2 * r];
+          out[3 + c * 8 + pair * 2] = acc[c].x[2 * r + 1];
+        }
       }
   }
 }

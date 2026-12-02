@@ -5,12 +5,14 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <optional>
 #include <type_traits>
 
 #include "common/cuda_check.h"
 #include "common/cuda_profiler.h"
 #include "loader/kv_layout.h"
 #include "loader/scratch_workspace.h"
+#include "model/dual_stream.h"
 #include "model/submodules.h"
 #include "model/visit_plan.h"
 #include "ops/norm_ops.h"
@@ -73,10 +75,13 @@ struct GraphKey {
 struct InklingRunner::Impl {
   const ModelWeightsView& weights;
   const KvStateArenaView& kv;
+  DualStream dual;
   VisitPlan plan;
   uint16_t* backup{};
   float *kv_trace{}, *sub_trace{};
   uint32_t verify_pos{}, verify_len{};
+  std::optional<uint32_t> graph_committed;
+  uint64_t forward_generation{};
   bool recording{};
   int* moe_capture{};
   unsigned moe_capture_width{};
@@ -219,10 +224,12 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
   auto residual_ws = ws;
   auto* residual_scratch =
       fast ? residual_ws.Take<char>(flint_block_residual_scratch_bytes(t)) : nullptr;
+  auto* message_scratch =
+      fast && t <= 16 ? residual_ws.Take<char>(flint_block_residual_scratch_bytes(t)) : nullptr;
   auto aggregate = [&](const uint16_t* blocks, int nb, const void* x, FlintType type,
                        const float* query, int q, float* dst, float* inv = nullptr,
                        uint16_t* output = nullptr, std::array<const void*, 3> norms = {},
-                       int cross_layer = -1) {
+                       int cross_layer = -1, bool fork_message = false) {
     if (fast) {
       FastResidualParams p{{blocks, x, query, dst, nb, t, h, q, FLINT_BF16, type},
                            w.cross_pass_queries,
@@ -231,7 +238,8 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
                            {norms[0], norms[1], norms[2]},
                            output,
                            inv};
-      CheckCuda(flint_block_residual_fast(p, residual_scratch, stream));
+      CheckCuda(flint_block_residual_fast(p, fork_message ? message_scratch : residual_scratch,
+                                          fork_message ? dual.aux() : stream));
       return;
     }
     CheckCuda(flint_block_residual_fused({blocks, x, query, dst, nb, t, h, q, FLINT_BF16, type}, 1,
@@ -255,6 +263,8 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
     std::array<const void*, 3> norms{nq == 1 ? l.attn_norm : l.q_input_norm, l.k_input_norm,
                                      l.v_input_norm};
     const bool fused_norm = fast && !visit.has_messages && visit.physical_layer;
+    const bool overlap = message_scratch && visit.has_messages && visit.physical_layer;
+    DualStream::Branch branch(overlap ? &dual : nullptr, stream);
     if (visit.physical_layer)
       aggregate(carry, count, hidden, FLINT_BF16, l.attn_query, nq, fused_norm ? nullptr : attn,
                 visit.has_messages ? attn_inv : nullptr, fused_norm ? normalized : nullptr, norms);
@@ -264,7 +274,7 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
         CheckCuda(flint_merge_cross_pass_queries(
             {w.cross_pass_queries, w.cross_pass_kv_queries, queries, cross_layer, h}, stream));
       aggregate(block(7), 1, block(6), FLINT_BF16, fast ? nullptr : queries, 4, messages,
-                message_inv, nullptr, {}, cross_layer);
+                message_inv, nullptr, {}, cross_layer, overlap);
     }
     const bool small_gates = fast && visit.has_messages && t <= 16;
     auto run_gates = [&](int first, int gates) {
@@ -283,6 +293,7 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
       CheckCuda(flint_message_gate_fused(
           p, gate_ws.Take<char>(flint_message_gate_scratch_bytes(gates, t)), stream));
     };
+    branch.Join();
     if (small_gates) {
       run_gates(0, 3);
     } else if (!fused_norm) {
@@ -307,7 +318,8 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
                          int(s.pos_offset),
                          visit,
                          d_pos,
-                         recording ? kv_trace + 2 * v * model::kKvDim * (3 + t) : nullptr};
+                         recording ? kv_trace + 2 * v * model::kKvDim * (3 + t) : nullptr,
+                         &dual};
     (visit.is_full_attention ? RunFullAttention : RunSlidingAttention)(g, ws.rest, l, kv, batch);
     auto conv = [&](const void* weight, float* state, int sublayer) {
       ConvParams params{
@@ -444,6 +456,7 @@ void InklingRunner::Impl::PrepareGraph(GraphSlot& slot, const ForwardRunSpec& ba
 }
 ForwardRunResult InklingRunner::Run(const ForwardRunSpec& batch, const ForwardOptions& o,
                                     const ForwardCapture* capture) {
+  ++impl_->forward_generation;
   return Enqueue(batch, o, capture, false);
 }
 ForwardRunResult InklingRunner::Enqueue(const ForwardRunSpec& batch, const ForwardOptions& o,
@@ -529,6 +542,8 @@ void InklingRunner::BeginExternalVerify(uint32_t pos, uint32_t len) {
   if (!c.backup || c.verify_len || !len || len > 8 || pos > c.kv.max_full_seq_len ||
       len > c.kv.max_full_seq_len - pos)
     throw std::invalid_argument("invalid verify block");
+  ++c.forward_generation;
+  c.graph_committed.reset();
   c.verify_pos = pos;
   c.verify_len = len;
 }
@@ -552,21 +567,47 @@ void InklingRunner::EnqueueVerifyBody(ForwardRunSpec s, const ForwardOptions& o,
   }
   c.recording = false;
 }
-void InklingRunner::CommitVerify(uint32_t pos, uint32_t len, uint32_t accepted) {
+uint64_t InklingRunner::forward_generation() const { return impl_->forward_generation; }
+
+void InklingRunner::EnqueueCommitDevice(uint32_t len, const int32_t* d_pos,
+                                        const int32_t* d_accepted_draft,
+                                        const int32_t* d_error_code) {
   auto& c = *impl_;
-  if (!len || len != c.verify_len || pos != c.verify_pos || accepted > len)
+  CheckCuda(flint_swa_kv_restore_device(c.kv.swa_kv, c.backup, d_pos, len, d_accepted_draft,
+                                        d_error_code, c.stream));
+  CheckCuda(flint_sconv_commit_trace_device(c.kv_trace, c.kv.kv_conv_state,
+                                            2 * model::kNumLogicalVisits, model::kKvDim, len,
+                                            d_accepted_draft, d_error_code, c.stream));
+  CheckCuda(flint_sconv_commit_trace_device(c.sub_trace, c.kv.sublayer_conv_state,
+                                            2 * model::kNumLogicalVisits, model::kHiddenSize, len,
+                                            d_accepted_draft, d_error_code, c.stream));
+}
+void InklingRunner::MarkInGraphCommitted(uint32_t pos, uint32_t len, uint32_t committed) {
+  auto& c = *impl_;
+  if (!len || len != c.verify_len || pos != c.verify_pos || committed > len)
+    throw std::logic_error("invalid device commit");
+  c.graph_committed = committed;
+}
+bool InklingRunner::CommitVerify(uint32_t pos, uint32_t len, uint32_t accepted) {
+  auto& c = *impl_;
+  const auto end = c.graph_committed.value_or(len);
+  if (!len || len != c.verify_len || pos != c.verify_pos || accepted > end)
     throw std::invalid_argument("invalid verify commit");
-  if (accepted < len) {
-    CheckCuda(flint_swa_kv_restore(c.kv.swa_kv, c.backup, pos, len, accepted, c.stream));
-  }
-  if (accepted) {
-    CheckCuda(flint_sconv_commit_trace(c.kv_trace, c.kv.kv_conv_state,
-                                       2 * model::kNumLogicalVisits * model::kKvDim, len, accepted,
-                                       c.stream));
+  const bool restore = accepted < end;
+  // A graph commit advanced live conv state. Even truncating to zero must
+  // copy the three pre-round history rows back from the trace.
+  const bool commit_conv = c.graph_committed ? restore : accepted > 0;
+  if (restore)
+    CheckCuda(flint_swa_kv_restore_range(c.kv.swa_kv, c.backup, pos, len, accepted, end, c.stream));
+  if (commit_conv) {
+    CheckCuda(flint_sconv_commit_trace(c.kv_trace, c.kv.kv_conv_state, 2 * model::kNumLogicalVisits,
+                                       model::kKvDim, len, accepted, c.stream));
     CheckCuda(flint_sconv_commit_trace(c.sub_trace, c.kv.sublayer_conv_state,
-                                       2 * model::kNumLogicalVisits * model::kHiddenSize, len,
+                                       2 * model::kNumLogicalVisits, model::kHiddenSize, len,
                                        accepted, c.stream));
   }
   c.verify_len = 0;
+  c.graph_committed.reset();
+  return restore || commit_conv;
 }
 }  // namespace flint

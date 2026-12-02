@@ -6,6 +6,8 @@
 
 #include "common/cuda_check.h"
 #include "loader/scratch_workspace.h"
+#include "model/inkling2_forward.h"
+#include "ops/dflash2_mma_ops.h"
 #include "ops/norm_ops.h"
 
 namespace flint {
@@ -30,8 +32,13 @@ ScratchArenaView DFlash2Runner::ReserveScratch(ScratchArenaView& shared) {
   return {draft, kScratchBytes};
 }
 DFlash2Runner::DFlash2Runner(const ModelWeightsView& w, const KvStateArenaView& kv,
-                             ScratchArenaView scratch, cudaStream_t stream)
-    : w_(w), kv_(kv), scratch_(scratch), gemm_(stream, GemmWorkspace(scratch_), workspace_bytes) {
+                             ScratchArenaView scratch, cudaStream_t stream,
+                             const InklingRunner* target)
+    : target_(target),
+      w_(w),
+      kv_(kv),
+      scratch_(scratch),
+      gemm_(stream, GemmWorkspace(scratch_), workspace_bytes) {
   if (!w.has_draft || !kv.has_draft_kv) throw std::invalid_argument("missing draft arena");
   ScratchWorkspace ws(scratch_);
   spec_ = ws.Take<ForwardDraftSpec>(1);
@@ -47,18 +54,61 @@ DraftKv DFlash2Runner::Cache(int layer) const {
   auto k = static_cast<uint16_t*>(kv_.draft_swa_kv) + 2 * layer * plane;
   return {k, k + plane, capacity};
 }
-void DFlash2Runner::StoreContextKv(const void* taps, uint32_t tokens, uint32_t pos) {
-  if (!taps || !tokens || pos > kv_.max_full_seq_len || tokens > kv_.max_full_seq_len - pos)
+void DFlash2Runner::EnqueueSmallStore(DFlash2StoreParams store, const void* taps) {
+  ScratchWorkspace ws(scratch_);
+  auto x = ws.Take<uint16_t>(store.tokens * H);
+  auto s = gemm_.stream();
+  const auto& w = w_.draft;
+  CheckCuda(flint_dflash2_fc(taps, w.fc, x, store.tokens, s));
+  CheckCuda(
+      flint_rmsnorm({x, w.hidden_norm, x, nullptr, store.tokens, H, FLINT_BF16, FLINT_BF16}, s));
+  store.x = x;
+  for (int i = 0; i < 5; ++i) {
+    const auto& l = w.layers[i];
+    store.layers[i] = {l.k_proj, l.v_proj, l.k_norm, Cache(i)};
+  }
+  CheckCuda(flint_dflash2_store_kv_fused(store, s));
+}
+void DFlash2Runner::EnqueueStoreContextDevice(const void* taps, uint32_t len, const int32_t* d_pos,
+                                              const int32_t* d_accepted_draft,
+                                              const int32_t* d_error_code) {
+  ClearStoredContext();
+  if (!taps || !len || len > 8 || !d_pos || !d_accepted_draft || !d_error_code)
+    throw std::invalid_argument("invalid device context store");
+  EnqueueSmallStore({.tokens = int(len),
+                     .d_pos = d_pos,
+                     .d_accepted_draft = d_accepted_draft,
+                     .d_error_code = d_error_code},
+                    taps);
+}
+void DFlash2Runner::MarkInGraphStored(const void* taps, uint32_t pos, uint32_t committed) {
+  stored_ = {taps, pos, committed, target_ ? target_->forward_generation() : 0};
+}
+bool DFlash2Runner::StoreContextKv(const void* taps, uint32_t tokens, uint32_t pos,
+                                   const int32_t* d_pos, const int32_t* d_count) {
+  const bool already_stored = taps && taps == stored_.taps && pos == stored_.pos &&
+                              tokens <= stored_.committed && !d_pos && !d_count &&
+                              (!target_ || target_->forward_generation() == stored_.generation);
+  ClearStoredContext();
+  if (already_stored) return false;
+  if (!taps || !tokens || (tokens > 8 && (d_pos || d_count)) ||
+      (!d_pos && (pos > kv_.max_full_seq_len || tokens > kv_.max_full_seq_len - pos)))
     throw std::invalid_argument("invalid draft context");
   auto s = gemm_.stream();
+  if (tokens <= 8) {
+    EnqueueSmallStore({.tokens = int(tokens), .pos = int(pos), .d_pos = d_pos, .d_count = d_count},
+                      taps);
+    return true;
+  }
   for (unsigned row = 0; row < tokens;) {
     int n = std::min(128u, tokens - row);
     ScratchWorkspace ws(scratch_);
-    auto x = ws.Take<uint16_t>(n * H), k = ws.Take<uint16_t>(n * K), v = ws.Take<uint16_t>(n * K);
+    auto x = ws.Take<uint16_t>(n * H);
     auto src = static_cast<const uint16_t*>(taps) + size_t(row) * 4 * H;
     const auto& w = w_.draft;
     gemm_.Multiply(src, w.fc, x, n, H, 4 * H, FLINT_BF16, FLINT_BF16, true);
     CheckCuda(flint_rmsnorm({x, w.hidden_norm, x, nullptr, n, H, FLINT_BF16, FLINT_BF16}, s));
+    auto k = ws.Take<uint16_t>(n * K), v = ws.Take<uint16_t>(n * K);
     for (int i = 0; i < 5; ++i) {
       const auto& l = w.layers[i];
       gemm_.Multiply(x, l.k_proj, k, n, K, H, FLINT_BF16, FLINT_BF16, true);
@@ -68,6 +118,7 @@ void DFlash2Runner::StoreContextKv(const void* taps, uint32_t tokens, uint32_t p
     }
     row += n;
   }
+  return true;
 }
 void DFlash2Runner::Draft(const ForwardDraftSpec& spec, ForwardDraftResult& result,
                           DFlash2Capture* cap) {
@@ -78,6 +129,7 @@ void DFlash2Runner::Draft(const ForwardDraftSpec& spec, ForwardDraftResult& resu
 }
 void DFlash2Runner::DraftDevice(const ForwardDraftSpec& spec) { EnqueueDraft(spec, nullptr); }
 void DFlash2Runner::EnqueueDraft(const ForwardDraftSpec& spec, DFlash2Capture* cap) {
+  ClearStoredContext();
   if (spec.anchor < 0 || spec.anchor >= V || spec.pos < 0 ||
       uint32_t(spec.pos) > kv_.max_full_seq_len)
     throw std::invalid_argument("invalid draft block");
@@ -104,6 +156,7 @@ void DFlash2Runner::EnqueueDraft(const ForwardDraftSpec& spec, DFlash2Capture* c
     RunBlock(spec_, cap);
 }
 void DFlash2Runner::RunBlock(const ForwardDraftSpec* spec, DFlash2Capture* cap) {
+  ClearStoredContext();
   auto d_ctx = &spec->pos;
   auto s = gemm_.stream();
   ScratchWorkspace ws(scratch_);
@@ -117,46 +170,34 @@ void DFlash2Runner::RunBlock(const ForwardDraftSpec* spec, DFlash2Capture* cap) 
   };
   CheckCuda(flint_dflash2_embed_block(w_.embed_weight, w_.embed_norm_weight, x, s, &spec->anchor));
   if (cap) Copy(cap->embed_block, x, 8 * H * 2, s);
+  norm(w.layers[0].input_layernorm);
+  ScratchWorkspace layer(ws.rest);
+  auto q = layer.Take<uint16_t>(8 * Q), k = layer.Take<uint16_t>(8 * K);
+  auto gate = layer.Take<uint16_t>(8 * I), delta = layer.Take<uint16_t>(8 * 576);
+  auto filtered = layer.Take<uint16_t>(8 * H);
+  auto ss = layer.Take<float>(8 * (H / 16));
+  auto scores_workspace = static_cast<float*>(layer.rest.device_ptr);
   for (int i = 0; i < 5; ++i) {
     const auto& l = w.layers[i];
-    ScratchWorkspace layer(ws.rest);
-    auto q = layer.Take<uint16_t>(8 * Q), k = layer.Take<uint16_t>(8 * K),
-         v = layer.Take<uint16_t>(8 * K);
-    auto gate = layer.Take<uint16_t>(8 * I), up = layer.Take<uint16_t>(8 * I);
-    auto delta = layer.Take<uint16_t>(8 * 576), filtered = layer.Take<uint16_t>(8 * H);
-    auto conv = [&](const void* base, int side) {
-      CheckCuda(flint_dflash2_conv(h, delta, base, side, filtered, s));
-    };
-    norm(l.input_layernorm);
-    linear(h, l.attention_kernel, delta, 8, 576, H);
-    conv(l.attention_base, 0);
-    linear(filtered, l.q_proj, q, 8, Q, H);
-    linear(filtered, l.k_proj, k, 8, K, H);
-    linear(filtered, l.v_proj, v, 8, K, H);
-    CheckCuda(flint_dflash2_qk_norm_rope(q, l.q_norm, 8, 32, 0, s, d_ctx));
-    CheckCuda(flint_dflash2_qk_norm_rope(k, l.k_norm, 8, 8, 0, s, d_ctx));
-    CheckCuda(flint_dflash2_kv_write(Cache(i), k, v, 8, 0, s, d_ctx));
-    CheckCuda(flint_dflash2_block_attention(Cache(i), q, gate,
-                                            static_cast<float*>(layer.rest.device_ptr),
-                                            layer.rest.bytes, 0, s, d_ctx));
-    linear(gate, l.o_proj, h, 8, H, Q);
-    conv(l.attention_base, 1);
-    CheckCuda(flint_dflash2_add_bf16(x, filtered, 8 * H, s));
-    norm(l.post_attention_layernorm);
-    linear(h, l.mlp_kernel, delta, 8, 576, H);
-    conv(l.mlp_base, 0);
-    linear(filtered, l.gate_proj, gate, 8, I, H);
-    linear(filtered, l.up_proj, up, 8, I, H);
-    CheckCuda(flint_dflash2_silu_mul(gate, up, 8 * I, s));
-    linear(gate, l.down_proj, h, 8, H, I);
-    conv(l.mlp_base, 1);
-    CheckCuda(flint_dflash2_add_bf16(x, filtered, 8 * H, s));
-    if (cap) {
-      Copy(cap->layer_out[i], x, 8 * H * 2, s);
-      if (cap->reference_layer_out[i]) Copy(x, cap->reference_layer_out[i], 8 * H * 2, s);
+    CheckCuda(flint_dflash2_conv_pre(h, l.attention_kernel, l.attention_base, delta, filtered, s));
+    CheckCuda(flint_dflash2_qkv(filtered, l.q_proj, l.k_proj, l.v_proj, l.q_norm, l.k_norm, q, k,
+                                Cache(i), d_ctx, s));
+    CheckCuda(flint_dflash2_block_attention(Cache(i), q, gate, scores_workspace, layer.rest.bytes,
+                                            0, s, d_ctx));
+    CheckCuda(flint_dflash2_conv_post(gate, l.o_proj, false, l.attention_base, delta, x, ss, s));
+    CheckCuda(flint_dflash2_apply_norm(x, l.post_attention_layernorm, ss, h, s));
+    CheckCuda(flint_dflash2_conv_pre(h, l.mlp_kernel, l.mlp_base, delta, filtered, s));
+    CheckCuda(flint_dflash2_gate_up(filtered, l.gate_proj, l.up_proj, gate, s));
+    CheckCuda(flint_dflash2_conv_post(gate, l.down_proj, true, l.mlp_base, delta, x, ss, s));
+    const void* next_norm = i == 4 ? w.norm : w.layers[i + 1].input_layernorm;
+    if (cap) Copy(cap->layer_out[i], x, 8 * H * 2, s);
+    if (cap && cap->reference_layer_out[i]) {
+      Copy(x, cap->reference_layer_out[i], 8 * H * 2, s);
+      norm(next_norm);
+    } else {
+      CheckCuda(flint_dflash2_apply_norm(x, next_norm, ss, h, s));
     }
   }
-  norm(w.norm);
   if (cap) Copy(cap->head_hidden, h, 8 * H * 2, s);
   auto raw = ws.Take<uint16_t>(7 * V), proj = ws.Take<uint16_t>(7 * R);
   linear(h + H, w_.unembed_weight, raw, 7, V, H);

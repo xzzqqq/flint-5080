@@ -19,7 +19,11 @@ class InklingRunner {
   void BeginExternalVerify(uint32_t pos, uint32_t len);
   void CancelExternalVerify();
   void EnqueueVerifyBody(ForwardRunSpec spec, const ForwardOptions&, const int32_t* d_pos);
-  void CommitVerify(uint32_t pos_offset, uint32_t verify_len, uint32_t accepted_len);
+  void EnqueueCommitDevice(uint32_t len, const int32_t* d_pos, const int32_t* d_accepted_draft,
+                           const int32_t* d_error_code);
+  void MarkInGraphCommitted(uint32_t pos, uint32_t len, uint32_t committed);
+  [[nodiscard]] uint64_t forward_generation() const;
+  bool CommitVerify(uint32_t pos_offset, uint32_t verify_len, uint32_t accepted_len);
   [[nodiscard]] ForwardGraphStats graph_stats() const;
 
  private:

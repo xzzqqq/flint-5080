@@ -11,6 +11,13 @@ class SpeculativeRunner {
   ~SpeculativeRunner();
   DFlash2Runner& draft();
   ForwardSpecRoundResult Run(const ForwardSpecRoundSpec&, const ForwardOptions&);
+  // At most two launches outstanding. Wait in launch order. Only the newest
+  // graph's backup and trace remain available for host truncation.
+  bool BeginAsync(const ForwardSpecRoundSpec&, const ForwardOptions&, const SpecStopConfig&,
+                  int slot);
+  void ChainAsync(int slot);
+  SpecVerifyOutput WaitAsync(int slot);
+  void DrainAsync();
   [[nodiscard]] ForwardGraphStats graph_stats() const;
 
  private:

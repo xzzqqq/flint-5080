@@ -791,9 +791,14 @@ Object Replay::MeasureSpeculative(const Json& q, const std::string& cmd, const M
     if (b) round(*b);
   }
   profiler_range = q.get("profiler_range", false);
-  std::vector<double> times, paired, body_times, commit_times;
+  std::vector<double> times, paired, body_times, commit_times, b_body_times, b_commit_times;
   Array pairs;
   SpecRound last_a{}, last_b{};
+  // ids_ retains the full verify input, including proposals past the rejection.
+  auto read_proposal = [&] {
+    auto ids = Read(ids_, m.verify_len);
+    return Array(ids.begin() + 1, ids.end());
+  };
   for (unsigned j = 0; j < m.rounds; ++j) {
     std::vector<double> group_a, group_b;
     for (unsigned i = 0; i < m.iters; ++i) {
@@ -802,8 +807,13 @@ Object Replay::MeasureSpeculative(const Json& q, const std::string& cmd, const M
       body_times.push_back(last_a.body_ms);
       commit_times.push_back(last_a.commit_ms);
       if (b) {
+        const bool last = j + 1 == m.rounds && i + 1 == m.iters;
+        if (last) reply["draft_ids"] = read_proposal();
         last_b = round(*b);
+        if (last) reply["b_draft_ids"] = read_proposal();
         group_b.push_back(last_b.elapsed_ms);
+        b_body_times.push_back(last_b.body_ms);
+        b_commit_times.push_back(last_b.commit_ms);
         RecordSpeculativePair(reply, j, i, last_a.emitted, last_b.emitted);
       }
     }
@@ -824,6 +834,8 @@ Object Replay::MeasureSpeculative(const Json& q, const std::string& cmd, const M
     reply["rounds"] = std::move(pairs);
     reply["a_median_ms"] = median;
     reply["b_median_ms"] = second;
+    reply[fixed ? "b_verify_ms" : "b_round_ms"] = Median(b_body_times);
+    reply["b_commit_and_store_ms"] = Median(b_commit_times);
     reply["b_spec_accepted"] = last_b.emitted.size() - 1;
     reply["b_tokens_emitted"] = last_b.emitted.size();
     reply["b_emitted_ids"] = Array(last_b.emitted.begin(), last_b.emitted.end());

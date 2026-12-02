@@ -3,7 +3,10 @@
 #include "ops/dflash2_ops.h"
 #include "ops/gemm_cublas.h"
 
+struct DFlash2StoreParams;
+
 namespace flint {
+class InklingRunner;
 struct DFlash2Capture {
   // Optional teacher-forcing for layer-local error measurement. Capture the
   // computed output before substituting the next layer's reference input.
@@ -15,11 +18,19 @@ class DFlash2Runner {
  public:
   static constexpr size_t kScratchBytes = 16ull << 20;
   static ScratchArenaView ReserveScratch(ScratchArenaView& shared);
-  DFlash2Runner(const ModelWeightsView&, const KvStateArenaView&, ScratchArenaView, cudaStream_t);
+  DFlash2Runner(const ModelWeightsView&, const KvStateArenaView&, ScratchArenaView, cudaStream_t,
+                const InklingRunner* target = nullptr);
   ~DFlash2Runner();
   DFlash2Runner(const DFlash2Runner&) = delete;
   DFlash2Runner& operator=(const DFlash2Runner&) = delete;
-  void StoreContextKv(const void* taps, uint32_t count, uint32_t pos);
+  // Graph callers may supply the ring position and live row count on device
+  // for a fixed shape of up to eight rows. taps covers the full shape.
+  bool StoreContextKv(const void* taps, uint32_t tokens, uint32_t pos,
+                      const int32_t* d_pos = nullptr, const int32_t* d_count = nullptr);
+  void EnqueueStoreContextDevice(const void* taps, uint32_t len, const int32_t* d_pos,
+                                 const int32_t* d_accepted_draft, const int32_t* d_error_code);
+  void MarkInGraphStored(const void* taps, uint32_t pos, uint32_t committed);
+  void ClearStoredContext() { stored_.taps = nullptr; }
   void EnqueueBlock() { EnqueueBlockAt(spec_); }
   void EnqueueBlockAt(const ForwardDraftSpec* spec) { RunBlock(spec, nullptr); }
   void DraftDevice(const ForwardDraftSpec&);
@@ -28,6 +39,13 @@ class DFlash2Runner {
   void Draft(const ForwardDraftSpec&, ForwardDraftResult&, DFlash2Capture* = nullptr);
 
  private:
+  void EnqueueSmallStore(DFlash2StoreParams params, const void* taps);
+  struct {
+    const void* taps{};
+    uint32_t pos{}, committed{};
+    uint64_t generation{};
+  } stored_;
+  const InklingRunner* target_;
   void EnqueueDraft(const ForwardDraftSpec&, DFlash2Capture*);
   void RunBlock(const ForwardDraftSpec*, DFlash2Capture*);
   DraftKv Cache(int layer) const;
