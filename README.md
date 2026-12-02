@@ -6,7 +6,6 @@ Load target weights with `--model-dir` and `incoai/Inkling-2-Mini-DFlash2` via `
 
 For the production MoE decode path, run `bin/weights repack --path RAW_MODEL_DIR --out PACKED_PARENT/ORIGINAL_MODEL_BASENAME` once on the execution host. Point `[model].weights_dir` or `--model-dir` at the new directory. Keeping the basename reuses the existing golden fixtures. The raw checkpoint remains available for SIMT comparisons.
 
-
 ## Goals
 
 - **Single-GPU focus:** Linux with one RTX 5080 16 GB (`sm_120a`), targeting low concurrency (C1 latency first with decode approaching Speed of Light, C2 when feasible, no artificial concurrency cap, 128K context).
