@@ -238,6 +238,16 @@ __global__ void MsgGateUpMix(MessageGateFusedParams p, const float* parts, float
       float y = __fadd_rn(__fmul_rn(1.f - tanhf(projection[0][t][c]), gate.x[i]),
                           __fmul_rn(tanhf(projection[1][t][c]), gate.msg[i]));
       tmp[g * tokens * Hidden + i] = y;
+      if (blockIdx.x >= 4 && blockIdx.x < 32) {
+        float sq = __fmul_rn(y, y);
+        float b = __shfl_sync(FullWarp, sq, 1, 4);
+        float c2 = __shfl_sync(FullWarp, sq, 2, 4);
+        float d = __shfl_sync(FullWarp, sq, 3, 4);
+        if (lane % 4 == 0) {
+          auto* sums = tmp + p.num_gates * tokens * Hidden + (g * tokens + t) * 448;
+          sums[(blockIdx.x * GateTile + c) / 4 - 64] = ((sq + b) + c2) + d;
+        }
+      }
     }
   }
 }
@@ -250,6 +260,46 @@ __global__ void MsgGateApplyNorm(MessageGateFusedParams p, const float* tmp) {
   auto* w = static_cast<const B*>(p.gates[g].norm_weight);
   for (int c = threadIdx.x; c < Hidden; c += blockDim.x)
     out[c] = __float2bfloat16_rn(row[c] * inv * float(w[c]));
+}
+// Each entry is one lane of the 512-thread InvRms tree. Its first 64
+// lanes accumulate a second quad component-wise before folding the quad.
+__device__ float GateQuadSquares(float4 a, float4 b = {}) {
+  auto pair = [](float x, float y) { return __fmul_rn(x, x) + __fmul_rn(y, y); };
+  return ((pair(a.x, b.x) + pair(a.y, b.y)) + pair(a.z, b.z)) + pair(a.w, b.w);
+}
+
+__global__ void MsgGateApplyNormSplit(const __grid_constant__ MessageGateFusedParams p,
+                                      const float4* tmp, const float* roots) {
+  int t = blockIdx.y, g = blockIdx.z, row = g * p.tokens + t;
+  int i = blockIdx.x * 64 + threadIdx.x;
+  const int lane = threadIdx.x;
+  const auto* x = tmp + row * (Hidden / 4);
+  const auto* tail = roots + row * 448 + lane;
+  // Fold tree strides 256, 128 and 64 independently in each of 64 lanes.
+  float a = GateQuadSquares(x[lane], x[512 + lane]) + tail[192];
+  float b = tail[64] + tail[320];
+  float c = tail[0] + tail[256];
+  float d = tail[128] + tail[384];
+  __shared__ float half[32];
+  float ss = (a + b) + (c + d);
+  if (lane >= 32) half[lane - 32] = ss;
+  __syncthreads();
+  if (lane < 32) ss += half[lane];
+
+  for (int d = 16; d; d /= 2) ss += __shfl_down_sync(FullWarp, ss, d);
+  if (!lane) half[0] = ss;
+  __syncthreads();
+  ss = half[0];
+  float inv = rsqrtf(__fadd_rn(__fmul_rn(ss, 1.f / Hidden), 1e-6f));
+  struct alignas(8) B4 {
+    __nv_bfloat162 lo, hi;
+  };
+  auto w = static_cast<const B4*>(p.gates[g].norm_weight)[i];
+  auto lo = __bfloat1622float2(w.lo), hi = __bfloat1622float2(w.hi);
+  auto y = tmp[row * (Hidden / 4) + i];
+  static_cast<B4*>(p.gates[g].y_bf16)[t * (Hidden / 4) + i] = {
+      __floats2bfloat162_rn(y.x * inv * lo.x, y.y * inv * lo.y),
+      __floats2bfloat162_rn(y.z * inv * hi.x, y.w * inv * hi.y)};
 }
 __global__ void RelClipLogits(AttnRelSinkParams p, const float* rel, const float* sink) {
   __shared__ __align__(16) B clipped[Heads][16];
@@ -313,7 +363,8 @@ __global__ void RelClipLogits(AttnRelSinkParams p, const float* rel, const float
 }
 }  // namespace
 size_t flint_message_gate_scratch_bytes(int gates, int tokens) {
-  return size_t(gates) * tokens * (DownSplits(tokens) * Rank + Hidden) * sizeof(float);
+  return size_t(gates) * tokens * (DownSplits(tokens) * Rank + Hidden + (tokens == 1 ? 0 : 448)) *
+         sizeof(float);
 }
 int flint_message_gate_fused(MessageGateFusedParams p, void* scratch, void* stream) {
   if ((p.num_gates != 1 && p.num_gates != 3) || p.tokens < 1 || p.tokens > 16 || !scratch)
@@ -327,7 +378,13 @@ int flint_message_gate_fused(MessageGateFusedParams p, void* scratch, void* stre
   dim3 grid(GateTiles, p.num_gates);
   MsgGateUpMix<<<grid, GateTile * 4, 0, s>>>(p, z, tmp);
   if (auto e = cudaGetLastError()) return e;
-  MsgGateApplyNorm<<<dim3(p.tokens, p.num_gates), 512, 0, s>>>(p, tmp);
+  if (p.tokens == 1) {
+    MsgGateApplyNorm<<<dim3(1, p.num_gates), 512, 0, s>>>(p, tmp);
+  } else {
+    auto* mixed = reinterpret_cast<const float4*>(tmp);
+    auto* roots = tmp + p.num_gates * p.tokens * Hidden;
+    MsgGateApplyNormSplit<<<dim3(9, p.tokens, p.num_gates), 64, 0, s>>>(p, mixed, roots);
+  }
   return cudaGetLastError();
 }
 size_t flint_attn_rel_sink_scratch_bytes(int tokens) {

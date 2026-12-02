@@ -39,10 +39,17 @@ SpecSampleMode Validate(ForwardSpecRoundSpec& s, const ForwardOptions& opts, int
          : in.top_k || (in.top_p > 0 && in.top_p < 1) ? SPEC_SAMPLE_STOCHASTIC_FILTERED
                                                       : SPEC_SAMPLE_STOCHASTIC_FULL;
 }
+struct SourceGraph {
+  cudaGraph_t graph{};
+  ~SourceGraph() {
+    if (graph) cudaGraphDestroy(graph);
+  }
+};
 struct Slot {
-  cudaGraphExec_t graph{};
+  cudaGraphExec_t graph{}, chained_graph{};
   decltype(GraphKey({})) key{};
   ~Slot() {
+    if (chained_graph) cudaGraphExecDestroy(chained_graph);
     if (graph) cudaGraphExecDestroy(graph);
   }
 };
@@ -57,9 +64,8 @@ struct SpeculativeRunner::Impl {
   cudaEvent_t start{}, stop{};
   SpecVerifyOutput* host_outputs{};
   cudaEvent_t done_events[2]{};
-  cudaGraphExec_t async_graph{};
+  const Slot* async_slot{};
   int oldest{}, pending{};
-  uint32_t read_pos{};
   const uint32_t capacity;
   ForwardGraphStats stats{};
 
@@ -71,7 +77,7 @@ struct SpeculativeRunner::Impl {
         vocab(w.config.unpadded_vocab_size),
         capacity(kv.max_full_seq_len) {}
   ~Impl() {
-    if (async_graph) cudaStreamSynchronize(target.stream());
+    if (async_slot) cudaStreamSynchronize(target.stream());
     for (auto event : done_events)
       if (event) cudaEventDestroy(event);
     if (host_outputs) cudaFreeHost(host_outputs);
@@ -87,9 +93,9 @@ struct SpeculativeRunner::Impl {
     CheckCuda(cudaMemcpyAsync(device, host, stops ? offsetof(Storage, output) : sizeof(Inputs),
                               cudaMemcpyHostToDevice, target.stream()));
   }
-  void LaunchAsync(int slot) {
+  void LaunchAsync(int slot, cudaGraphExec_t graph) {
     auto stream = target.stream();
-    CheckCuda(cudaGraphLaunch(async_graph, stream));
+    CheckCuda(cudaGraphLaunch(graph, stream));
     ++stats.launches;
     CheckCuda(cudaMemcpyAsync(host_outputs + slot, &device->output, sizeof(SpecVerifyOutput),
                               cudaMemcpyDeviceToHost, stream));
@@ -121,31 +127,33 @@ struct SpeculativeRunner::Impl {
     draft.EnqueueStoreContextDevice(s.d_taps_out, len, &input.draft.pos, &out.accepted_draft_count,
                                     &out.error_code);
   }
-  cudaGraphExec_t Prepare(const ForwardSpecRoundSpec& s, SpecSampleMode mode) {
+  const Slot& Prepare(const ForwardSpecRoundSpec& s, SpecSampleMode mode) {
     auto& slot = slots[mode];
     auto key = GraphKey(s);
-    if (slot.graph && slot.key == key) return slot.graph;
+    if (slot.graph && slot.key == key) return slot;
     auto stream = target.stream();
-    cudaGraph_t source{};
+    SourceGraph body, chained;
     CheckCuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
     try {
       bool unused{};
       Enqueue(s, mode, unused);
     } catch (...) {
-      cudaStreamEndCapture(stream, &source);
-      if (source) cudaGraphDestroy(source);
+      cudaStreamEndCapture(stream, &body.graph);
       throw;
     }
-    CheckCuda(cudaStreamEndCapture(stream, &source));
-    cudaGraphExec_t graph{};
-    auto status = cudaGraphInstantiate(&graph, source, 0);
-    cudaGraphDestroy(source);
-    CheckCuda(status);
-    if (slot.graph) cudaGraphExecDestroy(slot.graph);
-    slot.graph = graph;
+    CheckCuda(cudaStreamEndCapture(stream, &body.graph));
+    Slot next;
+    CheckCuda(cudaGraphInstantiate(&next.graph, body.graph, 0));
+    CheckCuda(cudaGraphCreate(&chained.graph, 0));
+    CheckCuda(flint_spec_advance_input_cond(chained.graph, body.graph, &device->input.draft,
+                                            &device->input.verify, &device->output,
+                                            &device->stops));
+    CheckCuda(cudaGraphInstantiate(&next.chained_graph, chained.graph, 0));
+    std::swap(slot.graph, next.graph);
+    std::swap(slot.chained_graph, next.chained_graph);
     slot.key = key;
     ++stats.captures;
-    return graph;
+    return slot;
   }
 };
 SpeculativeRunner::SpeculativeRunner(const ModelWeightsView& w, const KvStateArenaView& kv,
@@ -166,22 +174,22 @@ ForwardGraphStats SpeculativeRunner::graph_stats() const { return impl_->stats; 
 bool SpeculativeRunner::BeginAsync(const ForwardSpecRoundSpec& request, const ForwardOptions& opts,
                                    const SpecStopConfig& stops, int slot) {
   auto& c = *impl_;
-  if (c.async_graph) throw std::logic_error("async round still active");
+  if (c.async_slot) throw std::logic_error("async round still active");
   if (!opts.use_cuda_graph || !request.cache_graph) return false;
   auto s = request;
   auto mode = Validate(s, opts, c.vocab);
   if (slot < 0 || slot > 1 || stops.num_stops < 0 || stops.num_stops > 16 ||
       stops.stochastic != (s.input.temperature > 0) || stops.max_context < s.input.pos ||
+      uint32_t(stops.max_context) > c.capacity ||
       s.input.verify_len > uint32_t(stops.max_context - s.input.pos))
     throw std::invalid_argument("invalid async round");
   c.target.BeginExternalVerify(s.input.pos, s.input.verify_len);
   c.draft.ClearStoredContext();
   try {
-    c.async_graph = c.Prepare(s, mode);
+    c.async_slot = &c.Prepare(s, mode);
     c.oldest = slot;
-    c.read_pos = s.input.pos;
     c.Upload(s.input, &stops);
-    c.LaunchAsync(slot);
+    c.LaunchAsync(slot, c.async_slot->graph);
   } catch (...) {
     c.target.CancelExternalVerify();
     DrainAsync();
@@ -196,13 +204,7 @@ bool SpeculativeRunner::BeginAsync(const ForwardSpecRoundSpec& request, const Fo
 void SpeculativeRunner::ChainAsync(int slot) {
   auto& c = *impl_;
   if (c.pending != 1 || slot != 1 - c.oldest) throw std::logic_error("invalid async chain");
-  // Even an aborted verifier executes the full-width target body.
-  if (c.capacity - c.read_pos < 2 * c.host->input.verify.verify_len)
-    throw std::out_of_range("insufficient KV space for async chain");
-  auto& d = *c.device;
-  CheckCuda(flint_spec_advance_input(&d.input.draft, &d.input.verify, &d.output, &d.stops,
-                                     c.target.stream()));
-  c.LaunchAsync(slot);
+  c.LaunchAsync(slot, c.async_slot->chained_graph);
 }
 
 SpecVerifyOutput SpeculativeRunner::WaitAsync(int slot) {
@@ -210,24 +212,23 @@ SpecVerifyOutput SpeculativeRunner::WaitAsync(int slot) {
   if (!c.pending || slot != c.oldest) throw std::logic_error("invalid async wait");
   CheckCuda(cudaEventSynchronize(c.done_events[slot]));
   auto out = c.host_outputs[slot];
-  if (out.error_code == SPEC_VERIFY_OK) c.read_pos += out.accepted_draft_count + 1;
   c.oldest = 1 - slot;
-  if (!--c.pending) c.async_graph = nullptr;
+  if (!--c.pending) c.async_slot = nullptr;
   return out;
 }
 
 void SpeculativeRunner::DrainAsync() {
   auto& c = *impl_;
-  if (c.async_graph) CheckCuda(cudaStreamSynchronize(c.target.stream()));
+  if (c.async_slot) CheckCuda(cudaStreamSynchronize(c.target.stream()));
   c.pending = 0;
-  c.async_graph = nullptr;
+  c.async_slot = nullptr;
 }
 
 ForwardSpecRoundResult SpeculativeRunner::Run(const ForwardSpecRoundSpec& request,
                                               const ForwardOptions& opts) {
   auto& c = *impl_;
   auto s = request;
-  if (c.async_graph) throw std::logic_error("async round still active");
+  if (c.async_slot) throw std::logic_error("async round still active");
   auto mode = Validate(s, opts, c.vocab);
   const auto& in = s.input;
   auto stream = c.target.stream();
@@ -235,7 +236,7 @@ ForwardSpecRoundResult SpeculativeRunner::Run(const ForwardSpecRoundSpec& reques
   c.draft.ClearStoredContext();
   bool backed_up = false;
   try {
-    auto graph = opts.use_cuda_graph && s.cache_graph ? c.Prepare(s, mode) : nullptr;
+    auto graph = opts.use_cuda_graph && s.cache_graph ? c.Prepare(s, mode).graph : nullptr;
     c.Upload(in);
     CheckCuda(cudaEventRecord(c.start, stream));
     if (graph) {

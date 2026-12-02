@@ -210,7 +210,7 @@ void PipelineStops(EngineHandle* e, const std::vector<int32_t>& prompt, const Re
             "lookahead stop boundary");
     auto tail = prompt;
     tail.insert(tail.end(), r.ids.begin(), r.ids.end());
-    const size_t expected_prefix = index == first ? tail.size() : 0;
+    const size_t expected_prefix = tail.size();
     tail.push_back(91);
     RequestParams more{.max_tokens = 12, .ignore_eos = 1};
     auto continuation = Run(e, tail, more);
@@ -222,7 +222,7 @@ void PipelineStops(EngineHandle* e, const std::vector<int32_t>& prompt, const Re
     sync_stops.back() = reference.ids[index];
     stop.stop_token_ids = sync_stops.data();
     stop.n_stop_token_ids = sync_stops.size();
-    if (expected_prefix) Success(Run(e, prompt, stop));
+    Success(Run(e, prompt, stop));
     auto replay = Run(e, tail, more);
     Success(replay);
     Require(continuation.t.cached_prefix_tokens == expected_prefix &&

@@ -371,7 +371,13 @@ void ModelExecutor::SpecRound(Request& r, uint32_t& pos, int32_t& anchor,
       const uint32_t committed = visible.size() + (r.stop_reason == ENGINE_STOP_EOS ||
                                                    r.stop_reason == ENGINE_STOP_STOP_TOKEN);
       const bool shortened = committed < tokens.size();
-      if (!async || (!ahead && shortened)) {
+      // A terminal token is known before callbacks. Drain the veto before
+      // using the preceding round's backup and traces for a shorter commit.
+      const bool terminal_ahead =
+          ahead && (r.stop_reason == ENGINE_STOP_EOS || r.stop_reason == ENGINE_STOP_STOP_TOKEN);
+      if (terminal_ahead && speculative_->WaitAsync(1 - slot).error_code != SPEC_VERIFY_SKIPPED)
+        throw std::logic_error("terminal lookahead executed");
+      if (!async || (shortened && (!ahead || terminal_ahead))) {
         if (async) {
           runner_.BeginExternalVerify(pos, len);
           runner_.MarkInGraphCommitted(pos, len, tokens.size());
@@ -388,14 +394,12 @@ void ModelExecutor::SpecRound(Request& r, uint32_t& pos, int32_t& anchor,
       ++t.decode_rounds;
       t.decode_ms = Milliseconds(decode_start);
       r.EmitBatch(visible, accepted);
-      if (!ahead) break;
+      if (!ahead || terminal_ahead) break;
       slot = 1 - slot;
       if (r.cancelled || r.stop_reason != ENGINE_STOP_NONE) {
-        const auto discarded = speculative_->WaitAsync(slot);
-        // A terminal token vetoes the lookahead on device. Only its full
-        // predecessor block is reusable. Cancellation can race a valid launch.
-        if (r.cancelled || shortened || discarded.error_code != SPEC_VERIFY_INVALID_PARAM)
-          cache_.DiscardLive();
+        speculative_->WaitAsync(slot);
+        // Host cancellation can race a round which already updated live state.
+        cache_.DiscardLive();
         break;
       }
     } while (true);
