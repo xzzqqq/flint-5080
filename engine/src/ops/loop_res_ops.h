@@ -1,4 +1,6 @@
 #pragma once
+#include <stddef.h>
+
 #include "op_types.h"
 
 #ifdef __cplusplus
@@ -30,6 +32,18 @@ typedef struct {
 } MergeParams;
 /* y: [tokens,queries,width], or [queries,tokens,width] when query_major is set. */
 int flint_block_residual_fused(ResidualParams p, int query_major, void* stream);
+/* Production residuals use query-major rows. A null base.query selects the
+   cross-pass tables. normalized and base.y select mutually exclusive outputs. */
+typedef struct {
+  ResidualParams base;
+  const float *qm, *kv;
+  int cross_pass_layer;
+  const void* norm_weights[3];
+  void* normalized;
+  float* inv_rms_out; /* FP32 [queries,tokens], required with base.y. */
+} FastResidualParams;
+size_t flint_block_residual_scratch_bytes(int tokens);
+int flint_block_residual_fast(FastResidualParams p, void* scratch, void* stream);
 int flint_residual_norm_states(ResidualParams p, float* states, void* stream);
 int flint_residual_softmax(float* scores, int rows, int states, float scale, void* stream);
 int flint_message_gate_prep(PrepParams p, void* cuda_stream);
