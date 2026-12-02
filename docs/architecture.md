@@ -78,7 +78,7 @@ engine 内部不固化特定 op 边界或调度实现，具体 dataflow 见 `eng
 - Forge 默认采用与生产一致的 NVFP4 Full KV（`forge start --full-kv-format bf16` 可切回 BF16 做 golden 或跨格式 KLD），在分配双模型 weights 和 scratch 后扣除 I/O 与 512 MiB reserve 自动定容，亦可用 `--kv-seq-len` 显式指定。重启保留 baseline；`forge freeze-baseline [candidate]` 原子替换 baseline 并清空 replay cache，`forge start --reset-baseline` 在启动时冻结当前构建。`--context-len N` 将用例循环 pad 至 N tokens 做 chunked prefill，重复测量复用 VRAM 中的 Full KV，仅恢复当前步可写 state。
 - **三层闭环验证**：
   - `forge`（`start/stop/status`、`run`、`ab`、`profile`、`dump`、`ls/rm`）驱动 latency/SOL 测量与交错 A/B；speculative `run` 默认记录整轮 GPU 时间（`round_ms`）、commit 加 context KV 写回时间和端到端时间。`--verify-len` 选择 2–8 行；`--fixed-proposal` 每次请求只从 baseline 生成一次 proposal，所有候选核验同一批 token。`profile --step 1` 和 `dump --step 1` 默认使用固定 proposal，前者输出各 visit 耗时；`profile --moe` 对完整 T=8 verify 图计时，再用同一候选和冻结 proposal 重放路由，返回去重专家权重流量、MoE 耗时和 SOL；`profile --nsys` 在执行机汇总 kernel 和 CUDA API，`profile --compare` 在本地比较两份归档。
-  - `weights repack --path SRC --out DST` 在执行机离线生成专家权重按十二个 K 段排列的标准 checkpoint。Forge 为该布局保留独立的冻结 baseline，`forge status` 显示活动路径。
+  - `weights repack --path SRC --out DST` 在执行机离线生成 MoE expert 与 6.0b attention trellis 均按十二个 K 段排列的标准 checkpoint（`moe_attn_segmented`，支持从 `raw_exl3` 或 `moe_gate_k12_down_k6` 升级）。Forge 按布局保留各自独立的冻结 baseline，`forge status` 显示活动路径。
   - `weights golden`（`ops`/`e2e`/`dflash2`/`chat` 四级 fixture）锁死语义对齐，`weights kld` 经由常驻 `forge-host`（空闲时自动持锁拉起并回收）以 FP64 计算 teacher-forced KLD，记录两份二进制文件的 SHA-256，digest 与 Full KV 格式均相同时提示警告；对 `agent` 的 `--continuation N` 从 reference 模型 greedy 生成最多 N 个 token（遇 EOS 提前终止），在相同 token 序列上评估 candidate；
   - `bench` 以黑盒 HTTP 压测与配对统计执行端到端验收。
 

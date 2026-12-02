@@ -3,6 +3,7 @@
 Dated, evidence-backed notes from RTX 5080 experiments, numerical error analyses,
 and rejected dead ends. Naming convention: `YYYY-MM-DD-<short-topic>.md`.
 
+- [2026-12-02 · Target shared dense EXL3 6.0b & WHT fusion](2026-12-02-dense-exl3-6b-opt.md) — Unified `moe_attn_segmented` 12-segment trellis layout, fused `Q/K/V/O_gate` and gated `O_proj` 22-bit compensated FP16 MMA (`5.267 → 1.300 ms` at `T=8`, **75.0% SOL**; **+25.0%** short / **+20.5%** agent HTTP decode; **−28%** prefill), BF16 WHT/2-tile accumulation repair, KLD (`0.00136` agent mean KL, 99.23% top-1), and full 7/7 GPU acceptance.
 - [2026-12-01 · Sparse MoE decode & prefill optimization](2026-12-01-moe-decode-and-prefill-opt.md) — Segmented `moe_gate_k12_down_k6` expert layout, all-width 22-bit compensated FP16 MMA (`T=1..32` 4-row / `T>32` 16-row tiles; 80.5% `short_math` whole-MoE SOL, +69.6% agent decode, −60% HTTP prefill), branch-free ordered FP32 canonical prefill, dual-track golden gates, numerical ablations, and rejected dead ends.
 - [2026-11-30 · BF16 SWA and relative-logit projection](2026-11-30-swa-and-relative-logits.md) — Forge screening, bounded verification and production acceptance.
 - [2026-11-30 · Decode profiling baseline & optimization roadmap](2026-11-30-decode-profiling-and-roadmap.md) — Full `L=27` & `L=55K` DFlash 2 (`T=8`) and AR (`T=1`) `nsys` stage/kernel attribution vs 960 GB/s SOL, bottleneck root causes (EXL3 SIMT, `rel_logits_proj` 1,152 launches, BF16 SWA SIMT, long-tail ops), and phased roadmap to ≥ 70% SOL.
