@@ -119,3 +119,25 @@ def test_moe_attribution_includes_gaps_and_uses_measured_routes(tmp_path):
         _nsys._moe_windows(calls[2:])
     with pytest.raises(ValueError, match="weighted output"):
         _nsys._moe_windows(calls[:-1])
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["cutlass::Kernel", "nvjet_gemm", "cublasLt::gemm", "ampere_bf16_gemm", "sm90_xmma_gemm"],
+)
+def test_router_projection_names(name):
+    kernels = [(name, 1, 3), ("model::Route<false>()", 5, 6), ("model::Accum()", 8, 9)]
+    assert _nsys._moe_windows(kernels) == [(1, 9)]
+
+
+@pytest.mark.parametrize("key", ["so_path", "so_a", "so_b", "so_ref", "so_cand"])
+def test_dispatch_uses_active_packed_baseline(tmp_path, monkeypatch, key):
+    from tools.forge_cli import host
+
+    monkeypatch.chdir(tmp_path)
+    host.STATE.mkdir()
+    packed = ".forge/candidates/baseline-moe-k12k6.so"
+    host.INFO.write_text(json.dumps({"baseline": packed}))
+    with patch.object(host, "ipc", return_value={}) as ipc:
+        host.dispatch("run", {key: ".forge/candidates/baseline.so", "other": "current"})
+    ipc.assert_called_once_with({key: packed, "other": "current"})

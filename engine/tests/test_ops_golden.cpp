@@ -614,10 +614,9 @@ void SyntheticPrefillProjection() {
     }
     Buffer<float> input(values);
     for (bool segmented : {false, true}) {
-      const int sign = segmented ? -1 : 1;
       Buffer<ExpertProjection> table(
-          std::vector<ExpertProjection>{{weights.get(), nullptr, nullptr, sign * 6},
-                                        {weights.get(), nullptr, nullptr, sign * 7}});
+          std::vector<ExpertProjection>{{weights.get(), nullptr, nullptr, 6, segmented},
+                                        {weights.get(), nullptr, nullptr, 7, segmented}});
       GroupedExl3GemmParams p{
           table.get(),    ids.get(),  begin.get(), end.get(), num_tiles.get(), input.get(),
           expected.get(), groups + 1, k,           width,     groups,          1};
@@ -631,6 +630,13 @@ void SyntheticPrefillProjection() {
   }
 }
 void SyntheticMoe() {
+  for (int tokens : {0, 9}) {
+    RouterParams router{};
+    router.tokens = tokens;
+    Require(flint_moe_small_router(nullptr, nullptr, nullptr, router, nullptr, nullptr) ==
+                cudaErrorInvalidValue,
+            "small router token count");
+  }
   std::vector<float> logits(128, -1), bias(128, 0);
   bias[120] = 1;
   logits[2] = 1;
@@ -717,7 +723,8 @@ Buffer<ExpertProjection> UploadSyntheticExperts(const LayerWeightsView& layer) {
   std::vector<ExpertProjection> table;
   for (auto projection : {std::span(layer.gate_up_proj), std::span(layer.down_proj)})
     for (const auto& matrix : projection)
-      table.push_back({matrix.trellis, matrix.suh, matrix.svh, matrix.k2});
+      table.push_back(
+          {matrix.trellis, matrix.suh, matrix.svh, matrix.k2, matrix.trellis_segmented});
   return Buffer<ExpertProjection>(table);
 }
 void SyntheticComposition(const Gemm& g) {

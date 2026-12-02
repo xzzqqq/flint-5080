@@ -36,6 +36,9 @@ def _read_stats(path: Path, *, kernel: bool) -> list[dict]:
     return sorted(rows, key=lambda row: row["total_ms"], reverse=True)
 
 
+_ROUTER_PROJECTIONS = ("::RouterDot(", "cutlass::", "nvjet", "cublasLt::", "ampere_", "sm90_")
+
+
 def _moe_windows(kernels):
     """Find each router-to-weighted-output interval on a serial verify stream."""
     windows = []
@@ -47,7 +50,7 @@ def _moe_windows(kernels):
         if first >= 0 and "splitKreduce" in kernels[first][0]:
             first -= 1
         if first <= previous_end or not any(
-            tag in kernels[first][0] for tag in ("::RouterDot(", "cutlass::")
+            tag in kernels[first][0] for tag in _ROUTER_PROJECTIONS
         ):
             raise ValueError("Unrecognized MoE router projection in Nsight timeline")
         for j in range(i + 1, len(kernels)):

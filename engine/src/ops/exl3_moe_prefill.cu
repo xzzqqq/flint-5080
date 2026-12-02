@@ -10,27 +10,14 @@ constexpr int kTile = 16;
 template <int K2, int Pack>
 __device__ void LoadTrellis(const short* trellis, int kt, int tile, int ntiles,
                             unsigned (&words)[Pack]) {
-  const int lane = threadIdx.x % 32;
-  constexpr int width = 4 * K2;
-  if (lane >= width) return;
   if constexpr (Pack == 1) {
-    const auto* src = trellis + (size_t(kt) * ntiles + tile) * 2 * width;
-    words[0] = flint::exl3::PackedWord(src, lane);
+    const int lane = threadIdx.x % 32;
+    const auto* src = trellis + (size_t(kt) * ntiles + tile) * (8 * K2);
+    if (lane < 4 * K2) words[0] = flint::exl3::PackedWord(src, lane);
   } else {
-    // [segment, N tile, K vector within segment, lane, Pack words]
-    size_t group = (size_t(kt / (3 * Pack)) * ntiles + tile) * 3 + kt / Pack % 3;
-    const auto* src = reinterpret_cast<const unsigned*>(trellis) + (group * width + lane) * Pack;
-    if constexpr (Pack == 4) {
-      auto v = *reinterpret_cast<const uint4*>(src);
-      words[0] = v.x;
-      words[1] = v.y;
-      words[2] = v.z;
-      words[3] = v.w;
-    } else {
-      auto v = *reinterpret_cast<const uint2*>(src);
-      words[0] = v.x;
-      words[1] = v.y;
-    }
+    constexpr int groups = flint::exl3::kMoeGroupsPerSegment;
+    flint::exl3::LoadSegmentedTrellis<K2, Pack>(trellis, kt / (groups * Pack), tile, ntiles,
+                                                kt / Pack % groups, words);
   }
 }
 
@@ -72,7 +59,8 @@ __device__ void Project(GroupedExl3GemmParams p, const short* trellis, int begin
           }
 #pragma unroll
           for (int i = 0; i < row_groups; ++i) {
-            // Tail lanes use a valid row so all lanes participate in the shuffles.
+            if (4 * i >= count) break;
+            // Clamp unused lanes in the final nonempty group to an in-bounds input row.
             int row = min(4 * i + lane / 8, count - 1);
             float4 x =
                 *reinterpret_cast<const float4*>(input + size_t(row) * p.k + (kt + t) * kTile + j);
@@ -112,7 +100,7 @@ __global__ void GroupedPrefill(GroupedExl3GemmParams p) {
   if (group >= *p.num_tiles) return;
   const int begin = p.tile_begin[group], count = p.tile_end[group] - begin;
   const auto& expert = p.table[p.tile_expert[group]];
-  if (abs(expert.k2) == 6)
+  if (expert.k2 == 6)
     Project<6, Pack>(p, expert.trellis, begin, count);
   else
     Project<7, Pack>(p, expert.trellis, begin, count);

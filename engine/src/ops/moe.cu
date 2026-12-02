@@ -1,6 +1,6 @@
 #include <cuda_bf16.h>
 
-#include "moe_ops.h"
+#include "moe_group.cuh"
 
 namespace {
 using B = __nv_bfloat16;
@@ -99,55 +99,7 @@ __global__ void Route(RouterParams p, float* output_logits = nullptr) {
     p.weights[t * 8 + i] = sigmoid[ids[i]] / (total + 1e-20f) * 8.f;
   }
 }
-__global__ void GroupTokens(MoeGroupParams p) {
-  __shared__ int counts[128], cursor[128], first_tile[128];
-  int e = threadIdx.x, slots = p.tokens * 8;
-  counts[e] = 0;
-  __syncthreads();
-  for (int s = e; s < slots; s += 128) atomicAdd(&counts[p.ids[s]], 1);
-  __syncthreads();
-  __shared__ int row_sums[4], tile_sums[4];
-  int lane = e % 32, warp = e / 32;
-  int rows = counts[e], tiles = (counts[e] + p.tile_rows - 1) / p.tile_rows;
-  int tile_count = tiles;
-#pragma unroll
-  for (int off = 1; off < 32; off *= 2) {
-    int r = __shfl_up_sync(0xffffffff, rows, off);
-    int b = __shfl_up_sync(0xffffffff, tiles, off);
-    if (lane >= off) {
-      rows += r;
-      tiles += b;
-    }
-  }
-  if (lane == 31) {
-    row_sums[warp] = rows;
-    tile_sums[warp] = tiles;
-  }
-  __syncthreads();
-#pragma unroll
-  for (int w = 0; w < 3; ++w)
-    if (w < warp) {
-      rows += row_sums[w];
-      tiles += tile_sums[w];
-    }
-  cursor[e] = rows - counts[e];
-  first_tile[e] = tiles - tile_count;
-  if (e == 127) *p.num_tiles = tiles;
-  __syncthreads();
-  int begin = cursor[e], end = begin + counts[e], tile = first_tile[e];
-  for (int row = begin; row < end; row += p.tile_rows, ++tile) {
-    p.tile_expert[tile] = e;
-    p.tile_begin[tile] = row;
-    p.tile_end[tile] = min(row + p.tile_rows, end);
-  }
-  __syncthreads();
-  for (int s = e; s < slots; s += 128) {
-    int expert = p.ids[s], row = atomicAdd(&cursor[expert], 1);
-    p.grouped_expert[row] = expert;
-    p.grouped_token[row] = s / 8;
-    p.slot_to_grouped[s] = row;
-  }
-}
+__global__ void GroupTokens(MoeGroupParams p) { flint::BuildMoeGroups<false>(p); }
 __global__ void Swiglu(SwigluParams p) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= p.rows * p.width) return;
@@ -203,6 +155,7 @@ int flint_moe_weighted_accum(AccumParams p, void* s) {
 
 int flint_moe_small_router(const void* x, const void* w, float* parts, RouterParams p,
                            float* output_logits, void* s) {
+  if (p.tokens < 1 || p.tokens > 8) return cudaErrorInvalidValue;
   auto e = LaunchRouterDot(x, w, parts, p.tokens, s);
   p.logits = parts;
   if (e) return e;

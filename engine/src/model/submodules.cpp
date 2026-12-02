@@ -243,9 +243,8 @@ void GroupedMoe(cudaStream_t stream, ScratchWorkspace ws, const ExpertProjection
     auto parts = ws.Take<float>(elements);
     CheckCuda(flint_moe_mma_layout(
         {experts, group.tile_expert, group.tile_begin, group.tile_end, group.num_tiles,
-         group.grouped_token, x, y, kHiddenSize, kHiddenSize, parts},
-        experts + kNumExperts, group.grouped_expert, ids, group.slot_to_grouped, weights, rotated,
-        rows, stream, packed, group));
+         group.grouped_source, x, y, kHiddenSize, kHiddenSize, parts},
+        experts + kNumExperts, weights, rotated, group, stream));
     return;
   }
   CheckCuda(flint_moe_group_tokens(group, stream));
@@ -283,7 +282,7 @@ void GroupedMoe(cudaStream_t stream, ScratchWorkspace ws, const ExpertProjection
         selection, {projected, nullptr, output, rows, kHiddenSize, FLINT_F32, FLINT_BF16}, 0,
         nullptr, splits, stream));
   };
-  linear(experts, x, gate_up, kHiddenSize, group.grouped_token);
+  linear(experts, x, gate_up, kHiddenSize, group.grouped_source);
   CheckCuda(flint_softcapped_swiglu({gate_up, act, rows, kIntermediateSize}, stream));
   linear(experts + kNumExperts, act, gate_up, kIntermediateSize, nullptr);
   CheckCuda(flint_moe_weighted_accum(
@@ -323,8 +322,7 @@ void RunSparseMoeBlock(const Gemm& g, ScratchArenaView w, const LayerWeightsView
   if (!experts) throw std::invalid_argument("missing expert projection table");
   ScratchWorkspace ws(w);
   // Matched reductions must use the same accumulation path at every batch width.
-  const bool use_grouped_mma =
-      !g.match_batched_reductions() && (FLINT_RAW_MOE_MMA || l.gate_up_proj[0].trellis_segmented);
+  const bool use_grouped_mma = !g.match_batched_reductions() && l.gate_up_proj[0].trellis_segmented;
   auto* output_logits = logits;
   if (!logits) logits = ws.Take<float>(t * model::kNumExperts);
   if (!ids) ids = ws.Take<int>(t * model::kTopKExperts);
@@ -343,7 +341,7 @@ void RunSparseMoeBlock(const Gemm& g, ScratchArenaView w, const LayerWeightsView
   if (capture_ids)
     CheckCuda(cudaMemcpyAsync(capture_ids, ids, size_t(t) * model::kTopKExperts * sizeof(int),
                               cudaMemcpyDeviceToDevice, g.stream()));
-  if (t == 1 && !g.match_batched_reductions()) {
+  if (t == 1 && !g.match_batched_reductions() && !use_grouped_mma) {
     auto outputs = ws.Take<uint16_t>(model::kTopKExperts * model::kHiddenSize);
     auto gate_up = ws.Take<uint16_t>(model::kTopKExperts * model::kGateUpSize),
          act = ws.Take<uint16_t>(model::kTopKExperts * model::kIntermediateSize);

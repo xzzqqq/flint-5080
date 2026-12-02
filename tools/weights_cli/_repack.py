@@ -11,7 +11,8 @@ import numpy as np
 from tools.weights_cli._inspect import read_header, read_safetensors
 
 
-def convert(source, destination):
+def convert(source: Path, destination: Path):
+    source, destination = source.expanduser(), destination.expanduser()
     if source.resolve() in destination.resolve().parents:
         raise ValueError("Choose an output directory outside the source checkpoint")
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -35,11 +36,13 @@ def convert(source, destination):
             experts = {}
             for key, item in tensors:
                 if ".experts." in key and key.endswith(".trellis"):
-                    kt, nt, width = item["shape"]
-                    if item["dtype"] != "I16" or width not in (48, 56):
-                        raise ValueError(f"Unsupported expert tensor {key}")
+                    shape = item["shape"]
+                    if item["dtype"] != "I16" or len(shape) != 3:
+                        raise ValueError(f"Expected rank-3 I16 expert trellis {key}")
+                    kt, nt, width = shape
+                    if kt not in (72, 144) or nt != 144 or width not in (48, 56):
+                        raise ValueError(f"Unsupported expert trellis shape {shape} for {key}")
                     experts[key] = (kt, nt, width)
-                    assert kt in (72, 144) and nt == 144
                     item["shape"] = [12, nt, 3, width // 2, kt // 36, 2]
             if not experts:
                 raise ValueError("No expert trellises")
@@ -54,16 +57,10 @@ def convert(source, destination):
                 if key in experts:
                     values = np.fromfile(src, dtype="<i2", count=(end - start) // 2)
                     kt, nt, width = experts[key]
-                    original = values.reshape(kt, nt, width // 2, 2)
-                    packed = (
-                        original.reshape(12, 3, kt // 36, nt, width // 2, 2)
-                        .transpose(0, 3, 1, 4, 2, 5)
-                        .copy()
+                    packed = values.reshape(12, 3, kt // 36, nt, width // 2, 2).transpose(
+                        0, 3, 1, 4, 2, 5
                     )
-                    assert np.array_equal(
-                        packed.transpose(0, 2, 4, 1, 3, 5).reshape(original.shape), original
-                    )
-                    dst.write(packed.tobytes())
+                    dst.write(np.ascontiguousarray(packed))
                 else:
                     remaining = end - start
                     while remaining:

@@ -3,6 +3,35 @@
 #include <cuda_runtime.h>
 
 namespace flint::exl3 {
+constexpr int kMoeSegments = 12;
+constexpr int kMoeGroupsPerSegment = 3;
+constexpr int kMoePackChannels = 16 * kMoeSegments * kMoeGroupsPerSegment;
+
+// Packed shape in 32-bit words: [segment, N tile, group, 4*K2 lanes, pack].
+template <int K2>
+__device__ size_t SegmentedWordOffset(int segment, int tile, int ntiles, int group, int lane,
+                                      int pack) {
+  const int index = ((segment * ntiles + tile) * kMoeGroupsPerSegment + group) * (4 * K2);
+  return (size_t(index) + lane) * pack;
+}
+
+template <int K2, int Pack>
+__device__ void LoadSegmentedTrellis(const short* trellis, int segment, int tile, int ntiles,
+                                     int group, unsigned (&words)[Pack]) {
+  static_assert(Pack == 2 || Pack == 4);
+  const int lane = threadIdx.x % 32;
+  if (segment >= kMoeSegments || lane >= 4 * K2) return;
+  const auto* src = reinterpret_cast<const unsigned*>(trellis) +
+                    SegmentedWordOffset<K2>(segment, tile, ntiles, group, lane, Pack);
+  if constexpr (Pack == 4) {
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3},[%4];"
+                 : "=r"(words[0]), "=r"(words[1]), "=r"(words[2]), "=r"(words[3])
+                 : "l"(src));
+  } else {
+    asm volatile("ld.global.cs.v2.u32 {%0,%1},[%2];" : "=r"(words[0]), "=r"(words[1]) : "l"(src));
+  }
+}
+
 __device__ inline unsigned PackedWord(const short* src, int i) {
   if ((reinterpret_cast<size_t>(src) & 3) == 0) return reinterpret_cast<const unsigned*>(src)[i];
   auto h = reinterpret_cast<const unsigned short*>(src) + 2 * i;

@@ -376,9 +376,9 @@ void CheckExperts(const ModelWeightsView& w) {
     for (auto projection : {std::span(layer.gate_up_proj), std::span(layer.down_proj)})
       for (const auto& m : projection) {
         const auto& desc = table[index++];
-        Require(
-            desc.trellis == m.trellis && desc.suh == m.suh && desc.svh == m.svh && desc.k2 == m.k2,
-            "expert descriptor binding");
+        Require(desc.trellis == m.trellis && desc.suh == m.suh && desc.svh == m.svh &&
+                    desc.k2 == m.k2 && desc.trellis_segmented == m.trellis_segmented,
+                "expert descriptor binding");
       }
 }
 

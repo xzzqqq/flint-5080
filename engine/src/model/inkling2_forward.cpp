@@ -20,12 +20,14 @@
 namespace flint {
 
 namespace {
-static_assert(sizeof(Exl3ExpertDesc) == sizeof(ExpertProjection) &&
+static_assert(sizeof(Exl3ExpertDesc) == 32 && sizeof(Exl3ExpertDesc) == sizeof(ExpertProjection) &&
               alignof(Exl3ExpertDesc) == alignof(ExpertProjection) &&
               offsetof(Exl3ExpertDesc, trellis) == offsetof(ExpertProjection, trellis) &&
               offsetof(Exl3ExpertDesc, suh) == offsetof(ExpertProjection, suh) &&
               offsetof(Exl3ExpertDesc, svh) == offsetof(ExpertProjection, svh) &&
-              offsetof(Exl3ExpertDesc, k2) == offsetof(ExpertProjection, k2));
+              offsetof(Exl3ExpertDesc, k2) == offsetof(ExpertProjection, k2) &&
+              offsetof(Exl3ExpertDesc, trellis_segmented) ==
+                  offsetof(ExpertProjection, trellis_segmented));
 // Single-token logical weight traffic (model.md 6.1). Average the two expert
 // bitrates and count only controllers and vocabulary rows used by this visit.
 uint64_t VisitBytes(const ModelConfig& c, const LayerWeightsView& l, VisitPlanEntry v) {

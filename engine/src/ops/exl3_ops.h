@@ -1,4 +1,6 @@
 #pragma once
+#include <stdint.h>
+
 #include "op_types.h"
 
 #ifdef __cplusplus
@@ -26,8 +28,8 @@ typedef struct {
 typedef struct {
   const short* trellis;
   const void *suh, *svh;
-  int k2; /* Magnitude is twice the bitrate; negative selects the segmented expert trellis layout.
-           */
+  int k2; /* Twice the expert bitrate (6 or 7). */
+  uint8_t trellis_segmented;
 } ExpertProjection;
 typedef struct {
   const ExpertProjection* table;

@@ -58,8 +58,6 @@ target_compile_options(engine_ops PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-rdc=false
 flint_configure_cuda_target(engine_ops)
 
 add_library(engine_model OBJECT src/model/spec_round.cpp src/model/dflash2_forward.cpp src/model/inkling2_forward.cpp src/model/submodules.cpp)
-option(FLINT_RAW_MOE_MMA "Use experimental grouped FP16 MMA for raw EXL3 weights" OFF)
-target_compile_definitions(engine_model PRIVATE FLINT_RAW_MOE_MMA=$<BOOL:${FLINT_RAW_MOE_MMA}>)
 set_target_properties(engine_model PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(engine_model PUBLIC engine_ops CUDA::cudart CUDA::cublas)
 

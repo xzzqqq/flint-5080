@@ -41,9 +41,11 @@ ForwardModule::ForwardModule(const fs::path& path, const fs::path& load_dir,
         Symbol<decltype(&flint_forward_abi_version)>(handle_, "flint_forward_abi_version");
     if (version() != FLINT_FORWARD_ABI_VERSION)
       throw std::runtime_error("forward ABI version mismatch");
-    if (weights && weights->layers[0].gate_up_proj[0].trellis_segmented &&
-        !dlsym(handle_, "flint_forward_supports_moe_k12k6"))
-      throw std::runtime_error("forward module does not support moe_gate_k12_down_k6 weights");
+    if (weights && weights->layers[0].gate_up_proj[0].trellis_segmented) {
+      auto cap = reinterpret_cast<int (*)()>(dlsym(handle_, "flint_forward_supports_moe_k12k6"));
+      if (!(cap && cap() >= 2))
+        throw std::runtime_error("forward module does not support moe_gate_k12_down_k6 weights");
+    }
     destroy_ = Symbol<decltype(destroy_)>(handle_, "flint_forward_destroy");
     run_ = Symbol<decltype(run_)>(handle_, "flint_forward_run_layers");
     stats_ = reinterpret_cast<decltype(stats_)>(dlsym(handle_, "flint_forward_graph_stats"));

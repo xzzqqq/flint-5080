@@ -41,13 +41,13 @@ class Fields {
                   [&dst](const void* address) { dst = static_cast<const T*>(address); }});
   }
   void Matrix(const std::string& name, uint32_t k, uint32_t n, uint8_t k2, Exl3MatrixView& dst,
-              bool n_major = false) {
+              bool segmented = false) {
     dst.k = k;
     dst.n = n;
     dst.k2 = k2;
-    dst.trellis_segmented = n_major;
+    dst.trellis_segmented = segmented;
     Add(name + ".trellis", D::kI16,
-        n_major ? Shape{12, n / 16, 3, 4 * k2, k / 576, 2} : Shape{k / 16, n / 16, 8 * k2},
+        segmented ? Shape{12, n / 16, 3, 4 * k2, k / 576, 2} : Shape{k / 16, n / 16, 8 * k2},
         dst.trellis);
     Add(name + ".suh", D::kF16, {k}, dst.suh);
     Add(name + ".svh", D::kF16, {n}, dst.svh);
@@ -63,7 +63,7 @@ class Fields {
   std::string prefix_;
 };
 
-Schema WeightSchema(ModelWeightsView& model, bool n_major) {
+Schema WeightSchema(ModelWeightsView& model, bool segmented) {
   Schema schema;
   Fields global(schema, "model.llm.");
   global.Add("embed.weight", D::kBF16, {model::kVocabSize, model::kHiddenSize}, model.embed_weight);
@@ -134,9 +134,9 @@ Schema WeightSchema(ModelWeightsView& model, bool n_major) {
     Fields experts(schema, id + ".experts.");
     for (int j = 0; j < model::kNumExperts; ++j) {
       experts.Matrix("gate_up_proj." + std::to_string(j), model::kHiddenSize, model::kGateUpSize,
-                     6 + j % 2, layer.gate_up_proj[j], n_major);
+                     6 + j % 2, layer.gate_up_proj[j], segmented);
       experts.Matrix("down_proj." + std::to_string(j), model::kIntermediateSize, model::kHiddenSize,
-                     6 + j % 2, layer.down_proj[j], n_major);
+                     6 + j % 2, layer.down_proj[j], segmented);
     }
     if (layer.is_loop_layer) {
       const char* names[] = {"attn", "k", "v", "mlp"};
@@ -227,8 +227,8 @@ std::vector<Exl3ExpertDesc> BuildExpertTable(const ModelWeightsView& model) {
       for (const auto& matrix : projection) {
         if (matrix.k2 != 6 && matrix.k2 != 7)
           throw std::runtime_error("unsupported EXL3 expert bitrate");
-        table.push_back({matrix.trellis, matrix.suh, matrix.svh,
-                         matrix.trellis_segmented ? -int(matrix.k2) : int(matrix.k2)});
+        table.push_back(
+            {matrix.trellis, matrix.suh, matrix.svh, matrix.k2, matrix.trellis_segmented});
       }
   return table;
 }
@@ -288,11 +288,11 @@ WeightsArena WeightsArena::Load(const std::filesystem::path& dir, cudaStream_t s
   auto file = SafetensorsFile::Open(dir / "model.safetensors");
   const auto& metadata = file.metadata();
   auto tag = metadata.find("layout_tag");
-  bool n_major = tag != metadata.end() && tag->second == "moe_gate_k12_down_k6";
-  if (tag != metadata.end() && tag->second != "raw_exl3" && !n_major)
+  bool segmented = tag != metadata.end() && tag->second == "moe_gate_k12_down_k6";
+  if (tag != metadata.end() && tag->second != "raw_exl3" && !segmented)
     throw std::runtime_error("unsupported weight layout_tag: " + tag->second);
   std::vector<Copy> plan;
-  PlanWeights(file, view, WeightSchema(view, n_major), plan);
+  PlanWeights(file, view, WeightSchema(view, segmented), plan);
   view.mapped_tensor_count = file.tensors().size();
   std::optional<SafetensorsFile> draft;
   if (!draft_dir.empty()) {
