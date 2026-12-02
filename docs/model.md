@@ -18,9 +18,9 @@
 | Vocab 与采样点 | `vocab=201024`（有效 `200058`），`embed`/`unembed` 不共享，softcap `30.0` | 共用 backbone `embed`/`embed_norm`/`unembed[:200058]`；采样 logical steps `[5,23,41,48]` |
 | 量化构成 | EXL3 `mul1`（偶 expert `3.0b`、奇 expert `3.5b`、Attention `6.0b`）+ 其余 BF16/F32 | 81 个 BF16 tensor，candidate selector `rank=256`, `top-k=16` |
 
-生产布局 `moe_gate_k12_down_k6` 将专家 trellis 排成 `[12, N/16, 3, 4*k2, K/576, 2]`，离线重排保留量化位流与缩放向量。在 T=2–8 的 grouped MMA 路径，每组最多四行，另外四个 MMA 列承载 FP16 输入残差，十二个 K 段按序在 FP32 中累加。gate/up 与 down 分别按 128 bit 和 64 bit 加载权重。原始 EXL3 checkpoint 仍可直接用于 SIMT。
+生产布局 `moe_gate_k12_down_k6` 将 expert trellis 排成 `[12, N/16, 3, 4*k2, K/576, 2]`，离线重排保留量化位流与缩放向量。在生产路径下，全部 batch 宽度（`T = 1..256`，含 C1/C2 decode 与 chunked prefill）统一走 22-bit compensated FP16 MMA（每 4 行携带 4 列 `4096×` FP16 输入残差，12 个 K 段按序在 FP32 中累加，`T <= 32` 用 4-row tile、`T > 32` 用 16-row tile 复用解码权重，两者算术逐位一致）；gate/up 与 down 分别按 128-bit 和 64-bit `ld.global.cs` 加载权重；`T <= 16` router 走 8-row-tiled BF16 MMA 小 kernel，`T > 16` 走 cuBLAS。
 
-当一批超过 8 个 token 时，gate/up 和 down 均使用逐行 FP32 FMA。一个 warp 计算 16 个输出列，每个 lane 累加间隔 8 列的一对输出，通过 warp shuffle 交换解码后的 FP16 权重。四个 K 分段及段内累加顺序与原 SIMT 实现相同。原始权重与重排权重共享这一计算路径。
+原始 `raw_exl3` checkpoint 以及 `match_batched_reductions` 诊断模式继续保留 canonical ordered FP32 路径：大 batch (`T > 8`) 走 warp-register FP32 FMA（按 `count == 16` 外层分流无分支 full-tile 与早退 tail-tile，一个 warp 计算 16 个输出列、四段 K 归约顺序与原 SIMT 逐位一致），小 batch 走原 SIMT 路径。
 
 ### 1.2 编写 op 最易踩坑的 5 项非标准特征
 
