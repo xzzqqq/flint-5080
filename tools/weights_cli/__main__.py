@@ -25,7 +25,7 @@ def build_parser():
     child.add_argument("--draft-path")
     child.add_argument("--local", action="store_true", help="Inspect the local filesystem.")
     child.add_argument("--tensors", action="store_true", help="Include individual tensor records.")
-    repack = subs.add_parser("repack", help="Transpose expert trellis tiles for grouped MMA.")
+    repack = subs.add_parser("repack", help="Segment expert and attention trellises for MMA.")
     repack.add_argument("--path", help="Source checkpoint on the execution host.")
     repack.add_argument("--out", required=True, help="New checkpoint directory.")
     repack.add_argument("--local", action="store_true")

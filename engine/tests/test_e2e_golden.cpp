@@ -79,7 +79,7 @@ struct MatchedRunner {
     return runner.Run(spec, {.use_cuda_graph = graph, .return_logits = spec.run_lm_head}, cap);
   }
 };
-enum class Track { Raw, Matched, Packed };
+enum class Track { Raw, Matched, Packed, Dense };
 struct HiddenBounds {
   double min_cosine, max_relative_l2;
 };
@@ -91,17 +91,26 @@ struct Bounds {
 constexpr Bounds kStrict{{0.997, 0.08}, {0.979, 0.21}, 0.4, 5.5, 0};
 struct GoldenCase {
   std::string_view name;
-  Bounds packed;
+  Bounds packed, dense;
 };
 // RTX 5080, packed MMA: worst (cosine, relative L2) for prefill / decode,
 // followed by teacher-forced top-64 RMSE / max error and top-1 misses.
 constexpr GoldenCase kCases[] = {
     // (.98449, .17768) / (.99732, .07343), .18289 / .97980, 0 of 49.
-    {"short_math", {{0.984, 0.18}, {0.997, 0.075}, 0.19, 1.05, 0}},
+    // Dense WHT/MMA: decode (.99711, .07775), top-64 .25370 / 2.03721.
+    {"short_math",
+     {{0.984, 0.18}, {0.997, 0.075}, 0.19, 1.05, 0},
+     {{0.984, 0.18}, {0.997, 0.08}, 0.26, 2.1, 0}},
     // (.99764, .06865) / (.99556, .09413), .27093 / 2.50610, 1 of 102.
-    {"short_sky", {{0.997, 0.073}, {0.995, 0.10}, 0.28, 2.6, 1}},
+    // Dense decode (.99388, .11396).
+    {"short_sky",
+     {{0.997, 0.073}, {0.995, 0.10}, 0.28, 2.6, 1},
+     {{0.997, 0.073}, {0.993, 0.117}, 0.28, 2.6, 1}},
     // (.99721, .07463) / (.98286, .18670), .30710 / 4.47223, 0 of 137.
-    {"short_code", {{0.997, 0.078}, {0.982, 0.19}, 0.32, 4.6, 0}},
+    // Dense decode (.97397, .23470).
+    {"short_code",
+     {{0.997, 0.078}, {0.982, 0.19}, 0.32, 4.6, 0},
+     {{0.997, 0.078}, {0.973, 0.24}, 0.32, 4.6, 0}},
 };
 
 template <class T>
@@ -179,8 +188,8 @@ bool Compare(const SafetensorsFile& f, const std::string& key, const void* ptr, 
 bool Case(auto& run, const ModelConfig& c, const KvStateArenaView& kv, const SafetensorsFile& file,
           const GoldenCase& test, Track track) {
   const auto name = test.name;
-  const bool production = track == Track::Packed;
-  const auto& bounds = production ? test.packed : kStrict;
+  const bool production = track == Track::Packed || track == Track::Dense;
+  const auto& bounds = track == Track::Dense ? test.dense : production ? test.packed : kStrict;
   auto ids = Tensor<int>(file, "input_ids", TensorDType::kI32);
   auto gold = Tensor<int>(file, "generated_ids", TensorDType::kI32);
   auto t = unsigned(ids.size()), vocab = c.unpadded_vocab_size;
@@ -460,9 +469,10 @@ int main(int argc, char** argv) {
       auto scratch = ScratchArena::Allocate();
       const bool packed = w.view().layers[0].gate_up_proj[0].trellis_segmented;
       auto check_track = [&](Track track) {
-        const char* label = track == Track::Matched  ? "matched"
-                            : track == Track::Packed ? "packed"
-                                                     : "raw";
+        const char* label = track == Track::Dense     ? "dense"
+                            : track == Track::Matched ? "matched"
+                            : track == Track::Packed  ? "packed"
+                                                      : "raw";
         std::cout << "track " << label << std::endl;
         for (const auto& test : kCases) {
           auto file = SafetensorsFile::Open(std::filesystem::path(golden) /
@@ -482,7 +492,9 @@ int main(int argc, char** argv) {
         }
       };
       if (packed) check_track(Track::Matched);
-      check_track(packed ? Track::Packed : Track::Raw);
+      check_track(w.view().layers[0].q_proj.trellis_segmented ? Track::Dense
+                  : packed                                    ? Track::Packed
+                                                              : Track::Raw);
     }
     auto after = Free();
     size_t loss = before > after ? before - after : 0;

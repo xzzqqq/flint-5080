@@ -18,9 +18,11 @@
 | Vocab 与采样点 | `vocab=201024`（有效 `200058`），`embed`/`unembed` 不共享，softcap `30.0` | 共用 backbone `embed`/`embed_norm`/`unembed[:200058]`；采样 logical steps `[5,23,41,48]` |
 | 量化构成 | EXL3 `mul1`（偶 expert `3.0b`、奇 expert `3.5b`、Attention `6.0b`）+ 其余 BF16/F32 | 81 个 BF16 tensor，candidate selector `rank=256`, `top-k=16` |
 
-生产布局 `moe_gate_k12_down_k6` 将 expert trellis 排成 `[12, N/16, 3, 4*k2, K/576, 2]`，离线重排保留量化位流与缩放向量。在生产路径下，全部 batch 宽度（`T = 1..256`，含 C1/C2 decode 与 chunked prefill）统一走 22-bit compensated FP16 MMA（每 4 行携带 4 列 `4096×` FP16 输入残差，12 个 K 段按序在 FP32 中累加，`T <= 32` 用 4-row tile、`T > 32` 用 16-row tile 复用解码权重，两者算术逐位一致）；gate/up 与 down 分别按 128-bit 和 64-bit `ld.global.cs` 加载权重；`T <= 16` router 走 8-row-tiled BF16 MMA 小 kernel，`T > 16` 走 cuBLAS。
+生产布局 `moe_attn_segmented`（向下兼容 `moe_gate_k12_down_k6` 与 `raw_exl3`）离线重排全部 EXL3 trellis（保留量化位流与缩放向量，VRAM 占用零增量）：6,144 个 MoE expert 排成 `[12, N/16, 3, 4*k2, K/576, 2]`，120 个 6.0b Attention 矩阵（`q_proj`/`k_proj`/`v_proj`/`o_gate_proj`/`o_proj`）排成 `[12, N/16, K/768, 48, 4, 2]`。在生产路径下，全部 batch 宽度（`T = 1..256`，含 C1/C2 decode 与 chunked prefill）统一走 22-bit compensated FP16 MMA（每 4 行携带 4 列 `4096×` FP16 输入残差，12 个 K 段按序在 FP32 中累加）：
+- **MoE**：`T <= 32` 用 4-row tile、`T > 32` 用 16-row tile 复用解码权重（两者算术逐位一致），gate/up 与 down 分别按 128-bit 和 64-bit `ld.global.cs` 加载；`T <= 16` router 走 8-row-tiled BF16 MMA 小 kernel，`T > 16` 走 cuBLAS。
+- **Target Shared Dense 6.0b**：`Q/K/V/O_gate` 合并为单组 `Prepare`/`MMA`/`Finish`（3 次 launch 取代 12 次），`O_proj` 在 `Prepare` 内融合 `gated_mul_sigmoid`，均采用 vectorized 4-element-per-lane canonical WHT 与 128-bit `ld.global.cs.v4.u32` 加载；`T <= 32` 走单遍权重通读 + split-K（`Q/K/V/O_gate` 3 splits，`O_proj` 12 splits，并在前段 epilogue 对 `O_proj` 做 L2 bulk prefetch），`T > 32` 走 16-row tile 4× 权重复用（`splits = 1`）。
 
-原始 `raw_exl3` checkpoint 以及 `match_batched_reductions` 诊断模式继续保留 canonical ordered FP32 路径：大 batch (`T > 8`) 走 warp-register FP32 FMA（按 `count == 16` 外层分流无分支 full-tile 与早退 tail-tile，一个 warp 计算 16 个输出列、四段 K 归约顺序与原 SIMT 逐位一致），小 batch 走原 SIMT 路径。
+原始 `raw_exl3` checkpoint 以及 `match_batched_reductions` 诊断模式继续保留 canonical ordered FP32 路径（同时支持读取 segmented attention/expert trellis）：MoE 大 batch (`T > 8`) 走 warp-register FP32 FMA，其余小 batch 与 Dense 矩阵走原 SIMT 路径。
 
 ### 1.2 编写 op 最易踩坑的 5 项非标准特征
 

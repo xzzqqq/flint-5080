@@ -144,19 +144,18 @@ def execute(cfg, args, result):
     if args.command == "profile" and args.compare:
         result.data["nsys_compare"] = compare_profiles(*args.compare)
         return
-    if args.command == "profile":
-        if args.step is None:
-            args.step = 1 if args.moe else 0
-        if args.moe:
-            if (
-                not args.step
-                or args.layers != (0, 48)
-                or args.no_spec
-                or args.no_graph
-                or args.verify_len != 8
-            ):
-                raise ValueError("MoE SOL uses a full T=8 speculative decode graph (step >= 1)")
-            args.fixed_proposal = True
+    if args.command in {"run", "ab", "profile", "dump"} and args.step is None:
+        args.step = int(bool(getattr(args, "context_len", None) or getattr(args, "moe", False)))
+    if args.command == "profile" and args.moe:
+        if (
+            not args.step
+            or args.layers != (0, 48)
+            or args.no_spec
+            or args.no_graph
+            or args.verify_len != 8
+        ):
+            raise ValueError("MoE SOL uses a full T=8 speculative decode graph (step >= 1)")
+        args.fixed_proposal = True
     ex = Executor(cfg)
     cmd, data = args.command, result.data
     if cmd == "ptxas":
@@ -175,7 +174,8 @@ def execute(cfg, args, result):
         data.update(host_call(ex, cmd, {}))
     elif cmd == "rm":
         if args.name == "current" or (
-            args.name in {"baseline", "baseline-moe-k12k6"} and not args.force
+            args.name in {"baseline", "baseline-moe-k12k6", "baseline-moe-attn-segmented"}
+            and not args.force
         ):
             raise ValueError("current is a build target; removing baseline requires --force")
         data.update(host_call(ex, cmd, {"name": args.name}))
@@ -214,6 +214,8 @@ def execute(cfg, args, result):
         )
         if getattr(args, "context_len", None):
             q["context_len"] = args.context_len
+            if args.step == 0:
+                q["prefill_context"] = True
         if cmd == "ab":
             q.update(
                 so_a=candidate_path(names[0], current),

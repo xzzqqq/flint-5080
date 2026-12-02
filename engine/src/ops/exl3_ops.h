@@ -42,6 +42,7 @@ typedef struct {
   float* projected;
   int rows, k, n, k2, splits;
   int match_batched_reductions;
+  int trellis_segmented;
 } DenseExl3Params;
 enum { FLINT_GROUPED_SMALL_SPLITS = 4 };
 typedef struct {

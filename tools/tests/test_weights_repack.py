@@ -83,3 +83,34 @@ def test_repack_rejects_invalid_experts(tmp_path, shape, dtype, tag):
     with pytest.raises(ValueError, match="trellis|raw EXL3"):
         convert(source, output)
     assert not output.exists()
+
+
+@pytest.mark.parametrize("packed_experts", [False, True])
+def test_attention_repack_from_both_layouts(checkpoint, tmp_path, packed_experts):
+    from tools.weights_cli._repack import convert
+
+    packed, tensors = checkpoint
+    source = tmp_path / "with-attention"
+    source.mkdir()
+    tag = "moe_gate_k12_down_k6" if packed_experts else "raw_exl3"
+    if packed_experts:
+        tensors = st.load_file(packed / "model.safetensors")
+    original = {}
+    for name, shape in [("q_proj.linear", (144, 192, 96)), ("o_proj.linear", (192, 144, 96))]:
+        key = f"0.self_attn.{name}.trellis"
+        tensors[key] = original[key] = np.arange(np.prod(shape), dtype=np.int16).reshape(shape)
+    st.save_file(tensors, source / "model.safetensors", metadata={"layout_tag": tag})
+    dest = tmp_path / "combined"
+    result = convert(source, dest)
+    assert result["layout_tag"] == "moe_attn_segmented" and result["attention"] == 2
+    with st.safe_open(dest / "model.safetensors", framework="np") as f:
+        for key, raw in original.items():
+            segmented = f.get_tensor(key)
+            kt, nt, _ = raw.shape
+            assert segmented.shape == (12, nt, kt // 48, 48, 4, 2)
+            np.testing.assert_array_equal(
+                segmented.transpose(0, 2, 4, 1, 3, 5).reshape(raw.shape), raw
+            )
+        if packed_experts:
+            for key in tensors.keys() - original.keys():
+                np.testing.assert_array_equal(f.get_tensor(key), tensors[key])
