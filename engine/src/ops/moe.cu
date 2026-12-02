@@ -19,15 +19,33 @@ __device__ float SortDescending(float x) {
   return x;
 }
 
+// Preserve the singleton GEMV reduction for closely spaced routing scores. Each lane
+// accumulates every 32nd BF16 channel in FP32, then the warp reduces from high lanes down.
+__device__ void RouterGemv(const B* x, const B* weights, float* logits) {
+  const unsigned lane = threadIdx.x % 32, expert = blockIdx.x * 8 + threadIdx.x / 32;
+  float sum = 0.f;
+  for (int k = lane; k < 2304; k += 32)
+    sum = fmaf(__bfloat162float(x[k]), __bfloat162float(weights[expert * 2304 + k]), sum);
+#pragma unroll
+  for (int offset = 16; offset; offset /= 2) sum += __shfl_down_sync(0xffffffff, sum, offset);
+  if (!lane) logits[expert] = sum;
+}
+
 __global__ void RouterDot(const __nv_bfloat16* x, const __nv_bfloat16* weights, float* logits,
                           int t) {
+  if (t == 1) {
+    RouterGemv(x, weights, logits);
+    return;
+  }
   // One CTA computes 16 experts by up to eight rows over 256 input channels.
   int lane = threadIdx.x % 32, warp = threadIdx.x / 32, group = lane / 4, kpair = lane % 4 * 2;
   int expert = blockIdx.x * 16, part = blockIdx.y, start = part * 256 + warp * 32;
   auto a0 = reinterpret_cast<const unsigned*>(weights + (expert + group) * 2304 + start + kpair);
   auto a1 =
       reinterpret_cast<const unsigned*>(weights + (expert + 8 + group) * 2304 + start + kpair);
-  auto b = reinterpret_cast<const unsigned*>(x + min(group, t - 1) * 2304 + start + kpair);
+  const int row_base = blockIdx.z * 8, rows = min(8, t - row_base);
+  auto b = reinterpret_cast<const unsigned*>(x + size_t(row_base + min(group, rows - 1)) * 2304 +
+                                             start + kpair);
   float c[4] = {};
 #pragma unroll
   for (int j = 0; j < 2; ++j) {
@@ -42,17 +60,18 @@ __global__ void RouterDot(const __nv_bfloat16* x, const __nv_bfloat16* weights, 
 #pragma unroll
   for (int j = 0; j < 4; ++j) partial[warp][lane % 4 * 2 + j % 2][group + j / 2 * 8] = c[j];
   __syncthreads();
-  if (threadIdx.x < t * 16) {
+  if (threadIdx.x < rows * 16) {
     int row = threadIdx.x / 16, col = threadIdx.x % 16;
     float sum = 0;
 #pragma unroll
     for (int w = 0; w < 8; ++w) sum += partial[w][row][col];
-    logits[(part * t + row) * 128 + expert + col] = sum;
+    logits[(size_t(part) * t + row_base + row) * 128 + expert + col] = sum;
   }
 }
 int LaunchRouterDot(const void* x, const void* w, float* logits, int t, void* s) {
-  RouterDot<<<dim3(8, 9), 256, 0, static_cast<cudaStream_t>(s)>>>(
-      static_cast<const B*>(x), static_cast<const B*>(w), logits, t);
+  const dim3 grid = t == 1 ? dim3(16) : dim3(8, 9, (unsigned(t) + 7) / 8);
+  RouterDot<<<grid, 256, 0, static_cast<cudaStream_t>(s)>>>(static_cast<const B*>(x),
+                                                            static_cast<const B*>(w), logits, t);
   return cudaGetLastError();
 }
 
@@ -60,11 +79,12 @@ template <bool Parts>
 __global__ void Route(RouterParams p, float* output_logits = nullptr) {
   __shared__ float sigmoid[128], finalists[32];
   __shared__ int strict_count[4], tied_count[4];
-  int t = blockIdx.x, i = threadIdx.x, lane = i % 32, warp = i / 32;
+  const size_t t = blockIdx.x;
+  int i = threadIdx.x, lane = i % 32, warp = i / 32;
   float logit = p.logits[t * 128 + i];
   if constexpr (Parts) {
 #pragma unroll
-    for (int j = 1; j < 9; ++j) logit += p.logits[(j * p.tokens + t) * 128 + i];
+    for (int j = 1; j < 9; ++j) logit += p.logits[(size_t(j) * p.tokens + t) * 128 + i];
     if (output_logits) output_logits[t * 128 + i] = logit;
   }
   sigmoid[i] = 1.f / (1.f + expf(-logit));
@@ -155,10 +175,11 @@ int flint_moe_weighted_accum(AccumParams p, void* s) {
 
 int flint_moe_small_router(const void* x, const void* w, float* parts, RouterParams p,
                            float* output_logits, void* s) {
-  if (p.tokens < 1 || p.tokens > 8) return cudaErrorInvalidValue;
-  auto e = LaunchRouterDot(x, w, parts, p.tokens, s);
-  p.logits = parts;
-  if (e) return e;
+  if (p.tokens < 1) return cudaErrorInvalidValue;
+  float* dot = p.tokens == 1 && output_logits ? output_logits : parts;
+  if (auto error = LaunchRouterDot(x, w, dot, p.tokens, s); error != cudaSuccess) return error;
+  p.logits = dot;
+  if (p.tokens == 1) return flint_moe_router_top8(p, s);
   Route<true><<<p.tokens, 128, 0, static_cast<cudaStream_t>(s)>>>(p, output_logits);
   return cudaGetLastError();
 }

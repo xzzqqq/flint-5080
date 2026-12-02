@@ -118,7 +118,7 @@ target_link_libraries(ops_tests PRIVATE engine_model engine_ops engine_loader)
 add_test(NAME ops_tests COMMAND ops_tests)
 
 add_executable(e2e_tests tests/test_e2e_golden.cpp)
-target_link_libraries(e2e_tests PRIVATE engine_loader ${CMAKE_DL_LIBS})
+target_link_libraries(e2e_tests PRIVATE engine_model engine_ops engine_loader ${CMAKE_DL_LIBS})
 add_dependencies(e2e_tests forward)
 add_test(NAME e2e_tests COMMAND e2e_tests --forward $<TARGET_FILE:forward>)
 

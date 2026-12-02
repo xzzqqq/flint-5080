@@ -32,8 +32,17 @@ __device__ void LoadSegmentedTrellis(const short* trellis, int segment, int tile
   }
 }
 
+template <bool Streaming = false>
 __device__ inline unsigned PackedWord(const short* src, int i) {
-  if ((reinterpret_cast<size_t>(src) & 3) == 0) return reinterpret_cast<const unsigned*>(src)[i];
+  if ((reinterpret_cast<size_t>(src) & 3) == 0) {
+    auto* address = reinterpret_cast<const unsigned*>(src) + i;
+    if constexpr (Streaming) {
+      unsigned word;
+      asm volatile("ld.global.cs.u32 %0,[%1];" : "=r"(word) : "l"(address));
+      return word;
+    }
+    return *address;
+  }
   auto h = reinterpret_cast<const unsigned short*>(src) + 2 * i;
   return h[0] | (unsigned(h[1]) << 16);
 }

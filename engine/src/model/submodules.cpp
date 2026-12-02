@@ -222,8 +222,8 @@ void GroupedMoe(cudaStream_t stream, ScratchWorkspace ws, const ExpertProjection
                 const void* x, void* y, const int* ids, const float* weights, int t, bool use_mma,
                 bool packed) {
   using namespace model;
-  int rows = t * kTopKExperts,
-      tile_rows = (use_mma && t <= 8) ? 4 : flint_exl3_grouped_gemm_tile_rows();
+  const int rows = t * kTopKExperts;
+  const int tile_rows = use_mma ? flint_moe_mma_tile_rows(t) : flint_exl3_grouped_gemm_tile_rows();
   int max_tiles = std::min(rows, rows / tile_rows + kNumExperts);
   MoeGroupParams group{ids,
                        ws.Take<int>(rows),
@@ -238,7 +238,7 @@ void GroupedMoe(cudaStream_t stream, ScratchWorkspace ws, const ExpertProjection
 
   static_assert(kGateUpSize == kHiddenSize && kIntermediateSize <= kHiddenSize);
   size_t elements = size_t(rows) * kHiddenSize;
-  if (use_mma && t <= 8 && ws.rest.bytes >= elements * (2 * sizeof(uint16_t) + sizeof(float))) {
+  if (use_mma) {
     auto rotated = ws.Take<uint16_t>(2 * elements);
     auto parts = ws.Take<float>(elements);
     CheckCuda(flint_moe_mma_layout(
@@ -327,15 +327,21 @@ void RunSparseMoeBlock(const Gemm& g, ScratchArenaView w, const LayerWeightsView
   if (!logits) logits = ws.Take<float>(t * model::kNumExperts);
   if (!ids) ids = ws.Take<int>(t * model::kTopKExperts);
   if (!weights) weights = ws.Take<float>(t * model::kTopKExperts);
-  if (t <= 8 && t > 1 && ws.rest.bytes >= size_t(t) * 9 * 128 * sizeof(float) && use_grouped_mma) {
+  if (t <= 16 && ws.rest.bytes >= size_t(t) * 9 * 128 * sizeof(float) && use_grouped_mma) {
     auto tmp = ws;
     float* parts = tmp.Take<float>(9 * t * 128);
     CheckCuda(flint_moe_small_router(x, l.router_weight, parts,
                                      {nullptr, l.router_bias, ids, weights, t}, output_logits,
                                      g.stream()));
   } else {
-    RunFp32Linear(g, ws.rest, x, FLINT_BF16, l.router_weight, FLINT_BF16, logits, t,
-                  model::kNumExperts, model::kHiddenSize);
+    if (use_grouped_mma && t > 16) {
+      // Let cuBLAS reuse the router weights across the entire prefill.
+      g.Multiply(x, l.router_weight, logits, t, model::kNumExperts, model::kHiddenSize, FLINT_BF16,
+                 FLINT_F32, true);
+    } else {
+      RunFp32Linear(g, ws.rest, x, FLINT_BF16, l.router_weight, FLINT_BF16, logits, t,
+                    model::kNumExperts, model::kHiddenSize);
+    }
     CheckCuda(flint_moe_router_top8({logits, l.router_bias, ids, weights, t}, g.stream()));
   }
   if (capture_ids)
@@ -369,9 +375,11 @@ void RunSparseMoeBlock(const Gemm& g, ScratchArenaView w, const LayerWeightsView
   }
   // Large configured chunks or smaller scratch arenas may need multiple groups.
   // Budget at most one tile per slot and one alignment gap per scratch allocation.
-  constexpr size_t bytes_per_token =
-      model::kTopKExperts * (model::kHiddenSize * (2 * sizeof(float) + sizeof(uint16_t)) +
-                             model::kIntermediateSize * sizeof(uint16_t) + 6 * sizeof(int));
+  constexpr size_t mma_row_bytes = model::kHiddenSize * (2 * sizeof(uint16_t) + sizeof(float));
+  constexpr size_t simt_row_bytes = model::kHiddenSize * (2 * sizeof(float) + sizeof(uint16_t)) +
+                                    model::kIntermediateSize * sizeof(uint16_t);
+  const size_t bytes_per_token =
+      model::kTopKExperts * ((use_grouped_mma ? mma_row_bytes : simt_row_bytes) + 6 * sizeof(int));
   constexpr size_t overhead = 11 * 256;
   size_t capacity = ws.rest.bytes > overhead ? (ws.rest.bytes - overhead) / bytes_per_token : 0;
   if (!capacity) throw std::length_error("insufficient grouped MoE scratch");
@@ -379,8 +387,8 @@ void RunSparseMoeBlock(const Gemm& g, ScratchArenaView w, const LayerWeightsView
     int count = std::min<size_t>(t - row, capacity);
     size_t offset = size_t(row) * model::kHiddenSize;
     GroupedMoe(g.stream(), ws, experts, static_cast<const uint16_t*>(x) + offset,
-               static_cast<uint16_t*>(y) + offset, ids + row * model::kTopKExperts,
-               weights + row * model::kTopKExperts, count, use_grouped_mma,
+               static_cast<uint16_t*>(y) + offset, ids + size_t(row) * model::kTopKExperts,
+               weights + size_t(row) * model::kTopKExperts, count, use_grouped_mma,
                l.gate_up_proj[0].trellis_segmented);
     row += count;
   }

@@ -3,6 +3,12 @@
 #include "exl3_ops.h"
 #include "moe_ops.h"
 
+inline constexpr int kMoeMmaPrefillRows = 16;
+// Narrow batches rarely route enough rows to one expert to reuse its decoded weights.
+inline constexpr int flint_moe_mma_tile_rows(int tokens) {
+  return tokens <= 32 ? 4 : kMoeMmaPrefillRows;
+}
+
 typedef struct {
   const ExpertProjection* table;
   const int *tile_expert, *tile_begin, *tile_end, *num_tiles, *source_rows;
