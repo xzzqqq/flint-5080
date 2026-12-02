@@ -72,6 +72,30 @@ cudaError_t MakeWorkspace(Layout& layout, Workspace& w, int len, int vocab, Spec
   }
   return cudaSuccess;
 }
+__global__ void AdvanceInput(ForwardDraftSpec* draft, SpecVerifyInput* verify,
+                             const SpecVerifyOutput* prev, const SpecStopConfig* stops) {
+  if (prev->error_code != SPEC_VERIFY_OK) {
+    verify->verify_len = 0;
+    return;
+  }
+  const int accepted = prev->accepted_draft_count;
+  const int pos = draft->pos + accepted + 1;
+  draft->pos = verify->pos = pos;
+  bool stop = verify->verify_len > stops->max_context - pos;
+  for (int i = 0; i <= accepted && !stop; ++i) {
+    int id = prev->tokens[i];
+    stop = id == stops->eos_token_id;
+    for (int j = 0; j < stops->num_stops && !stop; ++j) stop = id == stops->stop_token_ids[j];
+  }
+  if (stop) {
+    verify->verify_len = 0;
+    return;
+  }
+  draft->anchor = verify->anchor = prev->tokens[accepted];
+  draft->seed = prev->next_seed;
+  verify->seed = draft->seed + (stops->stochastic ? kDraftTokens * flint::kSplitMixIncrement : 0);
+}
+
 __global__ void PrepareIds(const int* anchor, const ForwardDraftResult* draft, int* ids) {
   int i = threadIdx.x;
   ids[i] = i ? draft->draft_ids[i - 1] : *anchor;
@@ -273,6 +297,13 @@ __global__ void Sample(SpecVerifyOutput* out, Workspace w, int len, int vocab, i
   }
 }
 }  // namespace
+
+int flint_spec_advance_input(ForwardDraftSpec* draft, SpecVerifyInput* verify,
+                             const SpecVerifyOutput* prev, const SpecStopConfig* stops,
+                             void* stream) {
+  AdvanceInput<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(draft, verify, prev, stops);
+  return cudaGetLastError();
+}
 
 int flint_spec_prepare_verify_ids(const int* anchor, const ForwardDraftResult* draft, int* ids,
                                   int len, void* stream) {

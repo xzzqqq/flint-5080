@@ -190,10 +190,15 @@ class ModelExecutor {
     return {host_logits_.get(), model_config().unpadded_vocab_size};
   }
 
-  void StoreContext(uint32_t rows, uint32_t pos) {
-    speculative_->draft().StoreContextKv(taps_, rows, pos);
+  bool StoreContext(uint32_t rows, uint32_t pos) {
+    return speculative_->draft().StoreContextKv(taps_, rows, pos);
   }
-  void SpecRound(Request&, uint32_t& pos, int32_t& anchor);
+  void SpecRound(Request&, uint32_t& pos, int32_t& anchor, Clock::time_point decode_start);
+  void PublishGraphs() {
+    std::lock_guard lock(graph_mutex_);
+    graphs_ =
+        runner_.graph_stats() + (speculative_ ? speculative_->graph_stats() : ForwardGraphStats{});
+  }
   const RuntimeConfig& config_;
   cudaStream_t stream_;
   WeightsArena weights_;
@@ -240,11 +245,7 @@ int32_t ModelExecutor::Forward(RequestParams& params, std::span<const int32_t> i
       .use_cuda_graph = decode && config_.use_cuda_graph,
       .return_logits = head && (stochastic || (!decode && cache_.has_snapshots()))};
   const auto out = runner_.Run(spec, opts);
-  if (opts.use_cuda_graph) {
-    std::lock_guard lock(graph_mutex_);
-    graphs_ =
-        runner_.graph_stats() + (speculative_ ? speculative_->graph_stats() : ForwardGraphStats{});
-  }
+  if (opts.use_cuda_graph) PublishGraphs();
   if (!opts.return_logits) return out.next_token_id;
   CheckCuda(cudaMemcpyAsync(host_logits_.get(), logits_, HostLogits().size_bytes(),
                             cudaMemcpyDeviceToHost, stream_));
@@ -305,79 +306,119 @@ DecodeState ModelExecutor::Prefill(Request& r) {
   return {.position = pos, .token = token};
 }
 
-void ModelExecutor::SpecRound(Request& r, uint32_t& pos, int32_t& anchor) {
-  auto start = Clock::now();
-  auto& p = r.params;
-  const uint32_t len = std::min(config_.spec_verify_len, config_.max_context - pos);
-  const auto result = speculative_->Run(
-      {.input = {anchor, int(pos), len, p.temperature, std::max(0.f, p.top_p), p.top_k, p.seed},
-       .d_input_ids = ids_,
-       .d_hidden_out = hidden_,
-       .d_logits_out = logits_,
-       .d_next_token = next_,
-       .d_taps_out = taps_,
-       .cache_graph = len == config_.spec_verify_len},
-      {.use_cuda_graph = config_.use_cuda_graph});
-  if (config_.use_cuda_graph) {
-    std::lock_guard lock(graph_mutex_);
-    graphs_ = runner_.graph_stats() + speculative_->graph_stats();
+void CheckVerifyResult(int error) {
+  switch (error) {
+    case SPEC_VERIFY_OK:
+      break;
+    case SPEC_VERIFY_INVALID_PARAM:
+      throw std::invalid_argument("invalid verification parameters");
+    case SPEC_VERIFY_NO_FINITE_LOGITS:
+      throw std::invalid_argument("no finite logits");
+    case SPEC_VERIFY_DRAFT_OUTSIDE_SUPPORT:
+      throw std::invalid_argument("draft outside proposal support");
+    case SPEC_VERIFY_INVALID_CANDIDATE:
+      throw std::invalid_argument("invalid candidate ID");
+    case SPEC_VERIFY_EMPTY_RESIDUAL:
+      throw std::logic_error("empty residual distribution");
+    default:
+      throw std::logic_error("unknown verification error");
   }
-  const auto& out = result.output;
+}
+
+void ModelExecutor::SpecRound(Request& r, uint32_t& pos, int32_t& anchor,
+                              Clock::time_point decode_start) {
+  auto& p = r.params;
+  auto& t = r.telemetry;
+  const uint32_t len = std::min(config_.spec_verify_len, config_.max_context - pos);
+  auto can_chain = [&] {
+    return config_.max_context - pos >= 2 * len && p.max_tokens - t.decode_tokens > len + 1 &&
+           !r.cancelled;
+  };
+  const ForwardSpecRoundSpec spec{
+      .input = {anchor, int(pos), len, p.temperature, std::max(0.f, p.top_p), p.top_k, p.seed},
+      .d_input_ids = ids_,
+      .d_hidden_out = hidden_,
+      .d_logits_out = logits_,
+      .d_next_token = next_,
+      .d_taps_out = taps_,
+      .cache_graph = len == config_.spec_verify_len};
+  const ForwardOptions opts{.use_cuda_graph = config_.use_cuda_graph};
+  int slot = 0;
+  bool async = false;
+  if (opts.use_cuda_graph && spec.cache_graph && r.stops.size() <= 16 && can_chain()) {
+    SpecStopConfig stops{.eos_token_id = r.eos_token_id.value_or(-1),
+                         .num_stops = int(r.stops.size()),
+                         .max_context = int(config_.max_context),
+                         .stochastic = p.temperature > 0};
+    std::ranges::copy(r.stops, stops.stop_token_ids);
+    async = speculative_->BeginAsync(spec, opts, stops, slot);
+  }
   try {
-    switch (out.error_code) {
-      case SPEC_VERIFY_OK:
+    do {
+      const bool ahead = async && can_chain();
+      if (ahead) speculative_->ChainAsync(1 - slot);
+      auto out = async ? speculative_->WaitAsync(slot) : speculative_->Run(spec, opts).output;
+      if (opts.use_cuda_graph) PublishGraphs();
+      if (out.error_code != SPEC_VERIFY_OK) {
+        if (!async) runner_.CommitVerify(pos, len, 0);
+        CheckVerifyResult(out.error_code);
+      }
+      p.seed = out.next_seed;
+      const uint32_t accepted = out.accepted_draft_count;
+      const auto tokens = std::span(out.tokens).first(accepted + 1);
+      auto visible = r.LimitBatch(tokens);
+      // A stop prediction consumes its predecessor, including when it is hidden.
+      const uint32_t committed = visible.size() + (r.stop_reason == ENGINE_STOP_EOS ||
+                                                   r.stop_reason == ENGINE_STOP_STOP_TOKEN);
+      const bool shortened = committed < tokens.size();
+      if (!async || (!ahead && shortened)) {
+        if (async) {
+          runner_.BeginExternalVerify(pos, len);
+          runner_.MarkInGraphCommitted(pos, len, tokens.size());
+        }
+        const bool target_work = runner_.CommitVerify(pos, len, committed);
+        const bool draft_work = !async && StoreContext(committed, pos);
+        if (target_work || draft_work) CheckCuda(cudaStreamSynchronize(stream_));
+      }
+      cache_.OnKvWrite(pos);
+      cache_.AppendLive({&anchor, 1});
+      cache_.AppendLive(tokens.first(committed - 1));
+      pos += committed;
+      anchor = tokens.back();
+      ++t.decode_rounds;
+      t.decode_ms = Milliseconds(decode_start);
+      r.EmitBatch(visible, accepted);
+      if (!ahead) break;
+      slot = 1 - slot;
+      if (r.cancelled || r.stop_reason != ENGINE_STOP_NONE) {
+        const auto discarded = speculative_->WaitAsync(slot);
+        // A terminal token vetoes the lookahead on device. Only its full
+        // predecessor block is reusable. Cancellation can race a valid launch.
+        if (r.cancelled || shortened || discarded.error_code != SPEC_VERIFY_INVALID_PARAM)
+          cache_.DiscardLive();
         break;
-      case SPEC_VERIFY_INVALID_PARAM:
-        throw std::invalid_argument("invalid verification parameters");
-      case SPEC_VERIFY_NO_FINITE_LOGITS:
-        throw std::invalid_argument("no finite logits");
-      case SPEC_VERIFY_DRAFT_OUTSIDE_SUPPORT:
-        throw std::invalid_argument("draft outside proposal support");
-      case SPEC_VERIFY_INVALID_CANDIDATE:
-        throw std::invalid_argument("invalid candidate ID");
-      case SPEC_VERIFY_EMPTY_RESIDUAL:
-        throw std::logic_error("empty residual distribution");
-      default:
-        throw std::logic_error("unknown verification error");
-    }
+      }
+    } while (true);
   } catch (...) {
-    runner_.CommitVerify(pos, len, 0);
+    speculative_->DrainAsync();
     throw;
   }
-  p.seed = out.next_seed;
-  const uint32_t accepted = out.accepted_draft_count;
-  auto visible = r.LimitBatch(std::span(out.tokens).first(accepted + 1));
-  // For an EOS/stop prediction, its predecessor was consumed. At an output
-  // limit the final emitted token is still the next (unconsumed) anchor.
-  uint32_t committed = visible.size() + (r.stop_reason == ENGINE_STOP_EOS ||
-                                         r.stop_reason == ENGINE_STOP_STOP_TOKEN);
-  runner_.CommitVerify(pos, len, committed);
-  StoreContext(committed, pos);
-  CheckCuda(cudaStreamSynchronize(stream_));
-  cache_.OnKvWrite(pos);
-  cache_.AppendLive({&anchor, 1});
-  cache_.AppendLive(std::span(out.tokens).first(committed - 1));
-  pos += committed;
-  anchor = out.tokens[accepted];
-  ++r.telemetry.decode_rounds;
-  r.telemetry.decode_ms += Milliseconds(start);
-  r.EmitBatch(visible, accepted);
 }
 
 void ModelExecutor::Decode(Request& r, DecodeState state) {
   auto [pos, token] = state;
   auto& t = r.telemetry;
   r.EmitBatch(r.LimitBatch({&token, 1}));
+  const auto decode_start = Clock::now();
   while (!r.cancelled && r.stop_reason == ENGINE_STOP_NONE) {
     if (pos >= config_.max_context) {
       r.stop_reason = ENGINE_STOP_CONTEXT_LIMIT;
-      return;
+      break;
     }
     if (active_ && r.params.max_tokens - t.decode_tokens > 1 && config_.max_context - pos > 1) {
-      SpecRound(r, pos, token);
+      SpecRound(r, pos, token, decode_start);
       continue;
     }
-    auto start = Clock::now();
     auto fed_token = token;
     token = Forward(r.params, {&fed_token, 1}, pos, Phase::kDecode, true, active_);
     if (active_) {
@@ -388,9 +429,10 @@ void ModelExecutor::Decode(Request& r, DecodeState state) {
     cache_.AppendLive({&fed_token, 1});
     ++pos;
     ++t.decode_rounds;
-    t.decode_ms += Milliseconds(start);
+    t.decode_ms = Milliseconds(decode_start);
     r.EmitBatch(r.LimitBatch({&token, 1}));
   }
+  if (t.decode_rounds) t.decode_ms = Milliseconds(decode_start);
 }
 void RunSmoke(ScratchArenaView scratch, cudaStream_t stream, Request& r) {
   auto p = static_cast<float*>(scratch.device_ptr);

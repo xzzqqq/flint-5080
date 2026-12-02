@@ -34,6 +34,15 @@ typedef struct SpecVerifyOutput {
   int32_t error_code;
 } SpecVerifyOutput;
 
+typedef struct SpecStopConfig {
+  int32_t eos_token_id, num_stops;
+  int32_t stop_token_ids[16];
+  int32_t max_context, stochastic;
+} SpecStopConfig;
+
+int flint_spec_advance_input(ForwardDraftSpec* draft, SpecVerifyInput* verify,
+                             const SpecVerifyOutput* prev, const SpecStopConfig* stops,
+                             void* stream);
 int flint_spec_prepare_verify_ids(const int32_t* anchor, const ForwardDraftResult* draft,
                                   int32_t* ids, int verify_len, void* stream);
 // Scratch must be 256-byte aligned. Greedy verification requires no scratch.

@@ -198,6 +198,12 @@ constexpr int kStripeQuads = kWarps * 32 / 4;
 constexpr int kStripes = kChannels / (kWarps * 32);
 constexpr int kWarpQuads = kStripes * 8;
 constexpr int ResidualSplits(int t) { return t > 16 ? 1 : t <= 3 ? 16 : 8; }
+constexpr int kApplySplits = 8;
+constexpr int kNormQuads = 64;
+
+// Stats and mixed each occupy a multiple of 16 bytes for every token count.
+constexpr int StatsCount(int tokens) { return tokens * 8 * kMaxStats; }
+constexpr int MixedQuads(int tokens) { return 3 * tokens * (kChannels / 4); }
 __device__ float4 LoadB4(const void* ptr, int i) {
   uint2 v = static_cast<const uint2*>(ptr)[i];
   auto lo =
@@ -264,7 +270,9 @@ __device__ void ResidualStats(const FastResidualParams& p, int t, float* stats) 
     if (!lane) stats[warp * kMaxStats + stat] = (v.x + v.z) + (v.y + v.w);
   }
 }
-__global__ void BlockResidualStats(FastResidualParams p, float* stats) {
+__global__ void BlockResidualStats(FastResidualParams p, float* stats, int* done) {
+  if (done && blockIdx.x == 0 && threadIdx.x < p.base.queries)
+    done[threadIdx.x * p.base.tokens + blockIdx.y] = 0;
   ResidualStats<false>(p, blockIdx.y, stats + blockIdx.y * 8 * kMaxStats);
 }
 template <bool Prefill>
@@ -338,9 +346,104 @@ __global__ void BlockResidualApply(FastResidualParams p, const float* partials) 
     }
   }
 }
+
+__device__ float SplitInvRms(const volatile float* partial_ss) {
+  float ss = partial_ss[threadIdx.x % 32];
+  for (int d = 16; d; d /= 2) ss += __shfl_down_sync(0xffffffff, ss, d);
+  ss = __shfl_sync(0xffffffff, ss, 0);
+  return rsqrtf(__fadd_rn(__fmul_rn(ss, 1.f / kChannels), 1e-6f));
+}
+
+// Partition the reference 512-thread RMS tree by four adjacent lanes of
+// each warp. Each CTA reduces its columns to four of the final 32 roots.
+__global__ void BlockResidualApplySplit(const __grid_constant__ FastResidualParams p,
+                                        const float* stats, float* partial_ss, int* done,
+                                        float4* mixed) {
+  const auto& r = p.base;
+  int s = blockIdx.x, q = blockIdx.y, t = blockIdx.z, lane = threadIdx.x;
+  int row = q * r.tokens + t, nb = r.num_blocks + 1;
+  float weight = 0;
+  if (lane < 8) {
+    float inv = 0, score = -CUDART_INF_F;
+    if (lane < nb) {
+      const float* src = stats + t * 8 * kMaxStats + lane;
+      float ss = 0, dot = 0;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        ss += src[w * kMaxStats];
+        dot += src[w * kMaxStats + (q + 1) * nb];
+      }
+      inv = rsqrtf(ss / r.width + 1e-6f);
+      score = dot * inv * rsqrtf(float(r.width));
+    }
+    float peak = score;
+    for (int d = 4; d; d /= 2) peak = fmaxf(peak, __shfl_xor_sync(0xff, peak, d, 8));
+    float e = expf(score - peak), total = e;
+    for (int d = 4; d; d /= 2) total += __shfl_xor_sync(0xff, total, d, 8);
+    weight = (e / total) * inv;
+  }
+  int col = 4 * s + lane % 4;
+  int i = col + 32 * (lane / 4);
+  int dst = row * (kChannels / 4) + i;
+  auto* out = p.normalized ? mixed : reinterpret_cast<float4*>(r.y);
+  float4 y[3]{};
+  bool tail = i < kChannels / 4 - 512;
+  for (int a = 0; a < nb; ++a) {
+    float w = __shfl_sync(0xffffffff, weight, a);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      if (j == 2 && !tail) break;
+      float4 x = State4(r, a, t, i + 256 * j);
+      y[j] = {fmaf(w, x.x, y[j].x), fmaf(w, x.y, y[j].y), fmaf(w, x.z, y[j].z),
+              fmaf(w, x.w, y[j].w)};
+    }
+  }
+  out[dst] = y[0];
+  out[dst + 256] = y[1];
+  if (tail) out[dst + 512] = y[2];
+  auto squares = [](float a, float b) { return __fmul_rn(a, a) + __fmul_rn(b, b); };
+  auto sum = [&](float4 x, float4 z) {
+    return ((squares(x.x, z.x) + squares(x.y, z.y)) + squares(x.z, z.z)) + squares(x.w, z.w);
+  };
+  float ss = sum(y[0], y[2]) + sum(y[1], {});
+  for (int d = 16; d >= 4; d /= 2) ss += __shfl_down_sync(0xffffffff, ss, d);
+  volatile float* parts = partial_ss + row * 32;
+  if (lane < 4) {
+    parts[col] = ss;
+    if (!p.normalized) __threadfence();
+  }
+  if (!p.normalized) {
+    __syncwarp();
+    int ticket = lane == 0 ? atomicAdd(done + row, 1) : 0;
+    if (__shfl_sync(0xffffffff, ticket, 0) == kApplySplits - 1) {
+      float inv = SplitInvRms(parts);
+      if (lane == 0) p.inv_rms_out[row] = inv;
+    }
+  }
+}
+
+__global__ void BlockResidualNorm(const __grid_constant__ FastResidualParams p,
+                                  const float* partial_ss, const float4* mixed) {
+  int q = blockIdx.y, row = q * p.base.tokens + blockIdx.z;
+  int i = blockIdx.x * kNormQuads + threadIdx.x;
+  int dst = row * (kChannels / 4) + i;
+  float inv = SplitInvRms(partial_ss + row * 32);
+  if (!blockIdx.x && !threadIdx.x && p.inv_rms_out) p.inv_rms_out[row] = inv;
+  float4 y = mixed[dst], w = LoadB4(p.norm_weights[q], i);
+  auto lo = __floats2bfloat162_rn(y.x * inv * w.x, y.y * inv * w.y);
+  auto hi = __floats2bfloat162_rn(y.z * inv * w.z, y.w * inv * w.w);
+  struct alignas(8) B4 {
+    __nv_bfloat162 lo, hi;
+  };
+  static_cast<B4*>(p.normalized)[dst] = {lo, hi};
+}
 }  // namespace
 size_t flint_block_residual_scratch_bytes(int tokens) {
-  return tokens > 0 && tokens <= 16 ? size_t(tokens) * 8 * kMaxStats * sizeof(float) : 0;
+  if (tokens < 1 || tokens > 16) return 0;
+  size_t bytes = StatsCount(tokens) * sizeof(float);
+  if (tokens == 1) return bytes;
+  return bytes + MixedQuads(tokens) * sizeof(float4) +
+         4 * tokens * (32 * sizeof(float) + sizeof(int));
 }
 int flint_block_residual_fast(FastResidualParams p, void* scratch, void* s) {
   const auto& r = p.base;
@@ -362,9 +465,24 @@ int flint_block_residual_fast(FastResidualParams p, void* scratch, void* s) {
     if (!scratch) return cudaErrorInvalidValue;
     dim3 grid(ResidualSplits(r.tokens), r.tokens);
     auto* parts = static_cast<float*>(scratch);
-    BlockResidualStats<<<grid, 128, 0, stream>>>(p, parts);
-    if (auto err = cudaGetLastError()) return err;
-    BlockResidualApply<false><<<dim3(r.queries, r.tokens), 512, 0, stream>>>(p, parts);
+    if (r.tokens == 1) {
+      BlockResidualStats<<<grid, 128, 0, stream>>>(p, parts, nullptr);
+      if (auto err = cudaGetLastError()) return err;
+      BlockResidualApply<false><<<dim3(r.queries, r.tokens), 512, 0, stream>>>(p, parts);
+    } else {
+      auto* mixed = reinterpret_cast<float4*>(parts + StatsCount(r.tokens));
+      auto* partial_ss = reinterpret_cast<float*>(mixed + MixedQuads(r.tokens));
+      auto* done = reinterpret_cast<int*>(partial_ss + 4 * r.tokens * 32);
+      BlockResidualStats<<<grid, 128, 0, stream>>>(p, parts, p.normalized ? nullptr : done);
+      if (auto err = cudaGetLastError()) return err;
+      dim3 splits(kApplySplits, r.queries, r.tokens);
+      BlockResidualApplySplit<<<splits, 32, 0, stream>>>(p, parts, partial_ss, done, mixed);
+      if (p.normalized) {
+        if (auto err = cudaGetLastError()) return err;
+        dim3 norm(kChannels / (4 * kNormQuads), r.queries, r.tokens);
+        BlockResidualNorm<<<norm, kNormQuads, 0, stream>>>(p, partial_ss, mixed);
+      }
+    }
   }
   return cudaGetLastError();
 }

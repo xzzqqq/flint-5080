@@ -194,6 +194,43 @@ void SpecBoundaries(EngineHandle* e, const std::vector<int32_t>& prompt, const R
               cancelled.t.spec_accepted == first - 1 && cancelled.t.decode_rounds == 1,
           "cancel on batched callback");
 }
+// Zero snapshot slots isolate the live state left by the lookahead graph.
+void PipelineStops(EngineHandle* e, const std::vector<int32_t>& prompt, const Result& reference) {
+  const auto first = reference.batches.at(1);
+  Require(first > 1, "fixture needs a multi-token first block");
+  for (size_t index : {size_t{1}, first}) {
+    RequestParams stop{.max_tokens = uint32_t(reference.ids.size()),
+                       .stop_token_ids = &reference.ids[index],
+                       .n_stop_token_ids = 1,
+                       .ignore_eos = 1};
+    auto r = Run(e, prompt, stop);
+    Success(r);
+    Require(r.stop_reason == ENGINE_STOP_STOP_TOKEN &&
+                std::ranges::equal(r.ids, std::span(reference.ids).first(index)),
+            "lookahead stop boundary");
+    auto tail = prompt;
+    tail.insert(tail.end(), r.ids.begin(), r.ids.end());
+    const size_t expected_prefix = index == first ? tail.size() : 0;
+    tail.push_back(91);
+    RequestParams more{.max_tokens = 12, .ignore_eos = 1};
+    auto continuation = Run(e, tail, more);
+    Success(continuation);
+    // Reproduce the same decode history with a synchronous graph. Cold
+    // prefill of all rows can use a different reduction order.
+    std::array<int32_t, 17> sync_stops;
+    sync_stops.fill(-1);
+    sync_stops.back() = reference.ids[index];
+    stop.stop_token_ids = sync_stops.data();
+    stop.n_stop_token_ids = sync_stops.size();
+    if (expected_prefix) Success(Run(e, prompt, stop));
+    auto replay = Run(e, tail, more);
+    Success(replay);
+    Require(continuation.t.cached_prefix_tokens == expected_prefix &&
+                replay.t.cached_prefix_tokens == expected_prefix &&
+                continuation.ids == replay.ids && continuation.batches == replay.batches,
+            "lookahead stop changed live continuation");
+  }
+}
 void PrefixTests(const std::filesystem::path& model_dir, const std::filesystem::path& draft_dir,
                  const std::vector<int32_t>& math, const std::vector<int32_t>& gold) {
   using Tokens = std::vector<int32_t>;
@@ -793,9 +830,10 @@ void ModelTests(const std::filesystem::path& model_dir, const std::filesystem::p
     for (unsigned pass = 0; pass < 2; ++pass) {
       for (unsigned i = 0; i < modes.size(); ++i) {
         auto r = Run(spec.get(), prompt, modes[i], 1 + eager[i].batches.at(1));
+        expected_launches += 2;  // The callback cancels while the next graph is in flight.
         Require(r.status == ENGINE_ERR_CANCELLED && r.t.decode_rounds == 1 &&
                     Counter(spec.get(), "graph_captures") == (pass ? 3 : i + 1) &&
-                    Counter(spec.get(), "graph_launches") == ++expected_launches,
+                    Counter(spec.get(), "graph_launches") == expected_launches,
                 "merged graph capture or launch count");
       }
       auto edge = Run(spec.get(), tail, greedy, 1 + tail_batch);
@@ -824,6 +862,7 @@ void ModelTests(const std::filesystem::path& model_dir, const std::filesystem::p
                 r.ids == ar_runs.front().second.ids &&
                 Counter(spec.get(), "spec_verify_len") == width,
             "configured verify width short_math AR parity");
+    if (width == 8) PipelineStops(spec.get(), prompt, r);
     const auto hist = std::span(r.t.spec_accept_hist);
     uint32_t accepted = 0;
     for (unsigned k = 0; k < hist.size(); ++k) {

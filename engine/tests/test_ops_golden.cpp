@@ -27,6 +27,7 @@
 #include "ops/norm_ops.h"
 #include "ops/sconv_ops.h"
 #include "ops/small_bf16_ops.h"
+#include "ops/spec_rollback.h"
 
 namespace {
 using namespace flint;
@@ -399,10 +400,9 @@ void Golden(const char* dir, const char* file, const Gemm& g) {
       auto x = f.host<uint16_t>(p + "x");
       for (int row = 0; row < t; ++row)
         for (int c = 0; c < 1024; ++c) {
-          auto h = history.data() + 3 * c;
-          h[0] = h[1];
-          h[1] = h[2];
-          h[2] = BFloat(x[row * 1024 + c]);
+          history[c] = history[1024 + c];
+          history[1024 + c] = history[2048 + c];
+          history[2048 + c] = BFloat(x[row * 1024 + c]);
         }
       Require(state.read() == history, p + "state update");
 
@@ -554,6 +554,24 @@ void SyntheticNorm() {
                                  nullptr));
   Require(fabsf(z.read()[1] - 4 / sqrtf(12.5f + 1e-6f)) < 1e-6, "unweighted RMS");
 }
+void ConvTraceCommitTest() {
+  constexpr int planes = 3, tokens = 8;
+  for (int channels : {257, 1024}) {
+    std::vector<float> samples(planes * (3 + tokens) * channels);
+    std::iota(samples.begin(), samples.end(), 0.f);
+    Buffer<float> trace(samples), state(planes * 3 * channels);
+    for (int accepted = 0; accepted <= tokens; ++accepted) {
+      Check(flint_sconv_commit_trace(trace.get(), state.get(), planes, channels, tokens, accepted,
+                                     nullptr));
+      auto actual = state.read();
+      for (int p = 0; p < planes; ++p) {
+        auto first = samples.begin() + (p * (3 + tokens) + accepted) * channels;
+        Require(std::equal(first, first + 3 * channels, actual.begin() + p * 3 * channels),
+                "conv trace commit");
+      }
+    }
+  }
+}
 void SyntheticConv() {
   for (bool dynamic : {false, true}) {
     int c = dynamic ? 1024 : 2304;
@@ -583,7 +601,7 @@ void SyntheticConv() {
       auto history = state.read();
       for (int i = 0; i < c; ++i)
         for (int j = 0; j < 3; ++j)
-          Require(history[3 * i + j] == x[(pos - 3 + j) * c + i], "conv history");
+          Require(history[j * c + i] == x[(pos - 3 + j) * c + i], "conv history");
     }
     auto y = out.read();
     for (int t = 0; t < 6; ++t)
@@ -1296,6 +1314,7 @@ void Synthetic(const Gemm& g) {
   SyntheticExl();
   SyntheticNorm();
   SyntheticConv();
+  ConvTraceCommitTest();
   SyntheticAttention();
   VerifySlidingWindow();
   SyntheticGrouping();

@@ -6,6 +6,7 @@
 #include "common/cuda_check.h"
 #include "loader/kv_layout.h"
 #include "loader/scratch_workspace.h"
+#include "model/dual_stream.h"
 #include "ops/attention_ops.h"
 #include "ops/exl3_dense_ops.h"
 #include "ops/exl3_moe_ops.h"
@@ -94,9 +95,9 @@ void DenseScratch(DenseMmaParams& p, ScratchWorkspace ws, int matrices, int k, i
   p.partials = ws.Take<float>(size_t(p.rows) * flint_dense_mma_splits(p.rows, k) * n);
 }
 
-// AttentionChunk's nine BF16 buffers stay live across projections. EXL3 and
-// the Flash partials use the same tail, so budget their maximum, not their sum.
-size_t PrefillAttentionBytes(int rows, int splits, bool dense_mma, bool fused_full) {
+// Live activations precede a tail shared by projections and attention partials.
+size_t AttentionWorkspaceBytes(int rows, int splits, bool dense_mma, bool fused_full,
+                               bool overlap) {
   using namespace model;
   auto aligned = [](size_t bytes) { return (bytes + 255) & ~size_t(255); };
   auto bf = [&](int width) { return aligned(size_t(rows) * width * sizeof(uint16_t)); };
@@ -117,6 +118,7 @@ size_t PrefillAttentionBytes(int rows, int splits, bool dense_mma, bool fused_fu
       splits == 1
           ? 0
           : aligned(size_t(splits) * rows * kNumQHeads * FLINT_ATTENTION_PARTIAL * sizeof(float));
+  if (overlap) projections += aligned(flint_attn_rel_sink_scratch_bytes(rows));
   return live + std::max(projections, partials);
 }
 void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsView& l,
@@ -151,13 +153,24 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
                          transpose);
   };
   const bool dense_mma = !g.match_batched_reductions() && l.q_proj.trellis_segmented;
+  auto rel_sink = [&](void* scratch, cudaStream_t stream) {
+    CheckCuda(flint_attn_rel_sink_fused(
+        {b.q, l.wr_du, l.attn_sink_proj, l.rel_l2_clip_scale, l.rel_logits_proj, bias, sink, t,
+         full, b.position, chunk_offset, b.d_pos},
+        scratch, stream));
+  };
+  auto* overlap = dense_mma && small_bf16 ? b.dual : nullptr;
+  auto projection_ws = ws;
+  auto* rel_scratch =
+      overlap ? projection_ws.Take<char>(flint_attn_rel_sink_scratch_bytes(t)) : nullptr;
+  DualStream::Branch branch(overlap, s);
   if (dense_mma) {
     DenseMmaParams p{
         .matrix = {Projection(l.q_proj, b.q, q), Projection(l.k_proj, b.k, projected_k),
                    Projection(l.v_proj, b.v, projected_v), Projection(l.o_gate_proj, b.q, gate)},
         .output_trellis = l.o_proj.trellis,
         .rows = t};
-    DenseScratch(p, ws, 4, model::kHiddenSize, kCombinedWidth);
+    DenseScratch(p, projection_ws, 4, model::kHiddenSize, kCombinedWidth);
     CheckCuda(flint_dense_qkvg(p, s));
   } else {
     RunExl3Linear(g, ws.rest, l.q_proj, b.q, q, t);
@@ -189,7 +202,7 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
                     b.kv_trace ? b.kv_trace + j * model::kKvDim * (3 + t) : nullptr};
     }
     if (full && small_bf16) {
-      auto kv_ws = ws;
+      auto kv_ws = projection_ws;
       int splits = flint_kv_weight_splits(t);
       auto parts = kv_ws.Take<float>(2 * splits * t * model::kDynConvProjDim);
       CheckCuda(flint_kv_weight_proj_fused(
@@ -230,10 +243,8 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
   }
   if (small_bf16) {
     auto rel_ws = ws;
-    CheckCuda(flint_attn_rel_sink_fused(
-        {b.q, l.wr_du, l.attn_sink_proj, l.rel_l2_clip_scale, l.rel_logits_proj, bias, sink, t,
-         full, b.position, chunk_offset, b.d_pos},
-        rel_ws.Take<char>(flint_attn_rel_sink_scratch_bytes(t)), s));
+    rel_sink(overlap ? rel_scratch : rel_ws.Take<char>(flint_attn_rel_sink_scratch_bytes(t)),
+             overlap ? overlap->aux() : s);
   } else {
     project(b.q, l.wr_du, rel, t, model::kRelProjDim, model::kHiddenSize, true);
     CheckCuda(flint_rel_norm_clip(
@@ -247,6 +258,7 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
                  FLINT_BF16, FLINT_BF16, false);
     project(b.q, l.attn_sink_proj, sink, t, model::kNumQHeads, model::kHiddenSize, true);
   }
+  branch.Join();
   int splits = AttentionSplits(cache, full, t, b.d_pos ? -1 : b.position);
   // Partials are dead before the output projections reuse this workspace.
   ScratchWorkspace attention_ws(ws.rest);
@@ -292,21 +304,23 @@ void Attention(const Gemm& g, ScratchArenaView scratch, const LayerWeightsView& 
     throw std::invalid_argument("invalid attention batch or visit");
   // Match the verify GEMM shapes and attention reduction throughout diagnostic prefill.
   const int chunk_limit = g.match_batched_reductions() ? 8 : 256;
+  const bool fast = !g.match_batched_reductions();
+  const bool dense_mma = fast && l.q_proj.trellis_segmented;
+  const bool small_bf16 = fast && t <= 16;
   for (int row = 0; row < t;) {
     int count = std::min(chunk_limit, t - row);
     while (count > 8 &&
-           PrefillAttentionBytes(
+           AttentionWorkspaceBytes(
                count, AttentionSplits(cache, full, count, b.d_pos ? -1 : b.position + row),
-               !g.match_batched_reductions() && l.q_proj.trellis_segmented,
-               !g.match_batched_reductions() && full) > scratch.bytes)
+               dense_mma, fast && full, b.dual && dense_mma && small_bf16) > scratch.bytes)
       count = (count - 1) / 8 * 8;
     size_t offset = size_t(row) * model::kHiddenSize;
     AttentionChunk(
         g, scratch, l, cache,
         {static_cast<const uint16_t*>(b.q) + offset, static_cast<const uint16_t*>(b.k) + offset,
          static_cast<const uint16_t*>(b.v) + offset, static_cast<uint16_t*>(b.y) + offset, count,
-         b.position + row, b.visit, b.d_pos, b.kv_trace},
-        full, row, !g.match_batched_reductions() && t <= 16);
+         b.position + row, b.visit, b.d_pos, b.kv_trace, b.dual},
+        full, row, small_bf16);
     row += count;
   }
 }

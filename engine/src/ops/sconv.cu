@@ -22,18 +22,18 @@ template <bool Trace>
 __global__ void Conv(ConvParams p, bool dynamic) {
   int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= p.channels) return;
-  float* history = p.state + 3 * c;
-  float a = history[0], b = history[1], d = history[2];
-  float* trace = Trace ? p.trace + c * (3 + p.tokens) : nullptr;
+  float* history = p.state + c;
+  float a = history[0], b = history[p.channels], d = history[2 * p.channels];
+  float* trace = Trace ? p.trace + c : nullptr;
   if constexpr (Trace) {
     trace[0] = a;
-    trace[1] = b;
-    trace[2] = d;
+    trace[p.channels] = b;
+    trace[2 * p.channels] = d;
   }
   for (int t = 0; t < p.tokens; ++t) {
     int i = t * p.channels + c;
     float x = Read(p.x, i, p.input);
-    if constexpr (Trace) trace[3 + t] = x;
+    if constexpr (Trace) trace[(3 + t) * p.channels] = x;
     float window[4] = {a, b, d, x}, sum = 0;
     for (int j = 0; j < 4; ++j) {
       int lag = dynamic ? j : 3 - j;
@@ -51,8 +51,8 @@ __global__ void Conv(ConvParams p, bool dynamic) {
   // until the caller selects a prefix of this trace.
   if constexpr (Trace) return;
   history[0] = a;
-  history[1] = b;
-  history[2] = d;
+  history[p.channels] = b;
+  history[2 * p.channels] = d;
 }
 int Launch(ConvParams p, void* s, bool dynamic) {
   auto stream = static_cast<cudaStream_t>(s);
@@ -76,47 +76,57 @@ struct alignas(8) B4 {
   B x[4];
 };
 constexpr int kTimeTile = 8;
+constexpr int kSublayerTimeTile = 4;
 
-// Each time tile has immutable inputs. Only tile zero reads or commits the
-// persistent history. Later tiles take their three preceding samples from x.
+// A row reads its three preceding samples from persistent state and/or the immutable input.
+template <typename V>
 struct History {
-  float a, b, d;
-  __device__ void Advance(float x) {
+  V a, b, d;
+  __device__ void Advance(V x) {
     a = b;
     b = d;
     d = x;
   }
 };
-__device__ History StartHistory(const ConvParams& p, int c, int first) {
-  const B* x = static_cast<const B*>(p.x) + c;
-  if (first == 2) return {p.state[3 * c + 2], float(x[0]), float(x[p.channels])};
-  if (first)
-    return {float(x[(first - 3) * p.channels]), float(x[(first - 2) * p.channels]),
-            float(x[(first - 1) * p.channels])};
-  float* state = p.state + 3 * c;
-  if (p.trace) {
-    float* dst = p.trace + c * (3 + p.tokens);
-    for (int j = 0; j < 3; ++j) dst[j] = state[j];
-  }
-  return {state[0], state[1], state[2]};
+__device__ float Expand(B x) { return float(x); }
+__device__ float4 Expand(B4 x) {
+  return make_float4(float(x.x[0]), float(x.x[1]), float(x.x[2]), float(x.x[3]));
 }
-__device__ void FinishHistory(const ConvParams& p, int c, int first, History h, int local_rows) {
-  if (first || p.trace) return;
-  if (p.tokens > local_rows) {
-    const B* x = static_cast<const B*>(p.x) + (p.tokens - 3) * p.channels + c;
-    h = {float(x[0]), float(x[p.channels]), float(x[2 * p.channels])};
+
+// c and stride count packs (one channel in the sublayer, four in QKV).
+template <typename V, typename Input>
+__device__ History<V> StartHistory(const Input* x, const V* state, V* trace, int stride, int c,
+                                   int first) {
+  if (first == 1) return {state[stride + c], state[2 * stride + c], Expand(x[c])};
+  if (first == 2) return {state[2 * stride + c], Expand(x[c]), Expand(x[stride + c])};
+  if (first) {
+    x += (first - 3) * stride;
+    return {Expand(x[c]), Expand(x[stride + c]), Expand(x[2 * stride + c])};
   }
-  float* state = p.state + 3 * c;
-  state[0] = h.a;
-  state[1] = h.b;
-  state[2] = h.d;
+  History<V> h{state[c], state[stride + c], state[2 * stride + c]};
+  if (trace) {
+    trace[c] = h.a;
+    trace[stride + c] = h.b;
+    trace[2 * stride + c] = h.d;
+  }
+  return h;
 }
-__device__ B Convolve(History& h, float x, const float (&w)[4], bool dynamic) {
+template <typename V, typename Input>
+__device__ void FinishHistory(const Input* x, V* state, int stride, int c, int tokens,
+                              int local_rows, History<V> h) {
+  if (tokens > local_rows) {
+    x += (tokens - 3) * stride;
+    h = {Expand(x[c]), Expand(x[stride + c]), Expand(x[2 * stride + c])};
+  }
+  state[c] = h.a;
+  state[stride + c] = h.b;
+  state[2 * stride + c] = h.d;
+}
+__device__ B Convolve(History<float> h, float x, const float (&w)[4], bool dynamic) {
   float window[] = {h.a, h.b, h.d, x};
   float sum = 0;
 #pragma unroll
   for (int j = 0; j < 4; ++j) sum = __fadd_rn(sum, __fmul_rn(w[j], window[dynamic ? 3 - j : j]));
-  h.Advance(x);
   return __float2bfloat16_rn((sum + x) * (dynamic ? 1.f / 3.f : 1.f / 2.2360679775f));
 }
 __device__ float SumSquares(const float (&x)[4]) {
@@ -165,11 +175,16 @@ __global__ void FusedQkvPrep(FusedQkvPrepParams p) {
       first = (blockIdx.x / 16) * kTimeTile + 2 * (threadIdx.x / 32);
   const auto& conv = p.kv[kv];
   int c = head * 128 + 4 * lane;
-  History h[4];
+  constexpr int stride = 1024 / 4;
+  int pack = c / 4;
+  auto* input = static_cast<const B4*>(conv.x);
+  auto* state = reinterpret_cast<float4*>(conv.state);
+  auto* trace = reinterpret_cast<float4*>(conv.trace);
+  History<float4> h{};
+  if (first < tokens) h = StartHistory(input, state, trace, stride, pack, first);
   float weight[4][4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    if (first < tokens) h[j] = StartHistory(conv, c + j, first);
 #pragma unroll
     for (int tap = 0; tap < 4; ++tap)
       weight[j][tap] = float(
@@ -178,8 +193,13 @@ __global__ void FusedQkvPrep(FusedQkvPrepParams p) {
   __syncthreads();  // The second warp reads state before the first warp can commit it.
   if (first >= tokens) return;
   for (int t = first; t < min(first + 2, tokens); ++t) {
-    int idx = t * 256 + c / 4;
-    B4 a = static_cast<const B4*>(conv.x)[idx];
+    int idx = t * stride + pack;
+    B4 a = input[idx];
+    float4 raw = Expand(a);
+    if (trace) trace[(3 + t) * stride + pack] = raw;
+    History<float> histories[] = {
+        {h.a.x, h.b.x, h.d.x}, {h.a.y, h.b.y, h.d.y}, {h.a.z, h.b.z, h.d.z}, {h.a.w, h.b.w, h.d.w}};
+    h.Advance(raw);
     float delta[4] = {};
     if (p.full) {
 #pragma unroll
@@ -188,13 +208,11 @@ __global__ void FusedQkvPrep(FusedQkvPrepParams p) {
     float x[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      float raw = float(a.x[j]);
-      if (conv.trace) conv.trace[(c + j) * (3 + tokens) + 3 + t] = raw;
       float w[4];
 #pragma unroll
       for (int tap = 0; tap < 4; ++tap)
         w[tap] = p.full ? weight[j][tap] + delta[tap] : weight[j][tap];
-      x[j] = float(Convolve(h[j], raw, w, p.full));
+      x[j] = float(Convolve(histories[j], float(a.x[j]), w, p.full));
     }
     float ss = SumSquares(x);
     float scale = kv ? rsqrtf(__fadd_rn(ss * (1.f / 128.f), 1e-6f)) : ClipScale(ss);
@@ -202,22 +220,24 @@ __global__ void FusedQkvPrep(FusedQkvPrepParams p) {
     for (int j = 0; j < 4; ++j) a.x[j] = __float2bfloat16_rn(x[j] * scale);
     static_cast<B4*>(conv.y)[idx] = a;
   }
-#pragma unroll
-  for (int j = 0; j < 4; ++j) FinishHistory(conv, c + j, first, h[j], 2);
+  if (!first && !trace) FinishHistory(input, state, stride, pack, tokens, 2, h);
 }
-__global__ void FusedSublayerSconv(FusedSublayerSconvParams p) {
+__global__ void FusedSublayerSconv(FusedSublayerSconvParams p, int rows) {
   const auto& conv = p.conv;
-  int c = blockIdx.x * blockDim.x + threadIdx.x, first = blockIdx.y * kTimeTile;
+  int c = blockIdx.x * blockDim.x + threadIdx.x, first = blockIdx.y * rows;
   if (c >= conv.channels) return;
-  History h = StartHistory(conv, c, first);
+  auto* input = static_cast<const B*>(conv.x);
+  auto h = StartHistory(input, conv.state, conv.trace, conv.channels, c, first);
+  B4 taps = static_cast<const B4*>(conv.weight)[c];
   float w[4];
 #pragma unroll
-  for (int j = 0; j < 4; ++j) w[j] = float(static_cast<const B*>(conv.weight)[4 * c + j]);
-  for (int t = first; t < min(first + kTimeTile, conv.tokens); ++t) {
+  for (int j = 0; j < 4; ++j) w[j] = float(taps.x[j]);
+  for (int t = first; t < min(first + rows, conv.tokens); ++t) {
     int i = t * conv.channels + c;
-    float x = float(static_cast<const B*>(conv.x)[i]);
-    if (conv.trace) conv.trace[c * (3 + conv.tokens) + 3 + t] = x;
+    float x = float(input[i]);
+    if (conv.trace) conv.trace[(3 + t) * conv.channels + c] = x;
     float y = float(Convolve(h, x, w, false));
+    h.Advance(x);
     auto* hidden = static_cast<B*>(p.hidden);
     if (p.mlp)
       hidden[i] = __float2bfloat16_rn(p.partial[i] + y);
@@ -227,7 +247,8 @@ __global__ void FusedSublayerSconv(FusedSublayerSconvParams p) {
     } else
       p.partial[i] = y + float(hidden[i]);
   }
-  FinishHistory(conv, c, first, h, kTimeTile);
+  if (!first && !conv.trace)
+    FinishHistory(input, conv.state, conv.channels, c, conv.tokens, rows, h);
 }
 }  // namespace
 int flint_fused_qkv_prep(FusedQkvPrepParams p, void* s) {
@@ -243,7 +264,9 @@ int flint_fused_qkv_prep(FusedQkvPrepParams p, void* s) {
   return cudaGetLastError();
 }
 int flint_fused_sublayer_sconv(FusedSublayerSconvParams p, void* s) {
-  dim3 grid((p.conv.channels + 31) / 32, (p.conv.tokens + kTimeTile - 1) / kTimeTile);
-  FusedSublayerSconv<<<grid, 32, 0, static_cast<cudaStream_t>(s)>>>(p);
+  // Trace mode leaves state immutable, so each token can process its window independently.
+  int rows = p.conv.trace ? 1 : kSublayerTimeTile;
+  dim3 grid((p.conv.channels + 31) / 32, (p.conv.tokens + rows - 1) / rows);
+  FusedSublayerSconv<<<grid, 32, 0, static_cast<cudaStream_t>(s)>>>(p, rows);
   return cudaGetLastError();
 }

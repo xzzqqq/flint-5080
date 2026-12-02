@@ -12,6 +12,7 @@ void RunParityRowMatmul(const Gemm&, ScratchArenaView, const void* a, const void
 
 void RunExl3Linear(const Gemm&, ScratchArenaView, const Exl3MatrixView&, const void* x, void* y,
                    int rows, FlintType input = FLINT_BF16, FlintType output = FLINT_BF16);
+class DualStream;
 struct AttentionBatch {
   const void *q, *k, *v;
   void* y;
@@ -19,6 +20,7 @@ struct AttentionBatch {
   VisitPlanEntry visit;
   const int32_t* d_pos{};
   float* kv_trace{};
+  DualStream* dual{};
 };
 void RunSlidingAttention(const Gemm&, ScratchArenaView, const LayerWeightsView&,
                          const KvStateArenaView&, AttentionBatch);

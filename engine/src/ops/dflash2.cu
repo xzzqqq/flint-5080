@@ -76,8 +76,11 @@ int flint_dflash2_kv_write(DraftKv cache, const void* k, const void* v, int rows
 int flint_dflash2_block_attention(DraftKv cache, const void* q, void* out, float* scores,
                                   size_t workspace_bytes, int ctx, void* stream,
                                   const int32_t* d_ctx) {
-  int splits = flint_attention_splits(cache.capacity);
-  size_t bytes = size_t(splits) * 8 * 32 * FLINT_ATTENTION_PARTIAL * sizeof(float);
+  constexpr size_t split_bytes = 8 * 32 * FLINT_ATTENTION_PARTIAL * sizeof(float);
+  // The full drafter window uses 256 two-warp CTAs. Retain support for
+  // callers with only the original split workspace.
+  int splits = workspace_bytes >= 32 * split_bytes ? 32 : flint_attention_splits(cache.capacity);
+  size_t bytes = splits * split_bytes;
   if (d_ctx && (!scores || bytes > workspace_bytes)) return cudaErrorInvalidValue;
   if (!scores || bytes > workspace_bytes) splits = 1;
   AttentionParams p{q, cache.k, cache.v, nullptr, nullptr, out, scores, 8, ctx, cache.capacity};

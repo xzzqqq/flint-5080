@@ -15,6 +15,7 @@
 #include "loader/scratch_workspace.h"
 #include "model/dflash2_forward.h"
 #include "model/inkling2_forward.h"
+#include "ops/spec_verify_ops.h"
 #include "runtime/sampler.h"
 
 namespace {
@@ -97,6 +98,69 @@ void AttentionWindow() {
     }
   }
 }
+// Compare the small-batch path with a nine-row cuBLAS prefill, then run a
+// single captured store with changing device parameters across a small ring.
+void StoreWindow(const ModelWeightsView& weights, KvStateArenaView kv, ScratchArenaView scratch,
+                 const uint16_t* taps, cudaStream_t stream) {
+  constexpr int capacity = 11, width = 1024, planes = 10, size = planes * capacity * width;
+  auto storage = ScratchArena::Allocate(size * sizeof(uint16_t) + 1024);
+  ScratchWorkspace ws(storage.view());
+  auto cache = ws.Take<uint16_t>(size);
+  auto params = ws.Take<int32_t>(2);
+  kv.draft_swa_window = capacity;
+  kv.draft_swa_kv = cache;
+  DFlash2Runner runner(weights, kv, scratch, stream);
+  auto clear = [&] { CheckCuda(cudaMemsetAsync(cache, 0, size * sizeof(uint16_t), stream)); };
+  auto snapshot = [&] {
+    CheckCuda(cudaStreamSynchronize(stream));
+    return Read<uint16_t>(cache, size);
+  };
+  clear();
+  runner.StoreContextKv(taps, 9, 7);
+  auto prefill = snapshot();
+  clear();
+  runner.StoreContextKv(taps, 8, 7);
+  auto full = snapshot();
+  // Exclude the ninth row, present only in the prefill reference.
+  for (int plane = 0; plane < planes; ++plane) {
+    int start = (plane * capacity + (7 + 8) % capacity) * width;
+    std::fill_n(prefill.begin() + start, width, 0);
+  }
+  Require(Compare(full, prefill, "store K/V vs cuBLAS prefill"), "short-store projection error");
+  for (int n = 1; n <= 8; ++n) {
+    clear();
+    runner.StoreContextKv(taps, n, 7);
+    auto actual = snapshot();
+    for (int i = 0; i < size; ++i) {
+      int row = (i / width % capacity + capacity - 7) % capacity;
+      Require(actual[i] == (row < n ? full[i] : 0), "short-store host count or ring slot");
+    }
+  }
+  cudaGraph_t graph{};
+  cudaGraphExec_t exec{};
+  CheckCuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+  runner.StoreContextKv(taps, 8, 0, params, params + 1);
+  CheckCuda(cudaStreamEndCapture(stream, &graph));
+  CheckCuda(cudaGraphInstantiate(&exec, graph, 0));
+  CheckCuda(cudaGraphDestroy(graph));
+  for (auto [pos, count] : {std::pair{10, 3}, std::pair{7, 0}, std::pair{8, 8}}) {
+    clear();
+    runner.StoreContextKv(taps, 8, pos);
+    auto expected = snapshot();
+    std::array<int32_t, 2> settings{pos, count};
+    CheckCuda(
+        cudaMemcpyAsync(params, settings.data(), sizeof(settings), cudaMemcpyHostToDevice, stream));
+    CheckCuda(cudaMemsetAsync(cache, 0x5a, size * sizeof(uint16_t), stream));
+    CheckCuda(cudaGraphLaunch(exec, stream));
+    auto actual = snapshot();
+    for (int i = 0; i < size; ++i) {
+      int row = (i / width % capacity + capacity - pos) % capacity;
+      Require(actual[i] == (row < count ? expected[i] : 0x5a5a),
+              "captured store mask or ring slot");
+    }
+  }
+  CheckCuda(cudaGraphExecDestroy(exec));
+}
 bool Case(const std::filesystem::path& model, const std::filesystem::path& draft_dir,
           const std::filesystem::path& dir, bool warmup) {
   auto file = SafetensorsFile::Open(dir / "dflash2_golden.safetensors");
@@ -162,6 +226,10 @@ bool Case(const std::filesystem::path& model, const std::filesystem::path& draft
   // Isolate draft module errors from target prefill parity (48-visit looped MoE taps).
   auto isolated = ws.Take<uint16_t>(fixture.size());
   upload(isolated, fixture.data(), fixture.size() * 2);
+  if (!warmup) {
+    Require(n >= 9, "short-store fixture needs nine tap rows");
+    StoreWindow(weights.view(), kv.view(), draft_ws, isolated, target.stream());
+  }
   draft.StoreContextKv(isolated, n, 0);
   CheckCuda(cudaDeviceSynchronize());
   for (int i = 0; i < 5; ++i) {
@@ -334,6 +402,19 @@ bool Case(const std::filesystem::path& model, const std::filesystem::path& draft
     auto seed = [&]() {
       CheckCuda(cudaMemsetAsync(v.arena_base, 0x39, v.arena_bytes, target.stream()));
     };
+    // Replay one captured commit/store tail with controlled verifier outputs.
+    // Poison accepted_draft on error so a kernel ignoring error_code is visible.
+    auto params = ws.Take<int32_t>(3);
+    auto stream = target.stream();
+    cudaGraph_t graph{};
+    cudaGraphExec_t exec{};
+    CheckCuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    target.EnqueueCommitDevice(8, params, params + 1, params + 2);
+    draft.EnqueueStoreContextDevice(taps, 8, params, params + 1, params + 2);
+    CheckCuda(cudaStreamEndCapture(stream, &graph));
+    CheckCuda(cudaGraphInstantiate(&exec, graph, 0));
+    CheckCuda(cudaGraphDestroy(graph));
+    const size_t draft_bytes = ComputeKvArenaSizes(weights.view().config, true).draft_swa;
     for (unsigned keep : {0u, 3u, 8u}) {
       seed();
       if (keep) {
@@ -346,6 +427,30 @@ bool Case(const std::filesystem::path& model, const std::filesystem::path& draft
       target.RunVerify(spec);
       target.CommitVerify(spec.pos_offset, 8, keep);
       Require(snapshot() == expected, "wrapped SWA or SConv commit " + std::to_string(keep));
+      for (bool error : {false, true}) {
+        if (error && keep != 0) continue;
+        unsigned graph_keep = error ? 0 : std::max(5u, keep);
+        std::array<int32_t, 3> packet{int(spec.pos_offset), error ? 7 : int(graph_keep) - 1,
+                                      error ? SPEC_VERIFY_INVALID_CANDIDATE : SPEC_VERIFY_OK};
+        seed();
+        target.RunVerify(spec);
+        // The standalone small-M store is the oracle for every ring byte,
+        // including the unmodified slots outside the accepted prefix.
+        if (graph_keep) draft.StoreContextKv(taps, graph_keep, spec.pos_offset);
+        CheckCuda(cudaStreamSynchronize(stream));
+        auto expected_draft = Read<std::byte>(v.draft_swa_kv, draft_bytes);
+        CheckCuda(cudaMemsetAsync(v.draft_swa_kv, 0x39, draft_bytes, stream));
+        upload(params, packet.data(), sizeof(packet));
+        CheckCuda(cudaGraphLaunch(exec, stream));
+        target.MarkInGraphCommitted(spec.pos_offset, 8, graph_keep);
+        draft.MarkInGraphStored(taps, spec.pos_offset, graph_keep);
+        Require(target.CommitVerify(spec.pos_offset, 8, keep) == (keep < graph_keep),
+                "unexpected host truncation work");
+        Require(!draft.StoreContextKv(taps, keep, spec.pos_offset), "duplicate context store");
+        Require(snapshot() == expected, "device commit or host truncation changed target prefix");
+        Require(Read<std::byte>(v.draft_swa_kv, draft_bytes) == expected_draft,
+                "device store changed masked draft slots");
+      }
       if (keep == 3) {
         auto different = block;
         std::fill(different.begin() + keep, different.end(), 777);
@@ -357,6 +462,8 @@ bool Case(const std::filesystem::path& model, const std::filesystem::path& draft
         upload(input, block.data(), sizeof(block));
       }
     }
+    CheckCuda(cudaGraphExecDestroy(exec));
+    std::cout << "device commit/store exact for 5->0, 5->3, 8->8 and verifier error" << std::endl;
     std::cout << "wraparound SWA and SConv rollback exact for 0, 3, 8" << std::endl;
   }
   return ok;
