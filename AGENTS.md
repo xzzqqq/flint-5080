@@ -3,16 +3,20 @@
 ## Project
 
 Flint-5080 is a local inference engine for personal chat and coding agents,
-serving **Inkling 2 mini** (with DFlash 2 speculative decoding) on one
+serving **Inkling 2 Mini** (with DFlash 2 speculative decoding) on one
 **RTX 5080 16 GB** (`sm_120a`).
 
-Optimize for C1 latency with decode approaching SOL (Speed of Light), and C2
-when feasible, without artificially hard-capping concurrency.
+Optimize for decode-first C1 latency approaching SOL (Speed of Light), and C2
+when feasible without artificially hard-capping concurrency, while keeping
+**128K+ context** fully resident in 16 GB VRAM (zero CPU RAM offload).
 
 ## Guardrails and optimization freedom
 
 Keep a small set of structural boundaries intact:
 
+- Keep the engine dedicated to Inkling 2 Mini on `sm_120a`; do not introduce
+  multi-model dispatch, multi-architecture fallbacks, or multi-GPU
+  abstractions.
 - `server/` (Rust) handles HTTP, tokenization, templates, and stream parsing
   only—never scheduling, KV accounting, or model layout. Cross-language calls
   go exclusively through the Request-level C ABI (`engine/include/engine_api.h`).
@@ -20,27 +24,29 @@ Keep a small set of structural boundaries intact:
   inference hot paths, and keep `ops/*.cu` header-isolated with lean `sm_120a`
   template instantiations to preserve fast incremental `forward.so` builds.
 - Keep `tools/` (Python) out of production serving paths; expose tooling only
-  through `dev`, `forge`, `bench`, and `weights` instead of scattering ad-hoc
-  scripts.
+  through composable, `--json`-capable CLIs (`dev`, `forge`, `bench`,
+  `weights`) instead of scattering ad-hoc scripts.
 
 Inside `engine/`, operator boundaries, layer boundaries, and `forge` tooling
 are conveniences, not optimization constraints. Fusion, splitting, cross-layer
-changes, multi-stream overlap, host-side scheduling changes, and weight layout
-repacking (as standard `safetensors`) are all allowed within task scope.
+changes, multi-stream overlap, host-side scheduling changes, and offline weight
+repacking or quantization (as standard `safetensors`) are all allowed within
+task scope.
 
 ## Environment and feedback loop
 
 Edit and run CPU checks locally (`dev check --local`); build CUDA and run GPU
-workloads on remote Linux through the CLI (`dev`, `forge`, `bench`, `weights`).
+workloads on the GPU host through the CLI (`dev`, `forge`, `bench`, `weights`).
 Check `dev status` and coordinate ownership of the single 5080 via its lease
 lock before claiming the GPU.
 
 During optimization, iterate with `forge` (resident weights + `forward.so`
-hot-reload), measuring both latency/SOL and numerical error. Keep candidates
-with substantial speedups as saved alternatives (`--save`) while investigating
-numerical differences; do not discard them solely for failing bitwise
-comparison. Run full acceptance (`bench` and `dev check --gpu`) at the end of
-an optimization round on accumulated changes, not after every small edit.
+hot-reload), measuring both latency/SOL and numerical error. Evaluate kernel
+changes under full-graph, cold-cache conditions and separate round latency from
+speculative acceptance variance. Keep candidates with substantial speedups as
+saved alternatives (`--save`) while investigating numerical differences. Run
+full acceptance (`bench` and `dev check --gpu`) at the end of an optimization
+round on accumulated changes, not after every small edit.
 
 ## Numerical correctness and autonomy
 
@@ -53,7 +59,8 @@ Choose checks according to what the transformation changes:
   differences rather than rejecting the candidate. Bitwise agreement is not
   required.
 - Changes to precision, quantization, or approximate algorithms require
-  evaluating both numerical error (e.g., teacher-forced KLD) and model-quality
+  evaluating both numerical error (e.g., teacher-forced KLD, including
+  long-context continuations for KV or attention changes) and model-quality
   impact.
 
 Investigate numerical differences and validate or repair candidates
@@ -73,7 +80,7 @@ Keep documentation minimal:
 - `docs/architecture.md` — living system blueprint; update **in place** when
   module boundaries or tooling change (never stack historical patch notes).
 - `docs/model.md` — living model structure, weight layout, and 5080 SOL
-  roofline budget (maintained alongside model integration).
+  roofline budget.
 - `docs/benchmark.md` — fixed evaluation protocol, workloads, and acceptance
   gates.
 - `docs/findings/` — dated, evidence-backed archive of GPU experiments,
