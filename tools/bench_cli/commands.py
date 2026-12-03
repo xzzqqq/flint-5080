@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import shlex
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -16,8 +17,8 @@ from tools.common.output import utc_now
 from tools.common.remote import Executor
 
 from . import client
-from .stats import paired_bootstrap_ci, summarize
-from .workloads import PERF, evaluate, load_workloads, requests_for
+from .stats import paired_bootstrap_ci, summarize, summarize_pooled
+from .workloads import DEFAULT_PERF, PERF, evaluate, load_workloads, requests_for
 
 
 def sampling_overrides(args):
@@ -174,11 +175,65 @@ def dispatch_run(args, root, result):
         asyncio.run(run(args, root, result, cfg=cfg))
 
 
+def _emit_progress(index, total, suite, case_id, report):
+    if suite == "canary":
+        status = "PASS" if report["passed"] else "FAIL"
+        print(f"[{index}/{total}] {suite}/{case_id}  {status}", file=sys.stderr, flush=True)
+        return
+    summary = report["summary"]
+    parts = [f"[{index}/{total}] {suite}/{case_id}"]
+    if "prompt_tokens" in summary:
+        parts.append(f"prompt={int(round(summary['prompt_tokens']['median']))}")
+    if "decode_tokens" in summary:
+        parts.append(f"decode={int(round(summary['decode_tokens']['median']))}")
+    if "prefill_ms" in summary:
+        parts.append(f"prefill={summary['prefill_ms']['median'] / 1000:.2f}s")
+    if "server_tpot_ms" in summary:
+        parts.append(f"tpot={summary['server_tpot_ms']['median']:.2f}ms")
+    if "server_decode_tok_s" in summary:
+        parts.append(f"tok/s={summary['server_decode_tok_s']['median']:.1f}")
+    elif "client_e2e_ms" in summary:
+        parts.append(f"e2e={summary['client_e2e_ms']['median'] / 1000:.2f}s")
+    reasons = sorted(
+        {row["finish_reason"] for row in report["samples"] if row.get("finish_reason")}
+    )
+    if reasons:
+        parts.append(f"finish={','.join(reasons)}")
+    print("  ".join(parts), file=sys.stderr, flush=True)
+
+
+def _group_summary(cases_by_id, meta_key, order):
+    grouped = {}
+    for case in cases_by_id.values():
+        value = (case.get("meta") or {}).get(meta_key)
+        if value is not None:
+            grouped.setdefault(value, []).append(case)
+    if not grouped:
+        return None
+    keys = [k for k in order if k in grouped] + sorted(k for k in grouped if k not in order)
+    out = {}
+    for key in keys:
+        group_cases = grouped[key]
+        rows = [row for case in group_cases for row in case["samples"]]
+        entry = summarize(row["metrics"] for row in rows)
+        entry["cases"] = len(group_cases)
+        entry["pooled"] = summarize_pooled(rows)
+        out[key] = entry
+    return out
+
+
 async def run(args, root, result, *, cfg=None):
-    suites = (*PERF, "canary") if args.suite == "all" else (args.suite,)
+    suites = (*DEFAULT_PERF, "canary") if args.suite == "all" else (args.suite,)
     workloads = {}
     for filename, selected in [
-        (args.bench_file or root / "workloads/bench_cases.json", [s for s in suites if s in PERF]),
+        (
+            args.bench_file or root / "workloads/bench_cases.json",
+            [s for s in suites if s in DEFAULT_PERF],
+        ),
+        (
+            args.bench_file or root / "workloads/agent48_cases.json.gz",
+            [s for s in suites if s == "agent48"],
+        ),
         (
             args.canary_file or root / "workloads/canary_cases.json",
             [s for s in suites if s == "canary"],
@@ -229,6 +284,8 @@ async def run(args, root, result, *, cfg=None):
     )
     results = {}
     result.data.update(metadata=meta, cases=results, suite_summary={})
+    total_cases = sum(len(cases) for cases in workloads.values())
+    completed = 0
     async with httpx.AsyncClient(
         base_url=url,
         headers=client.auth(args.api_key),
@@ -255,10 +312,20 @@ async def run(args, root, result, *, cfg=None):
                         failed.append(case["id"])
                 else:
                     report = await performance(send, suite, case, args, overrides)
+                    if "meta" in case:
+                        report["meta"] = case["meta"]
                 results[suite][case["id"]] = report
-            result.data["suite_summary"][suite] = summarize(
-                row["metrics"] for case in results[suite].values() for row in case["samples"]
-            )
+                completed += 1
+                _emit_progress(completed, total_cases, suite, case["id"], report)
+            all_rows = [row for case in results[suite].values() for row in case["samples"]]
+            suite_stat = summarize(row["metrics"] for row in all_rows)
+            if suite in PERF:
+                suite_stat["pooled"] = summarize_pooled(all_rows)
+                if by_q := _group_summary(results[suite], "quartile", ("Q1", "Q2", "Q3", "Q4")):
+                    suite_stat["by_quartile"] = by_q
+                if by_s := _group_summary(results[suite], "stage", ("explore", "edit", "debug")):
+                    suite_stat["by_stage"] = by_s
+            result.data["suite_summary"][suite] = suite_stat
             if suite == "canary":
                 meta["canary_passed"] = not failed
                 if failed:
@@ -397,6 +464,26 @@ def show_median(summary, key):
     return f"{value:.2f}" if value is not None else "-"
 
 
+def show_num(value, fmt=".2f"):
+    return format(value, fmt) if value is not None else "-"
+
+
+def _format_pooled_group(label, cases_count, pooled):
+    prefill_s = pooled["prefill_ms"] / 1000 if "prefill_ms" in pooled else None
+    decode_s = pooled["decode_ms"] / 1000 if "decode_ms" in pooled else None
+    return (
+        f"{label:10} {cases_count:5d} "
+        f"{show_num(pooled.get('prompt_tokens'), 'd'):>9} "
+        f"{show_num(pooled.get('decode_tokens'), 'd'):>8} "
+        f"{show_num(prefill_s):>9} "
+        f"{show_num(decode_s):>8} "
+        f"{show_num(pooled.get('server_tpot_ms')):>8} "
+        f"{show_num(pooled.get('server_decode_tok_s')):>8} "
+        f"{show_num(pooled.get('tokens_per_round')):>8} "
+        f"{show_num(pooled.get('spec_accepted_per_round')):>7}"
+    )
+
+
 def human_format(result):
     lines = []
     if result.command == "bench compare":
@@ -425,20 +512,47 @@ def human_format(result):
             "tokens_per_round",
             "spec_accepted_per_round",
         )
-        lines.append(
-            "suite   case                     prefill ms   TTFT ms    E2E ms   TPOT ms  "
-            "    tok/s    cached   tok/rnd       acc"
+        all_cases = result.data.get("cases", {})
+        name_w = max(
+            24,
+            max((len(name) for cases in all_cases.values() for name in cases), default=24),
         )
-        for suite, cases in result.data.get("cases", {}).items():
+        lines.append(
+            f"{'suite':7} {'case':{name_w}} "
+            "prefill ms   TTFT ms    E2E ms   TPOT ms      tok/s    cached   tok/rnd       acc"
+        )
+        for suite, cases in all_cases.items():
             for name, case in cases.items():
                 fields = " ".join(f"{show_median(case['summary'], k):>9}" for k in columns)
-                lines.append(f"{suite:7} {name:24} {fields}")
+                lines.append(f"{suite:7} {name:{name_w}} {fields}")
                 if "passed" in case:
                     lines.append(
                         "        PASS"
                         if case["passed"]
                         else "        FAIL " + ", ".join(case["failures"])
                     )
+        summaries = result.data.get("suite_summary", {})
+        for suite, summary in summaries.items():
+            pooled = summary.get("pooled")
+            if not pooled:
+                continue
+            lines.append("")
+            finish = ", ".join(f"{k}={v}" for k, v in pooled.get("finish_reasons", {}).items())
+            lines.append(
+                f"summary {suite} (n={pooled['requests']}, "
+                f"median TPOT={show_median(summary, 'server_tpot_ms')} ms, "
+                f"median tok/s={show_median(summary, 'server_decode_tok_s')}"
+                + (f", finish: {finish}" if finish else "")
+                + ")"
+            )
+            lines.append(
+                f"{'group':10} {'cases':>5} {'prompt':>9} {'decode':>8} {'prefill s':>9} "
+                f"{'decode s':>8} {'TPOT ms':>8} {'tok/s':>8} {'tok/rnd':>8} {'acc':>7}"
+            )
+            lines.append(_format_pooled_group("pooled", len(all_cases.get(suite, {})), pooled))
+            for key in ("by_quartile", "by_stage"):
+                for group, entry in summary.get(key, {}).items():
+                    lines.append(_format_pooled_group(group, entry["cases"], entry["pooled"]))
     if result.error:
         lines.append(result.error)
     return "\n".join(lines)

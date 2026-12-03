@@ -1,10 +1,12 @@
 """Fixed workload format, session isolation, and deterministic canary assertions."""
 
+import gzip
 import json
 import re
 from copy import deepcopy
 
-PERF = ("short", "agent")
+DEFAULT_PERF = ("short", "agent")
+PERF = ("short", "agent", "agent48")
 OPTIONS = {"temperature", "max_tokens", "tools", "reasoning_effort", "stop"}
 
 
@@ -67,8 +69,32 @@ def validate_checks(checks):
             raise ValueError(f"unknown canary check {key}")
 
 
+def validate_meta(meta):
+    require(isinstance(meta, dict), "meta must be an object")
+    unknown = meta.keys() - {"quartile", "stage", "pilot", "nominal_input_tokens"}
+    require(not unknown, f"unknown meta fields: {sorted(unknown)}")
+    if "quartile" in meta:
+        require(meta["quartile"] in ("Q1", "Q2", "Q3", "Q4"), "invalid meta.quartile")
+    if "stage" in meta:
+        require(meta["stage"] in ("explore", "edit", "debug"), "invalid meta.stage")
+    if "pilot" in meta:
+        require(type(meta["pilot"]) is bool, "invalid meta.pilot")
+    if "nominal_input_tokens" in meta:
+        require(
+            type(meta["nominal_input_tokens"]) is int and meta["nominal_input_tokens"] > 0,
+            "invalid meta.nominal_input_tokens",
+        )
+
+
+def _read_json(path):
+    if path.suffix == ".gz":
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            return json.load(fh)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def load_workloads(path, suites):
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = _read_json(path)
     require(isinstance(data, dict), f"{path}: expected suite object")
     selected = {}
     for suite in suites:
@@ -83,7 +109,8 @@ def load_workloads(path, suites):
             try:
                 fields = {
                     "short": {"messages", "cold_nonce"},
-                    "agent": {"messages", "cold_nonce"},
+                    "agent": {"messages", "cold_nonce", "meta"},
+                    "agent48": {"messages", "cold_nonce", "meta"},
                     "canary": {"messages", "checks"},
                 }
                 unknown = case.keys() - OPTIONS - fields[suite] - {"id"}
@@ -110,6 +137,8 @@ def load_workloads(path, suites):
                 require(
                     isinstance(case["messages"][0]["content"], str), "missing first message text"
                 )
+                if "meta" in case:
+                    validate_meta(case["meta"])
                 if suite == "canary":
                     validate_checks(case.get("checks"))
                 if suite in PERF:

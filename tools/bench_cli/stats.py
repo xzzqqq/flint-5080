@@ -48,3 +48,55 @@ def summarize(rows):
     if histograms:
         summary["spec_accept_hist"] = [sum(counts) for counts in zip(*histograms, strict=True)]
     return summary
+
+
+def summarize_pooled(samples):
+    rows = list(samples)
+    if not rows:
+        return {}
+    pooled = {"requests": len(rows)}
+    finish_reasons = defaultdict(int)
+    totals = defaultdict(float)
+    present = defaultdict(int)
+    decode_generated = 0
+    decode_generated_n = 0
+    for row in rows:
+        if row.get("finish_reason") is not None:
+            finish_reasons[row["finish_reason"]] += 1
+        m = row["metrics"]
+        for key in (
+            "prompt_tokens",
+            "decode_tokens",
+            "prefill_ms",
+            "decode_ms",
+            "decode_rounds",
+            "spec_accepted",
+            "client_e2e_ms",
+        ):
+            if type(m.get(key)) in (int, float):
+                totals[key] += m[key]
+                present[key] += 1
+        if type(m.get("decode_tokens")) in (int, float):
+            decode_generated += max(0, m["decode_tokens"] - 1)
+            decode_generated_n += 1
+    for key in ("prompt_tokens", "decode_tokens", "decode_rounds", "spec_accepted"):
+        if present[key]:
+            pooled[key] = int(totals[key])
+    if decode_generated_n:
+        pooled["decode_generated"] = int(decode_generated)
+    for key in ("prefill_ms", "decode_ms", "client_e2e_ms"):
+        if present[key]:
+            pooled[key] = totals[key]
+    if present["decode_rounds"] and totals["decode_rounds"] > 0:
+        rounds = totals["decode_rounds"]
+        if present["decode_ms"]:
+            pooled["server_tpot_ms"] = totals["decode_ms"] / rounds
+        if decode_generated_n:
+            pooled["tokens_per_round"] = decode_generated / rounds
+        if present["spec_accepted"]:
+            pooled["spec_accepted_per_round"] = totals["spec_accepted"] / rounds
+    if present["decode_ms"] and totals["decode_ms"] > 0 and decode_generated > 0:
+        pooled["server_decode_tok_s"] = decode_generated / (totals["decode_ms"] / 1000)
+    if finish_reasons:
+        pooled["finish_reasons"] = dict(sorted(finish_reasons.items()))
+    return pooled

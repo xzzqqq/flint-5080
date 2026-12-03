@@ -46,10 +46,16 @@ def build_parser():
         help="Suite to run (default all).",
     )
     run.add_argument(
-        "--rounds", type=int, default=3, help="Measured performance rounds (default 3)."
+        "--rounds",
+        type=int,
+        default=None,
+        help="Measured performance rounds (default 3; 1 for agent48).",
     )
     run.add_argument(
-        "--warmup", type=int, default=1, help="Unmeasured rounds per performance case (default 1)."
+        "--warmup",
+        type=int,
+        default=None,
+        help="Unmeasured rounds per performance case (default 1; 0 for agent48).",
     )
     run.add_argument(
         "--telemetry",
@@ -65,7 +71,9 @@ def build_parser():
     )
     for name, kind in (("temperature", float), ("top-p", float), ("top-k", int), ("seed", int)):
         run.add_argument(f"--{name}", type=kind, help=f"Override {name} for performance suites.")
-    run.add_argument("--bench-file", type=Path, help="Override workloads/bench_cases.json.")
+    run.add_argument(
+        "--bench-file", type=Path, help="Override workload file for performance suites."
+    )
     run.add_argument("--canary-file", type=Path, help="Override workloads/canary_cases.json.")
     run.add_argument(
         "--local",
@@ -101,6 +109,10 @@ def main(argv=None):
         if args.command == "run":
             if args.tag is not None:
                 commands.validate_tag(args.tag)
+            if args.rounds is None:
+                args.rounds = 1 if args.suite == "agent48" else 3
+            if args.warmup is None:
+                args.warmup = 0 if args.suite == "agent48" else 1
             if args.rounds < 1 or args.warmup < 0:
                 parser.error("rounds must be positive, warmup must be nonnegative")
             if not math.isfinite(args.timeout) or args.timeout <= 0:

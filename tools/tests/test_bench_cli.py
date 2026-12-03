@@ -12,7 +12,7 @@ import pytest
 from tools.bench_cli import __main__ as cli
 from tools.bench_cli import client
 from tools.bench_cli.stats import paired_bootstrap_ci
-from tools.bench_cli.workloads import PERF, evaluate, load_workloads
+from tools.bench_cli.workloads import DEFAULT_PERF, evaluate, load_workloads
 from tools.common.remote import Executor
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -175,7 +175,7 @@ def harness(repo, monkeypatch, capsys):
     return endpoint, invoke, repo
 
 
-@pytest.mark.parametrize("suite", [*PERF, "canary", "all"])
+@pytest.mark.parametrize("suite", [*DEFAULT_PERF, "canary", "all"])
 def test_suites(suite, harness, monkeypatch):
     endpoint, invoke, repo = harness
     monkeypatch.setenv("FLINT_API_KEY", "mock-credential")
@@ -191,7 +191,7 @@ def test_suites(suite, harness, monkeypatch):
     )
     assert all(b["model"] == "test-model" for b in endpoint.chat)
     data = result["data"]
-    suites = [*PERF, "canary"] if suite == "all" else [suite]
+    suites = [*DEFAULT_PERF, "canary"] if suite == "all" else [suite]
     assert list(data["cases"]) == suites
     assert data["metadata"]["suites"] == suites
     assert data["metadata"]["metrics_version"] == 2
@@ -449,7 +449,7 @@ def test_timing_and_fragmented_tools(monkeypatch):
 
 
 def test_real_workloads_and_invalid_schema(tmp_path):
-    perf = load_workloads(ROOT / "workloads/bench_cases.json", PERF)
+    perf = load_workloads(ROOT / "workloads/bench_cases.json", DEFAULT_PERF)
     assert [c["id"] for c in perf["short"]] == ["short_chat", "short_debug", "short_review"]
     assert all(c["cold_nonce"] and c["max_tokens"] == 64 for c in perf["short"])
     assert [c["id"] for c in perf["agent"]] == [
@@ -466,6 +466,24 @@ def test_real_workloads_and_invalid_schema(tmp_path):
         [f["function"]["name"] for f in c["tools"]] == ["bash", "str_replace_editor", "submit"]
         for c in perf["agent"]
     )
+    agent48 = load_workloads(ROOT / "workloads/agent48_cases.json.gz", ["agent48"])["agent48"]
+    assert len(agent48) == 48
+    assert all(
+        c["cold_nonce"]
+        and c["max_tokens"] == 8192
+        and c["reasoning_effort"] == "max"
+        and [f["function"]["name"] for f in c["tools"]] == ["bash", "str_replace_editor", "submit"]
+        for c in agent48
+    )
+    cells = {}
+    for c in agent48:
+        key = (c["meta"]["quartile"], c["meta"]["stage"])
+        cells[key] = cells.get(key, 0) + 1
+    assert len(cells) == 12 and all(count == 4 for count in cells.values())
+    bad_meta_path = tmp_path / "bad_meta.json"
+    bad_meta_path.write_text(json.dumps({"agent48": [dict(agent48[0], meta={"quartile": "Q9"})]}))
+    with pytest.raises(ValueError, match="meta.quartile"):
+        load_workloads(bad_meta_path, ["agent48"])
     data = load_workloads(ROOT / "workloads/canary_cases.json", ["canary"])
     case = data["canary"][0]
     path = tmp_path / "cases.json"
@@ -771,3 +789,59 @@ def test_filters_and_alias_errors(harness):
     assert not endpoint.requests
     for arg in ("latest", "prev:short", "@absent", "prev:bad"):
         assert arg in invoke("compare", arg, arg, "--json", code=1)["error"]
+
+
+def test_agent48_defaults_progress_summary_and_compare(harness, capsys):
+    endpoint, invoke, _ = harness
+    assert cli.main(["--json", "run", "--suite", "agent48"]) == 0
+    captured = capsys.readouterr()
+    first = json.loads(captured.out)
+    progress = captured.err.splitlines()
+    assert len(progress) == 48
+    assert progress[0].startswith("[1/48] agent48/") and "tok/s=175.0" in progress[0]
+    assert progress[-1].startswith("[48/48] agent48/")
+    meta = first["data"]["metadata"]
+    assert meta["suites"] == ["agent48"] and meta["rounds"] == 1 and meta["warmup"] == 0
+    assert len(endpoint.chat) == 48
+    assert all("meta" not in body for body in endpoint.chat)
+    assert all(
+        body["messages"][0]["content"].startswith("[bench-agent48-")
+        and body["tools"][0]["function"]["description"].startswith("[bench-agent48-")
+        for body in endpoint.chat
+    )
+    summary = first["data"]["suite_summary"]["agent48"]
+    pooled = dict(summary["pooled"])
+    assert pooled.pop("finish_reasons") == {"stop": 48}
+    assert pooled == pytest.approx(
+        dict(
+            requests=48,
+            prompt_tokens=3840,
+            decode_tokens=384,
+            decode_generated=336,
+            prefill_ms=960.0,
+            decode_ms=1920.0,
+            decode_rounds=192,
+            spec_accepted=144,
+            client_e2e_ms=pooled["client_e2e_ms"],
+            server_tpot_ms=10.0,
+            tokens_per_round=1.75,
+            spec_accepted_per_round=0.75,
+            server_decode_tok_s=175.0,
+        )
+    )
+    assert list(summary["by_quartile"]) == ["Q1", "Q2", "Q3", "Q4"]
+    assert all(entry["cases"] == 12 for entry in summary["by_quartile"].values())
+    assert list(summary["by_stage"]) == ["explore", "edit", "debug"]
+    assert all(entry["cases"] == 16 for entry in summary["by_stage"].values())
+
+    # Second run + human output + alias isolation against agent.
+    human = invoke("run", "--suite", "agent48", "--case", "mwaskom__seaborn-3187", human=True)
+    assert "summary agent48" in human and "pooled" in human and "Q1" in human and "explore" in human
+    invoke("run", "--suite", "agent", "--rounds", "1", "--warmup", "0", "--json")
+    second = invoke("run", "--suite", "agent48", "--json")
+    assert second["ok"]
+    cmp_data = invoke("compare", "prev:agent48", "latest:agent48", "--json")["data"]
+    assert cmp_data["metrics"]["server_decode_tok_s"]["candidate_over_baseline"]["n"] == 1
+    cmp_full = invoke("compare", first["run_file"], second["run_file"], "--json")["data"]
+    assert cmp_full["metrics"]["server_decode_tok_s"]["candidate_over_baseline"]["n"] == 48
+    assert cmp_full["warnings"] == []

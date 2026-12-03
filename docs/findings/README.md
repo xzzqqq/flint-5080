@@ -3,6 +3,7 @@
 Dated, evidence-backed notes from RTX 5080 experiments, numerical error analyses,
 and rejected dead ends. Naming convention: `YYYY-MM-DD-<short-topic>.md`.
 
+- [2026-12-03 · Full 48-case `coding_agent_48` benchmark](2026-12-03-agent48-full-benchmark.md) — Persistent block-128 FP8 drafter + shared unembed (`max_context = 270,080`), 48/48 `tool_calls` (1.33M prompt / 13.3K decode tokens, 15.3 min), **404.11 tok/s** pooled / **430.66 tok/s** median (**12.41 ms/round**, `11.905 + 0.0188 ms/1K` slope, `edit` **460.94 tok/s**, 36.48% full 7/7 DFlash 2 acceptance).
 - [2026-12-03 · Shared FP8 target and drafter unembed](2026-12-03-fp8-unembed.md) — 0.512–0.526 ms per vocabulary projection, cross-checkpoint KLD and paired HTTP agent output comparisons.
 - [2026-12-03 · Blockwise FP8 DFlash 2 drafter](2026-12-03-fp8-drafter.md) — 349.29 MiB less resident weight memory, 85.38% projection SOL, proposal KL and acceptance measurements.
 - [2026-12-03 · Conditional lookahead & exact-tree message-gate RMS](2026-12-03-p0-conditional-rounds-gate-norm.md) — CUDA 13.0 conditional graph (`CU_GRAPH_COND_TYPE_IF`) for Wave 2.3 chained async rounds (`django__django-11099` EOS drain **`13.332 → 0.012 ms`**, decode **`158.31 → 144.02 ms`**, **−1.299 ms/round**, mid-block stop live-prefix reuse preserved) plus 1-launch exact-tree channel-parallel `MsgGateApplyNorm` (`0.150 → 0.052 ms`, **−0.097 ms** merged / **−0.092 ms** fixed-proposal, **0.0 diff** bit-exact across `T=1`/`T=8`/`T=2..16`, 0 B spill).

@@ -17,15 +17,17 @@ specific cases from the selected suites. Use `--tag NAME` to name an archived ru
 | Suite | Request schedule | Readout |
 | --- | --- | --- |
 | short | Serial short chat, medium debugging, long code review. Nominal input sizes ~40/256/1024 tokens, maximum 64 output tokens. | Short-context steady C1 decode and SOL |
-| agent | Four frozen SWE-bench Verified coding-agent snapshots spanning Q1–Q4 context lengths (nominal 8.5K / 15.1K / 22.4K / 47.1K tokens) across edit, explore and debug stages. `reasoning_effort: "max"`, maximum 8,192 output tokens, natural EOS. | Realistic long-context C1 decode under Full-Attention KV load and DFlash 2 acceptance |
+| agent | Four frozen SWE-bench Verified coding-agent snapshots spanning Q1–Q4 context lengths (nominal 8.5K / 15.1K / 22.4K / 47.1K tokens) across edit, explore and debug stages. `reasoning_effort: "max"`, maximum 8,192 output tokens, natural EOS. | Fast long-context C1 decode check under Full-Attention KV load and DFlash 2 acceptance |
+| agent48 | Full 48-request stratified `coding_agent_48` set (Q1–Q4 × `explore`/`edit`/`debug`, 4 tasks per cell, nominal 2.98K–63.56K tokens, 1.14M total). Excluded from `--suite all`; defaults to `--warmup 0 --rounds 1`. | Milestone C1 decode throughput, DFlash 2 acceptance, and pooled Q1–Q4 / stage breakdown |
 | canary | One greedy pass over arithmetic, code, single/multiple tool calls, stop strings and bilingual UTF-8. The parity case also sends one non-streaming request. | All assertions pass, including exact reconstructed content, reasoning and tool-call payloads for parity, excluding request-specific IDs |
 
-Inputs and checks live in `workloads/{bench,canary}_cases.json`. All cases use
+Inputs and checks live in `workloads/{bench,canary}_cases.json`, and the full
+48-case coding-agent set lives in `workloads/agent48_cases.json.gz`. All cases use
 temperature zero by default. For performance suites, `bench run` accepts
 `--temperature`, `--top-p`, `--top-k`, and `--seed` for warmup and measured requests.
 The run records the overrides and `bench compare` warns when they differ. The `agent` cases are a 4-request stratified subset extracted
 from `coding_agent_48` (`django__django-11099`, `pydata__xarray-4687`,
-`pallets__flask-5014`, `psf__requests-1142`) with `cache_control` hints stripped. With the Inkling template and round-1 nonce, the server receives 10,817 / 16,937 / 27,320 / 55,232 prompt tokens. Run all four cases with production defaults (NVFP4 Full KV, zero GPU snapshots, 512 MiB reserve; 181,596 tokens measured on RTX 5080) and confirm `max_context` on `/ready`.
+`pallets__flask-5014`, `psf__requests-1142`) with `cache_control` hints stripped. With the Inkling template and round-1 nonce, the server receives 10,817 / 16,937 / 27,320 / 55,232 prompt tokens. Run all four cases (and `agent48`) with production defaults (NVFP4 Full KV, zero GPU snapshots, 512 MiB reserve; 181,596 tokens measured on RTX 5080) and confirm `max_context` on `/ready`.
 The multi-city canary validates every call and records the actual count,
 accepting one or more valid calls.
 
@@ -105,8 +107,8 @@ unmatched conditions is diagnostic.
   per case for `short`, and one measured cold round per case for `agent`. Record accepted drafts/round as well as emitted tokens/round. A separate
   temperature-1.0 streaming smoke uses the short prompts, seed 5080, and the
   server telemetry header. Seed 0 asks the engine to choose a fresh seed. Keep these single-request samples outside greedy medians.
-  The active frozen production baseline uses NVFP4 Full KV, zero GPU snapshots, and a 512 MiB reserve (181,596 tokens of context on RTX 5080): use `@tier3-nvfp4-short` for `short` and `@tier3-nvfp4-agent` for `agent`.
-  [Matched comparisons and archive filenames](findings/2026-11-28-nvfp4-full-kv.md)
+  The active frozen production baseline uses NVFP4 Full KV, zero GPU snapshots, and a 512 MiB reserve (181,596 tokens on BF16 drafter/unembed, 270,080 tokens with block-128 FP8 drafter and shared unembed): use `@tier3-nvfp4-short` for `short`, `@tier3-nvfp4-agent` for `agent`, and `@agent48-fp8-b128` for the full 48-case `agent48` reference.
+  [NVFP4 baseline](findings/2026-11-28-nvfp4-full-kv.md) · [Full 48-case FP8 benchmark](findings/2026-12-03-agent48-full-benchmark.md)
 - Optimization and regression thresholds: target at least **70% of
   context-matched DFlash 2 round SOL** to maximize end-to-end
   `server_decode_tok_s`. Use a 5% regression review threshold on `short` and
