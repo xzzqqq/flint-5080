@@ -4,7 +4,9 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 #include "common/cuda_check.h"
@@ -15,6 +17,9 @@
 #include "loader/scratch_workspace.h"
 #include "model/dflash2_forward.h"
 #include "model/inkling2_forward.h"
+#include "ops/dflash2_fp8_ops.h"
+#include "ops/dflash2_mma_ops.h"
+#include "ops/norm_ops.h"
 #include "ops/spec_verify_ops.h"
 #include "runtime/sampler.h"
 
@@ -39,6 +44,10 @@ std::vector<T> Read(const void* p, size_t count) {
 }
 float Value(uint16_t bits) { return std::bit_cast<float>(uint32_t(bits) << 16); }
 float Value(float x) { return x; }
+uint16_t Bf16(float x) {
+  uint32_t bits = std::bit_cast<uint32_t>(x);
+  return (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;
+}
 template <class T>
 bool Compare(const std::vector<T>& actual, const std::vector<T>& expected, const std::string& key,
              double max_rel_l2 = 0.01) {
@@ -55,6 +64,247 @@ bool Compare(const std::vector<T>& actual, const std::vector<T>& expected, const
             << std::endl;
   return ss <= max_rel_l2 * max_rel_l2 * norm;
 }
+template <class T>
+T* Upload(ScratchWorkspace& ws, const std::vector<T>& v) {
+  auto* dst = ws.Take<T>(v.size());
+  CheckCuda(cudaMemcpy(dst, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+  return dst;
+}
+
+struct TestMatrix {
+  Fp8MatrixView fp8;
+  const uint16_t* bf16;
+  struct Term {
+    unsigned column;
+    float weight;
+  };
+  std::vector<std::array<Term, 2>> rows;
+};
+
+// Two occupied blocks per row, with distinct row/block scales. All dequantized
+// weights are exactly representable in BF16, including E4M3FN subnormals.
+TestMatrix Matrix(ScratchWorkspace& ws, unsigned n, unsigned k, uint16_t block, int seed) {
+  std::vector<uint8_t> codes(n * k);
+  std::vector<float> scales(n * (k / block));
+  std::vector<uint16_t> reference(codes.size());
+  std::vector<std::array<TestMatrix::Term, 2>> terms(n);
+  for (unsigned row = 0; row < n; ++row) {
+    for (unsigned b = 0; b < k / block; ++b)
+      scales[row * (k / block) + b] = std::ldexp(1.f, int((row + 3 * b) % 5) - 6);
+    for (int j : {0, 1}) {
+      unsigned col = (row * 37 + seed + j * (k / 2 + 11)) % k;
+      unsigned mag = 1 + (row + j + seed) % 126;
+      bool negative = (row + seed + j) % 2;
+      codes[row * k + col] = mag | (negative ? 128 : 0);
+      float value =
+          std::ldexp(float((mag & 7) + (mag >= 8 ? 8 : 0)), std::max(int(mag / 8), 1) - 10);
+      value *= scales[row * (k / block) + col / block];
+      terms[row][j] = {col, negative ? -value : value};
+      reference[row * k + col] = std::bit_cast<uint32_t>(negative ? -value : value) >> 16;
+    }
+  }
+  return {{Upload(ws, codes), Upload(ws, scales), k, n, block},
+          Upload(ws, reference),
+          std::move(terms)};
+}
+
+// A full FC row exercises repeated block accumulation with FP32 scales that
+// cannot be folded into BF16 weights without changing the rounded output.
+void Fp8BlockScales() {
+  constexpr int n = 2304, k = 9216, block = 128;
+  std::vector<uint8_t> codes(n * k);
+  std::vector<float> scales(n * k / block);
+  std::vector<uint16_t> input(k);
+  std::vector<std::array<float, 2>> bounds(n);
+  for (int c = 0; c < k; ++c) input[c] = std::bit_cast<uint32_t>(float(c % 13 - 6)) >> 16;
+  for (int row = 0; row < n; ++row) {
+    double total = 0, magnitude = 0;
+    for (int b = 0; b < k / block; ++b) {
+      float scale = (1 + (row + 3 * b) % 29) / 37.f;
+      scales[row * (k / block) + b] = scale;
+      float dot = 0;
+      for (int i = 0; i < block; ++i) {
+        int col = b * block + i;
+        bool neg = (col + row) % 3 == 0;
+        int mant = (row + col) % 8;
+        codes[row * k + col] = (neg ? 0xb8 : 0x38) + mant;
+        dot += Value(input[col]) * (neg ? -1 : 1) * (1.f + mant / 8.f);
+      }
+      double term = double(scale) * dot;
+      total += term;
+      magnitude += std::abs(term);
+    }
+    // Block dots are exact eighths. Bound the FP32 FMA and stripe-sum
+    // rounding before applying the final BF16 rounding to both endpoints.
+    double error = (k / block) * std::numeric_limits<float>::epsilon() * magnitude;
+    bounds[row] = {Value(Bf16(total - error)), Value(Bf16(total + error))};
+  }
+  auto arena = ScratchArena::Allocate(24ull << 20);
+  ScratchWorkspace ws(arena.view());
+  Fp8MatrixView w{Upload(ws, codes), Upload(ws, scales), k, n, block};
+  auto* out = ws.Take<uint16_t>(n);
+  CheckCuda(flint_dflash2_fc_fp8(Upload(ws, input), w, out, 1, nullptr));
+  auto actual = Read<uint16_t>(out, n);
+  for (int row = 0; row < n; ++row)
+    Require(Value(actual[row]) >= bounds[row][0] && Value(actual[row]) <= bounds[row][1],
+            "FP8 FC scale error at row " + std::to_string(row));
+}
+
+void Fp8Projections() {
+  constexpr int H = 2304, Q = 4096, K = 1024, I = 6912, rows = 25, cap = 31;
+  auto arena = ScratchArena::Allocate(440ull << 20);
+  ScratchWorkspace ws(arena.view());
+  auto fc = Matrix(ws, H, 4 * H, 128, 11), q = Matrix(ws, Q, H, 64, 3);
+  auto k = Matrix(ws, K, H, 128, 7), v = Matrix(ws, K, H, 64, 19);
+  auto gate = Matrix(ws, I, H, 128, 31), up = Matrix(ws, I, H, 64, 45);
+  auto taps = std::vector<uint16_t>(rows * 4 * H);
+  for (size_t i = 0; i < taps.size(); ++i) {
+    float x = static_cast<int>((i * 11 + i / H) % 17) - 8;
+    if (i % 29 == 0) x *= 65536;
+    taps[i] = std::bit_cast<uint32_t>(x) >> 16;
+  }
+  auto* input = Upload(ws, taps);
+  auto* norm = Upload(ws, std::vector<uint16_t>(H, 0x3f80));
+  auto* pos = Upload(ws, std::vector<int>{23});
+  constexpr int cache_size = 5 * 2 * cap * K;
+  auto* cache = ws.Take<uint16_t>(cache_size);
+  auto* hidden = ws.Take<uint16_t>(rows * H);
+  auto* projected = ws.Take<uint16_t>(8 * I);
+  auto* keys = ws.Take<uint16_t>(8 * K);
+  auto* ss = ws.Take<float>(8 * H / 16);
+  auto* delta = Upload(ws, std::vector<uint16_t>(8 * 576, 0x3e80));
+  auto* base = Upload(ws, std::vector<uint16_t>(4 * H, 0x3f00));
+  DFlash2StoreParams bf{};
+  DFlash2Fp8StoreParams fp{};
+  for (int i = 0; i < 5; ++i) {
+    DraftKv ring{cache + (2 * i) * cap * K, cache + (2 * i + 1) * cap * K, cap};
+    auto& key = i % 2 ? v : k;
+    auto& value = i % 2 ? k : v;
+    bf.layers[i] = {key.bf16, value.bf16, norm, ring};
+    fp.layers[i] = {key.fp8, value.fp8, norm, ring};
+  }
+  auto check = [&](const char* name, auto run, auto* output, size_t n) {
+    using T = std::remove_pointer_t<decltype(output)>;
+    auto sample = [&](bool packed) {
+      CheckCuda(cudaMemset(cache, 0x39, cache_size * 2));
+      CheckCuda(cudaMemset(output, 0, n * sizeof(T)));
+      run(packed);
+      return Read<T>(output, n);
+    };
+    const auto oracle = sample(false), actual = sample(true);
+    if (actual != oracle) {
+      size_t diff = 0;
+      for (size_t i = 0; i < n; ++i)
+        if (actual[i] != oracle[i]) {
+          if (diff < 8)
+            std::cerr << name << "[" << i << "] expected " << oracle[i] << " actual " << actual[i]
+                      << "\n";
+          ++diff;
+        }
+      throw std::runtime_error(std::string("FP8 mismatch: ") + name +
+                               " count=" + std::to_string(diff));
+    }
+  };
+  check(
+      "fc",
+      [&](bool f) {
+        CheckCuda(f ? flint_dflash2_fc_fp8(input, fc.fp8, hidden, 5, nullptr)
+                    : flint_dflash2_fc(input, fc.bf16, hidden, 5, nullptr));
+      },
+      hidden, 8 * H);
+  auto qkv = [&](bool f) {
+    auto ring = fp.layers[0].cache;
+    CheckCuda(f ? flint_dflash2_qkv_fp8(input, q.fp8, k.fp8, v.fp8, norm, norm, projected, keys,
+                                        ring, pos, nullptr)
+                : flint_dflash2_qkv(input, q.bf16, k.bf16, v.bf16, norm, norm, projected, keys,
+                                    ring, pos, nullptr));
+  };
+  check("qkv query", qkv, projected, 8 * Q);
+  check("qkv cache", qkv, cache, cache_size);
+  check(
+      "gate/up",
+      [&](bool f) {
+        CheckCuda(f ? flint_dflash2_gate_up_fp8(input, gate.fp8, up.fp8, projected, nullptr)
+                    : flint_dflash2_gate_up(input, gate.bf16, up.bf16, projected, nullptr));
+      },
+      projected, 8 * I);
+  for (bool down : {false, true}) {
+    auto tmp = ws;
+    auto w = Matrix(tmp, H, down ? I : Q, down ? 64 : 128, 17);
+    auto conv = [&](bool f) {
+      CheckCuda(cudaMemcpy(hidden, input, 8 * H * 2, cudaMemcpyDeviceToDevice));
+      CheckCuda(
+          f ? flint_dflash2_conv_post_fp8(input, w.fp8, down, base, delta, hidden, ss, nullptr)
+            : flint_dflash2_conv_post(input, w.bf16, down, base, delta, hidden, ss, nullptr));
+    };
+    check("conv/residual", conv, hidden, 8 * H);
+    check("conv ss", conv, ss, 8 * H / 16);
+  }
+  auto* counts = Upload(ws, std::vector<int>{3, 0, 1});
+  fp.x = bf.x = input;
+  fp.tokens = bf.tokens = 8;
+  fp.d_pos = bf.d_pos = pos;
+  auto fused_store = [&](bool packed) {
+    CheckCuda(packed ? flint_dflash2_store_kv_fused_fp8(fp, nullptr)
+                     : flint_dflash2_store_kv_fused(bf, nullptr));
+  };
+  check("fused KV", fused_store, cache, cache_size);
+  fp.d_count = bf.d_count = counts;
+  check("fused KV count", fused_store, cache, cache_size);
+  fp.d_count = bf.d_count = nullptr;
+  fp.d_accepted_draft = bf.d_accepted_draft = counts;
+  fp.d_error_code = bf.d_error_code = counts + 1;
+  check("fused KV accepted prefix", fused_store, cache, cache_size);
+  fp.d_error_code = bf.d_error_code = counts + 2;
+  check("fused KV verifier error", fused_store, cache, cache_size);
+  fp.d_error_code = bf.d_error_code = nullptr;
+  fp.d_accepted_draft = bf.d_accepted_draft = nullptr;
+  // Compute the normalized FC input independently and evaluate the two nonzero
+  // terms of each K/V dot in FP32. The BF16 MMA oracle can truncate low bits
+  // internally for widely separated exponents, including on exact BF16 weights.
+  for (int row = 0; row < rows; row += 8) {
+    CheckCuda(flint_dflash2_fc(input + row * 4 * H, fc.bf16, hidden + row * H,
+                               std::min(8, rows - row), nullptr));
+  }
+  CheckCuda(
+      flint_rmsnorm({hidden, norm, hidden, nullptr, rows, H, FLINT_BF16, FLINT_BF16}, nullptr));
+  auto normalized = Read<uint16_t>(hidden, rows * H);
+  auto dense_reference = [&](const TestMatrix& w) {
+    std::vector<uint16_t> result(rows * K);
+    for (int t = 0; t < rows; ++t)
+      for (int c = 0; c < K; ++c) {
+        float dot = 0;
+        for (auto term : w.rows[c]) dot += term.weight * Value(normalized[t * H + term.column]);
+        result[t * K + c] = Bf16(dot);
+      }
+    return result;
+  };
+  auto ref_k = dense_reference(k), ref_v = dense_reference(v);
+  auto* key = ws.Take<uint16_t>(rows * K);
+  auto* val = ws.Take<uint16_t>(rows * K);
+  check(
+      "prefill KV",
+      [&](bool f) {
+        if (f) {
+          fp.d_pos = nullptr;
+          fp.pos = 23;
+          fp.tokens = rows;
+          CheckCuda(flint_dflash2_store_kv_prefill_fp8(fp, input, fc.fp8, norm, hidden, nullptr));
+          Require(Read<uint16_t>(hidden, rows * H) == normalized, "FP8 prefill FC/norm");
+        } else {
+          for (int i = 0; i < 5; ++i) {
+            auto& kr = i % 2 ? ref_v : ref_k;
+            auto& vr = i % 2 ? ref_k : ref_v;
+            CheckCuda(cudaMemcpy(key, kr.data(), kr.size() * 2, cudaMemcpyHostToDevice));
+            CheckCuda(cudaMemcpy(val, vr.data(), vr.size() * 2, cudaMemcpyHostToDevice));
+            CheckCuda(flint_dflash2_qk_norm_rope(key, norm, rows, 8, 23, nullptr));
+            CheckCuda(flint_dflash2_kv_write(bf.layers[i].cache, key, val, rows, 23, nullptr));
+          }
+        }
+      },
+      cache, cache_size);
+}
+
 size_t Free() {
   size_t f, total;
   CheckCuda(cudaMemGetInfo(&f, &total));
@@ -472,6 +722,8 @@ bool Case(const std::filesystem::path& model, const std::filesystem::path& draft
 int main(int argc, char** argv) {
   try {
     if (argc == 1) {
+      Fp8BlockScales();
+      Fp8Projections();
       AttentionWindow();
       return 0;
     }

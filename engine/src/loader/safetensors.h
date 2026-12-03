@@ -13,7 +13,20 @@
 #include "loader/model_views.h"
 
 namespace flint {
-enum class TensorDType { kBF16, kF16, kF32, kF64, kI16, kI32, kI64, kU8, kU16, kU32, kBool };
+enum class TensorDType {
+  kBF16,
+  kF16,
+  kF32,
+  kF64,
+  kI16,
+  kI32,
+  kI64,
+  kU8,
+  kU16,
+  kU32,
+  kBool,
+  kF8E4M3
+};
 size_t TensorDTypeBytes(TensorDType dtype);
 
 struct TensorEntry {

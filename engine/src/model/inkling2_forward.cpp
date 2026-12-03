@@ -19,6 +19,7 @@
 #include "ops/sconv_ops.h"
 #include "ops/small_bf16_ops.h"
 #include "ops/spec_rollback.h"
+#include "ops/unembed_fp8_ops.h"
 
 namespace flint {
 
@@ -390,14 +391,21 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
     auto* winners = ws.Take<HeadWinner>(tile * FLINT_HEAD_BLOCKS);
     for (int row = 0; row < rows; row += tile) {
       int count = std::min(tile, rows - row);
-      g.Multiply(hidden + size_t(t - rows + row) * h, w.unembed_weight, rounded, count, vocab, h,
-                 FLINT_BF16, FLINT_BF16, true);
+      const auto* x = hidden + size_t(t - rows + row) * h;
+      if (w.unembed_fp8.data)
+        CheckCuda(flint_unembed_fp8(x, w.unembed_fp8, rounded, count, vocab, stream));
+      else
+        g.Multiply(x, w.unembed_weight, rounded, count, vocab, h, FLINT_BF16, FLINT_BF16, true);
       float* logits = o.return_logits ? s.d_logits_out + size_t(row) * vocab : nullptr;
       CheckCuda(flint_logit_softcap_argmax(
           {rounded, logits, s.d_next_token + row, count, vocab, vocab, FLINT_BF16, winners},
           stream));
     }
-    stage("lm_head", 2ull * h * vocab + 6ull * h);
+    uint64_t elements = uint64_t(h) * vocab;
+    uint64_t weight_bytes = w.unembed_fp8.data
+                                ? elements + elements / w.unembed_fp8.block_k * sizeof(float)
+                                : 2 * elements;
+    stage("lm_head", weight_bytes + 6ull * h);
   }
 }
 

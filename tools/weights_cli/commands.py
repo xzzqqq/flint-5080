@@ -52,6 +52,32 @@ def repack(cfg, args, result):
     result.data.update(json.loads(ex.run(shlex.join(cmd), check=True).stdout))
 
 
+def quantize(cfg, args, result):
+    if args.local:
+        cfg = replace(cfg, remote=replace(cfg.remote, enabled=False))
+    path = (
+        cfg.resolve_model_dir(args.path) if args.path or args.unembed else cfg.resolve_draft_dir()
+    )
+    if not path:
+        raise ValueError("Specify the draft checkpoint with --path")
+    ex = Executor(cfg)
+    if cfg.is_remote:
+        ex.sync()
+    python = (cfg.weights.python if cfg.is_remote else sys.executable) or "python3"
+    options = dict(
+        source=str(path),
+        destination=args.out,
+        draft=args.draft,
+        draft_unembed=args.draft_unembed,
+        unembed=args.unembed,
+        target=args.target_path,
+        block_k=args.block_k,
+    )
+    command = shlex.join([python, "-m", "tools.weights_cli._quantize"])
+    reply = ex.run(command, input_text=json.dumps(options), check=True)
+    result.data.update(json.loads(reply.stdout))
+
+
 def golden(cfg, args, result):
     if args.local:
         cfg = replace(cfg, remote=replace(cfg.remote, enabled=False))
@@ -137,6 +163,11 @@ def kld(cfg, args, result):
             "BF16 KLD requires restarting Forge: forge stop && forge start --full-kv-format bf16"
         )
     path = cfg.resolve_model_dir(args.path or (status.get("model_dir") if resident else None))
+    cand_path = cfg.resolve_model_dir(args.cand_path) if args.cand_path else path
+    if resident and cand_path != path:
+        raise ValueError(
+            "Cross-checkpoint KLD requires a transient host. Stop resident Forge first."
+        )
     if resident and str(path) != status["model_dir"]:
         raise ValueError(f"Resident forge-host has a different model loaded: {status['model_dir']}")
     python = "python3" if cfg.is_remote else sys.executable
@@ -164,6 +195,8 @@ def kld(cfg, args, result):
         so_cand=forge.candidate_path(args.cand),
         cases=cases,
     )
+    if cand_path != path:
+        request["cand_model_dir"] = str(cand_path)
     if args.chunk_size is not None:
         request["chunk_size"] = args.chunk_size
     if resident:
@@ -193,6 +226,8 @@ def human_format(result):
     if not result.ok:
         return f"{result.command} FAILED\n{result.error}"
     data = result.data
+    if result.command == "weights quantize":
+        return f"{data['checkpoint']} ({data['matrices']} FP8 matrices, block K={data['block_k']})"
     if result.command == "weights repack":
         return (
             f"{data['checkpoint']} ({data['layout_tag']}): {data['experts']} expert and "
@@ -202,7 +237,9 @@ def human_format(result):
         lines = [f"weights kld OK  {data['ref']} → {data['cand']}"]
         ref, cand = data["ref_sha256"][:12], data["cand_sha256"][:12]
         lines.append(f"  SHA-256  ref {ref}  cand {cand}")
-        if data["same_binary"] and data.get("ref_kv_format") == data.get("cand_kv_format"):
+        if data.get("cand_model_dir") != data.get("ref_model_dir"):
+            lines.append(f"  checkpoints  {data['ref_model_dir']} → {data['cand_model_dir']}")
+        elif data["same_binary"] and data.get("ref_kv_format") == data.get("cand_kv_format"):
             lines.append(f"WARNING: ref and cand are identical binaries ({ref})")
         for row in [*data["cases"], dict(data, name="total")]:
             lines.append(

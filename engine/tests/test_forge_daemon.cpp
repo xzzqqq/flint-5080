@@ -269,10 +269,34 @@ void TestKldRpc(const char* host, const char* forward, const char* model) {
               "KLD arena format diagnostic");
     }
   }
+  // A separate directory with identical tensors must force the one-arena
+  // swap while retaining exact logits, even after an unsuccessful load.
+  const auto candidate = f.root / "candidate";
+  fs::create_directory(candidate);
+  Object swap{
+      {"command", "kld"},
+      {"so_ref", forward},
+      {"so_cand", forward},
+      {"cand_model_dir", candidate.string()},
+      {"cases", Array{Object{{"name", "swap"}, {"token_ids", Array{42, 43}}, {"eval_start", 0}}}}};
+  try {
+    f.Call(swap);
+    throw std::logic_error("accepted empty candidate checkpoint");
+  } catch (const std::runtime_error& error) {
+    Require(std::string_view(error.what()).find("config.json") != std::string_view::npos,
+            "candidate load diagnostic");
+  }
+  for (auto name : {"config.json", "model.safetensors"})
+    fs::create_symlink(fs::absolute(fs::path(model) / name), candidate / name);
+  auto swapped = f.Call(swap);
+  Require(swapped.at("max_abs_logit_diff").number<double>() == 0 &&
+              swapped.at("cand_model_dir").as<std::string>() == candidate.string(),
+          "cross-checkpoint KLD");
   auto generated = f.Call({{"command", "kld"},
                            {"so_ref", forward},
                            {"so_cand", forward},
-                           {"chunk_size", 1},
+                           {"cand_model_dir", model},
+                           {"chunk_size", 2},
                            {"cases", Array{Object{{"name", "continuation"},
                                                   {"token_ids", Array{42, 43}},
                                                   {"continuation_tokens", 3}}}}});
@@ -327,7 +351,7 @@ void TestSpecReplay(const char* host, const char* forward, const char* model, co
   f.Shutdown();
 }
 void Test(const char* host, const char* forward) {
-  static_assert(FLINT_FORWARD_ABI_VERSION == 8);
+  static_assert(FLINT_FORWARD_ABI_VERSION == 9);
   Fixture f;
   f.Launch(host, forward);
   auto status = f.Call({{"command", "status"}});
