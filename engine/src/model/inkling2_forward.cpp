@@ -165,7 +165,8 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
   ScratchWorkspace ws(activations);
   auto* hidden = static_cast<uint16_t*>(s.d_hidden_out);
   // ABI callers may supply a BF16 buffer with only element alignment.
-  if (!g.match_batched_reductions() && reinterpret_cast<uintptr_t>(hidden) % 8)
+  if ((!g.match_batched_reductions() || w.unembed_fp8.data) &&
+      reinterpret_cast<uintptr_t>(hidden) % 16)
     hidden = ws.Take<uint16_t>(n);
   auto* carry = ws.Take<uint16_t>(size_t(model::kCarryPlanes) * n);
   auto block = [&](unsigned idx) { return carry + size_t(idx) * n; };
@@ -300,12 +301,18 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
     } else if (!fused_norm) {
       for (int j = 0; j < (visit.has_messages ? 3 : nq); ++j) {
         auto* src = attn + (nq == 1 ? 0 : j * n);
+        const void* nw = nq == 1 ? l.attn_norm : norms[j];
         if (visit.has_messages) {
-          RunMessageGate(g, ws.rest, l.controllers[j], src, messages + j * n, partial, t);
+          const bool fuse_mn = fast && t > 16 && visit.physical_layer;
+          RunMessageGate(g, ws.rest, l.controllers[j], src, messages + j * n, partial, t,
+                         fast ? attn_inv + (nq == 1 ? 0 : j * t) : nullptr,
+                         fast ? message_inv + j * t : nullptr, fuse_mn ? nw : nullptr,
+                         fuse_mn ? normalized + j * n : nullptr);
+          if (fuse_mn) continue;
           src = partial;
         }
         if (visit.physical_layer)
-          norm(src, FLINT_F32, nq == 1 ? l.attn_norm : norms[j], normalized + j * n);
+          norm(src, FLINT_F32, nw, normalized + j * n);
         else
           norm(hidden, FLINT_BF16, l.attn_norm, normalized);
       }
@@ -351,9 +358,12 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
       if (small_gates)
         run_gates(3, 1);
       else {
+        const bool fuse_mn = fast && t > 16 && visit.has_messages;
         if (visit.has_messages)
-          RunMessageGate(g, ws.rest, l.controllers[3], attn, messages + 3 * n, attn, t);
-        norm(attn, FLINT_F32, l.mlp_norm, normalized);
+          RunMessageGate(g, ws.rest, l.controllers[3], attn, messages + 3 * n, attn, t, attn_inv,
+                         fast ? message_inv + 3 * t : nullptr, fuse_mn ? l.mlp_norm : nullptr,
+                         fuse_mn ? normalized : nullptr);
+        if (!fuse_mn) norm(attn, FLINT_F32, l.mlp_norm, normalized);
       }
     }
     const auto* experts = w.expert_table + visit.physical_layer * 2 * model::kNumExperts;
@@ -466,6 +476,10 @@ ForwardRunResult InklingRunner::Run(const ForwardRunSpec& batch, const ForwardOp
                                     const ForwardCapture* capture) {
   ++impl_->forward_generation;
   return Enqueue(batch, o, capture, false);
+}
+ForwardRunResult InklingRunner::RunAsync(const ForwardRunSpec& batch, const ForwardOptions& o) {
+  ++impl_->forward_generation;
+  return Enqueue(batch, o, nullptr, true);
 }
 ForwardRunResult InklingRunner::Enqueue(const ForwardRunSpec& batch, const ForwardOptions& o,
                                         const ForwardCapture* capture, bool device_only) {

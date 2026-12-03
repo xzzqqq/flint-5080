@@ -132,7 +132,7 @@ impl Options {
             prefill_chunk_size: self
                 .prefill_chunk_size
                 .or(file.prefill_chunk_size)
-                .unwrap_or(256),
+                .unwrap_or(1024),
             prefix_cache_slots: self
                 .prefix_cache_slots
                 .or(file.prefix_cache_slots)

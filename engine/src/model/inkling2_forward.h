@@ -12,6 +12,7 @@ class InklingRunner {
   ~InklingRunner();
   ForwardRunResult Run(const ForwardRunSpec&, const ForwardOptions&,
                        const ForwardCapture* = nullptr);
+  ForwardRunResult RunAsync(const ForwardRunSpec&, const ForwardOptions&);
   [[nodiscard]] cudaStream_t stream() const;
   [[nodiscard]] ScratchArenaView scratch_tail() const;
   ForwardRunResult RunVerify(ForwardRunSpec, const ForwardOptions& = {}, bool device_only = false);

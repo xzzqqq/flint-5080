@@ -247,12 +247,12 @@ void CheckPackedMoeTiles(const ExpertProjection* table, Fixture& f) {
       return RunMmaTile(table, src.get(), routes.get(), probabilities.get(), tokens, tile_rows);
     };
     auto small = run(4), large = run(kMoeMmaPrefillRows);
-    Require(small.output == large.output &&
-                !std::memcmp(small.slot_projections.data(), large.slot_projections.data(),
-                             small.slot_projections.size() * sizeof(float)),
-            "compensated MMA row-group parity");
-    CompareBF("packed MMA vs golden t=" + std::to_string(tokens), large.output, expected, 0.016,
-              0.0003);
+    CompareBF("packed decode MMA vs golden t=" + std::to_string(tokens), small.output, expected,
+              0.016, 0.0003);
+    CompareBF("packed prefill MMA vs golden t=" + std::to_string(tokens), large.output, expected,
+              0.13, 0.006);
+    CompareBF("packed prefill vs decode MMA t=" + std::to_string(tokens), large.output,
+              small.output, 0.13, 0.006);
   }
 }
 
@@ -324,8 +324,10 @@ void DenseMmaGolden(const LayerWeightsView& layer, const Gemm& g, ScratchArenaVi
         peak = std::max(peak, std::abs(x));
         energy += x * x;
       }
+      const double max_scale = t > 32 ? 0.016 : 0.008;
+      const double rms_scale = t > 32 ? 0.002 : 0.0003;
       CompareBF("dense MMA t=" + std::to_string(t) + " n=" + std::to_string(m.n), actual, expected,
-                0.008 * peak, 0.0003 * std::sqrt(energy / expected.size()));
+                max_scale * peak, rms_scale * std::sqrt(energy / expected.size()));
     };
     size_t offset = 0;
     for (int i = 0; i < 4; ++i) {
@@ -617,10 +619,10 @@ void SyntheticConv() {
   }
 }
 
-// Uniform scores give an exact reference for the eight causal rows across a ring wrap.
+// Uniform scores give an exact reference for causal rows across a ring wrap.
 // The sink has unit mass; old slots and each uncommitted new row have distinct values.
-void VerifySlidingWindow() {
-  constexpr int window = 1024, base = 2 * window - 3, rows = 8;
+void VerifySlidingWindow(int rows) {
+  constexpr int window = 1024, base = 2 * window - 3;
   std::vector<uint16_t> history(window * 1024), fresh(rows * 1024);
   for (int t = 0; t < window; ++t)
     for (int c = 0; c < 1024; ++c)
@@ -629,15 +631,18 @@ void VerifySlidingWindow() {
     for (int c = 0; c < 1024; ++c) fresh[t * 1024 + c] = B(16 * (t + 1));
   Buffer<uint16_t> ck(window * 1024), cv(history), k(rows * 1024), v(fresh);
   Buffer<uint16_t> q(rows * 3072), bias(rows * 24 * 1024), sink(rows * 24), out(rows * 3072);
-  Buffer<float> partials(flint_attention_splits(window) * rows * 24 * FLINT_ATTENTION_PARTIAL);
+  int splits = flint_target_attention_splits(window, rows, 1, 0);
+  Require(splits == (rows <= 8 ? flint_attention_splits(window) : 1), "SWA split count");
+  Buffer<float> partials(splits * rows * 24 * FLINT_ATTENTION_PARTIAL);
   ck.zero();
   k.zero();
   q.zero();
   bias.zero();
   sink.zero();
-  Check(flint_attention_forward({q.get(), ck.get(), cv.get(), bias.get(), sink.get(), out.get(),
-                                 partials.get(), rows, base, window, 1, nullptr, k.get(), v.get()},
-                                nullptr));
+  Check(flint_attention_forward(
+      {q.get(), ck.get(), cv.get(), bias.get(), sink.get(), out.get(),
+       splits == 1 ? nullptr : partials.get(), rows, base, window, 1, nullptr, k.get(), v.get()},
+      nullptr));
   auto result = out.read();
   for (int row = 0; row < rows; ++row)
     for (int h = 0; h < 24; ++h) {
@@ -1071,6 +1076,30 @@ std::vector<uint16_t> BfSamples(size_t n, unsigned seed, float scale = 1.f / 16)
   std::transform(src.begin(), src.end(), v.begin(), B);
   return v;
 }
+// Exercise a partial final query CTA, fresh-only keys, and both sides of a ring wrap.
+void SlidingPrefillReference() {
+  constexpr int rows = 47, cap = 1024;
+  Buffer<uint16_t> ck(BfSamples(cap * 1024, 61)), cv(BfSamples(cap * 1024, 62)),
+      k(BfSamples(rows * 1024, 63)), v(BfSamples(rows * 1024, 64)), q(BfSamples(rows * 3072, 65)),
+      bias(BfSamples(rows * 24 * 1024, 66)), sink(BfSamples(rows * 24, 67)), out(rows * 3072);
+  Buffer<float> partials(flint_attention_splits(cap) * rows * 24 * FLINT_ATTENTION_PARTIAL);
+  Buffer<int> pos(std::vector<int>{2 * cap - 10});
+  for (int base : {0, 2 * cap - 3}) {
+    AttentionParams p{q.get(),    ck.get(),  cv.get(), bias.get(),
+                      sink.get(), out.get(), nullptr,  rows,
+                      0,          cap,       1,        base ? pos.get() : nullptr,
+                      k.get(),    v.get(),   7,        0};
+    Check(flint_attention_forward(p, nullptr));
+    auto actual = out.read();
+    p.position = base;
+    p.d_pos = nullptr;
+    p.match_batched_reductions = 1;
+    p.scores = partials.get();
+    Check(flint_attention_forward(p, nullptr));
+    CompareBF("SWA prefill vs Flash pos=" + std::to_string(base), actual, out.read(), 0.002,
+              0.00002, 0.9999999);
+  }
+}
 std::vector<float> RowInverses(const std::vector<float>& x, int width) {
   std::vector<float> inv(x.size() / width);
   for (size_t t = 0; t < inv.size(); ++t) {
@@ -1316,7 +1345,8 @@ void Synthetic(const Gemm& g) {
   SyntheticConv();
   ConvTraceCommitTest();
   SyntheticAttention();
-  VerifySlidingWindow();
+  for (int t : {8, 9, 23}) VerifySlidingWindow(t);
+  SlidingPrefillReference();
   SyntheticGrouping();
   SyntheticPrefillProjection();
   SyntheticRouterProjection();

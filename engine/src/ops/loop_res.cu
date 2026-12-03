@@ -130,6 +130,19 @@ __global__ void Prep(PrepParams p) {
   for (int i = threadIdx.x; i < p.width; i += blockDim.x)
     Write(p.y, blockIdx.x * p.width + i, src[i] * inv, FLINT_BF16);
 }
+// BlockResidualApply has already reduced each FP32 mixture with the same RMS tree as Prep.
+__global__ void PrepWithInv(PrepParams p, const float* x_inv, const float* msg_inv) {
+  int t = blockIdx.x / 2;
+  bool message = blockIdx.x % 2;
+  float inv = (message ? msg_inv : x_inv)[t];
+  auto* src = reinterpret_cast<const float4*>((message ? p.message : p.x) + t * p.width);
+  auto* dst = static_cast<__nv_bfloat162*>(p.y) + blockIdx.x * (p.width / 2);
+  for (int i = threadIdx.x; i < p.width / 4; i += blockDim.x) {
+    float4 v = src[i];
+    dst[i * 2] = __floats2bfloat162_rn(v.x * inv, v.y * inv);
+    dst[i * 2 + 1] = __floats2bfloat162_rn(v.z * inv, v.w * inv);
+  }
+}
 __global__ void Mix(MixParams p) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < p.count)
@@ -144,6 +157,11 @@ __global__ void Merge(MergeParams p) {
 }  // namespace
 int flint_message_gate_prep(PrepParams p, void* s) {
   Prep<<<p.tokens * 2, flint::row::Threads(p.width), 0, static_cast<cudaStream_t>(s)>>>(p);
+  return cudaGetLastError();
+}
+int flint_message_gate_prep_with_inv(PrepParams p, const float* x_inv, const float* msg_inv,
+                                     void* s) {
+  PrepWithInv<<<p.tokens * 2, 256, 0, static_cast<cudaStream_t>(s)>>>(p, x_inv, msg_inv);
   return cudaGetLastError();
 }
 int flint_message_gate_mix(MixParams p, void* s) {
@@ -347,6 +365,165 @@ __global__ void BlockResidualApply(FastResidualParams p, const float* partials) 
   }
 }
 
+template <int Queries>
+__global__ void BlockResidualPrefill(FastResidualParams p) {
+  __shared__ float warp_stats[8 * kMaxStats], stats[kMaxStats], weights[Queries][8], sums[512];
+  const auto& r = p.base;
+  const int t = blockIdx.x, nb = r.num_blocks + 1;
+  const int task = threadIdx.x / 8, lane = threadIdx.x % 8;
+  if (task < 8 * nb) {
+    const int warp = task / nb, a = task % nb;
+    float4 v[Queries + 1]{};
+#pragma unroll
+    for (int i = 0; i < kStripes; ++i) {
+      const int c = i * kStripeQuads + warp * 8 + lane;
+      const float4 x = State4(r, a, t, c);
+      v[0] = {fmaf(x.x, x.x, v[0].x), fmaf(x.y, x.y, v[0].y), fmaf(x.z, x.z, v[0].z),
+              fmaf(x.w, x.w, v[0].w)};
+#pragma unroll
+      for (int q = 0; q < Queries; ++q) {
+        const float4 y = Query4(p, q)[c];
+        v[q + 1] = {fmaf(x.x, y.x, v[q + 1].x), fmaf(x.y, y.y, v[q + 1].y),
+                    fmaf(x.z, y.z, v[q + 1].z), fmaf(x.w, y.w, v[q + 1].w)};
+      }
+    }
+    const unsigned mask = 0xffu << ((threadIdx.x % 32) - lane);
+#pragma unroll
+    for (int row = 0; row <= Queries; ++row) {
+#pragma unroll
+      for (int d = 4; d; d /= 2) {
+        v[row].x += __shfl_down_sync(mask, v[row].x, d, 8);
+        v[row].y += __shfl_down_sync(mask, v[row].y, d, 8);
+        v[row].z += __shfl_down_sync(mask, v[row].z, d, 8);
+        v[row].w += __shfl_down_sync(mask, v[row].w, d, 8);
+      }
+      if (!lane)
+        warp_stats[warp * kMaxStats + row * nb + a] = (v[row].x + v[row].z) + (v[row].y + v[row].w);
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x < nb * (Queries + 1)) {
+    float sum = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) sum += warp_stats[w * kMaxStats + threadIdx.x];
+    stats[threadIdx.x] = sum;
+  }
+  __syncthreads();
+  {
+    const int q = threadIdx.x / 8, b = threadIdx.x % 8;
+    if (q < Queries) {
+      const unsigned mask = 0xffu << ((q % 4) * 8);
+      float inv = 0, score = -CUDART_INF_F;
+      if (b < nb) {
+        inv = rsqrtf(stats[b] / r.width + 1e-6f);
+        score = stats[(q + 1) * nb + b] * inv * rsqrtf(float(r.width));
+      }
+      float peak = score;
+      for (int d = 4; d; d /= 2) peak = fmaxf(peak, __shfl_xor_sync(mask, peak, d, 8));
+      float e = expf(score - peak), total = e;
+      for (int d = 4; d; d /= 2) total += __shfl_xor_sync(mask, total, d, 8);
+      weights[q][b] = (e / total) * inv;
+    }
+  }
+  __syncthreads();
+  const int i0 = threadIdx.x;
+  const bool has1 = i0 < (kChannels / 4 - 512);
+  float4 y0[Queries]{}, y1[Queries]{};
+  for (int a = 0; a < nb; ++a) {
+    const float4 x0 = State4(r, a, t, i0);
+    const float4 x1 = has1 ? State4(r, a, t, i0 + 512) : float4{};
+#pragma unroll
+    for (int j = 0; j < Queries; ++j) {
+      const float w = weights[j][a];
+      y0[j] = {fmaf(w, x0.x, y0[j].x), fmaf(w, x0.y, y0[j].y), fmaf(w, x0.z, y0[j].z),
+               fmaf(w, x0.w, y0[j].w)};
+      if (has1)
+        y1[j] = {fmaf(w, x1.x, y1[j].x), fmaf(w, x1.y, y1[j].y), fmaf(w, x1.z, y1[j].z),
+                 fmaf(w, x1.w, y1[j].w)};
+    }
+  }
+  auto store = [&](int j, int i, float4 y, float inv) {
+    const int dst = (j * r.tokens + t) * (kChannels / 4) + i;
+    if (p.normalized) {
+      const float4 w = LoadB4(p.norm_weights[j], i);
+      auto* out = static_cast<__nv_bfloat162*>(p.normalized) + 2 * dst;
+      out[0] = __floats2bfloat162_rn(y.x * inv * w.x, y.y * inv * w.y);
+      out[1] = __floats2bfloat162_rn(y.z * inv * w.z, y.w * inv * w.w);
+    } else
+      reinterpret_cast<float4*>(r.y)[dst] = y;
+  };
+#pragma unroll
+  for (int j = 0; j < Queries; ++j) {
+    float c0 = __fadd_rn(0.f, __fmul_rn(y0[j].x, y0[j].x));
+    float c1 = __fadd_rn(0.f, __fmul_rn(y0[j].y, y0[j].y));
+    float c2 = __fadd_rn(0.f, __fmul_rn(y0[j].z, y0[j].z));
+    float c3 = __fadd_rn(0.f, __fmul_rn(y0[j].w, y0[j].w));
+    if (has1) {
+      c0 = __fadd_rn(c0, __fmul_rn(y1[j].x, y1[j].x));
+      c1 = __fadd_rn(c1, __fmul_rn(y1[j].y, y1[j].y));
+      c2 = __fadd_rn(c2, __fmul_rn(y1[j].z, y1[j].z));
+      c3 = __fadd_rn(c3, __fmul_rn(y1[j].w, y1[j].w));
+    }
+    sums[i0] = (((0.f + c0) + c1) + c2) + c3;
+    __syncthreads();
+    for (int d = 256; d; d /= 2) {
+      if (i0 < d) sums[i0] += sums[i0 + d];
+      __syncthreads();
+    }
+    const float inv = rsqrtf(__fadd_rn(__fmul_rn(sums[0], 1.f / kChannels), 1e-6f));
+    if (!i0 && p.inv_rms_out) p.inv_rms_out[j * r.tokens + t] = inv;
+    store(j, i0, y0[j], inv);
+    if (has1) store(j, i0 + 512, y1[j], inv);
+    __syncthreads();
+  }
+}
+
+__global__ void MixNorm(MixParams p, const void* norm_weight, void* norm_out) {
+  __shared__ float sums[512];
+  const int t = blockIdx.x, i0 = threadIdx.x;
+  const bool has1 = i0 < (kChannels / 4 - 512);
+  auto mix4 = [&](int idx) -> float4 {
+    const float4 xv = reinterpret_cast<const float4*>(p.x)[idx];
+    const float4 mv = reinterpret_cast<const float4*>(p.message)[idx];
+    const float4 fv = reinterpret_cast<const float4*>(p.forget)[idx];
+    const float4 gv = reinterpret_cast<const float4*>(p.gain)[idx];
+    return {
+        __fadd_rn(__fmul_rn(1.f - tanhf(fv.x), xv.x), __fmul_rn(tanhf(gv.x), mv.x)),
+        __fadd_rn(__fmul_rn(1.f - tanhf(fv.y), xv.y), __fmul_rn(tanhf(gv.y), mv.y)),
+        __fadd_rn(__fmul_rn(1.f - tanhf(fv.z), xv.z), __fmul_rn(tanhf(gv.z), mv.z)),
+        __fadd_rn(__fmul_rn(1.f - tanhf(fv.w), xv.w), __fmul_rn(tanhf(gv.w), mv.w)),
+    };
+  };
+  const int row = t * (kChannels / 4);
+  const float4 y0 = mix4(row + i0);
+  const float4 y1 = has1 ? mix4(row + i0 + 512) : float4{};
+  float c0 = __fadd_rn(0.f, __fmul_rn(y0.x, y0.x));
+  float c1 = __fadd_rn(0.f, __fmul_rn(y0.y, y0.y));
+  float c2 = __fadd_rn(0.f, __fmul_rn(y0.z, y0.z));
+  float c3 = __fadd_rn(0.f, __fmul_rn(y0.w, y0.w));
+  if (has1) {
+    c0 = __fadd_rn(c0, __fmul_rn(y1.x, y1.x));
+    c1 = __fadd_rn(c1, __fmul_rn(y1.y, y1.y));
+    c2 = __fadd_rn(c2, __fmul_rn(y1.z, y1.z));
+    c3 = __fadd_rn(c3, __fmul_rn(y1.w, y1.w));
+  }
+  sums[i0] = (((0.f + c0) + c1) + c2) + c3;
+  __syncthreads();
+  for (int d = 256; d; d /= 2) {
+    if (i0 < d) sums[i0] += sums[i0 + d];
+    __syncthreads();
+  }
+  const float inv = rsqrtf(__fadd_rn(__fmul_rn(sums[0], 1.f / kChannels), 1e-6f));
+  auto store = [&](int i, float4 y) {
+    const float4 w = LoadB4(norm_weight, i);
+    auto* out = static_cast<__nv_bfloat162*>(norm_out) + 2 * (row + i);
+    out[0] = __floats2bfloat162_rn(y.x * inv * w.x, y.y * inv * w.y);
+    out[1] = __floats2bfloat162_rn(y.z * inv * w.z, y.w * inv * w.w);
+  };
+  store(i0, y0);
+  if (has1) store(i0 + 512, y1);
+}
+
 __device__ float SplitInvRms(const volatile float* partial_ss) {
   float ss = partial_ss[threadIdx.x % 32];
   for (int d = 16; d; d /= 2) ss += __shfl_down_sync(0xffffffff, ss, d);
@@ -438,6 +615,13 @@ __global__ void BlockResidualNorm(const __grid_constant__ FastResidualParams p,
   static_cast<B4*>(p.normalized)[dst] = {lo, hi};
 }
 }  // namespace
+int flint_message_gate_mix_norm(MixParams p, const void* norm_weight, void* norm_out, int tokens,
+                                int width, void* s) {
+  if (width != kChannels || tokens <= 0 || !norm_weight || !norm_out) return cudaErrorInvalidValue;
+  MixNorm<<<tokens, 512, 0, static_cast<cudaStream_t>(s)>>>(p, norm_weight, norm_out);
+  return cudaGetLastError();
+}
+
 size_t flint_block_residual_scratch_bytes(int tokens) {
   if (tokens < 1 || tokens > 16) return 0;
   size_t bytes = StatsCount(tokens) * sizeof(float);
@@ -460,7 +644,22 @@ int flint_block_residual_fast(FastResidualParams p, void* scratch, void* s) {
     return cudaErrorInvalidValue;
   auto stream = static_cast<cudaStream_t>(s);
   if (r.tokens > 16) {
-    BlockResidualApply<true><<<r.tokens, 512, 0, stream>>>(p, nullptr);
+    switch (r.queries) {
+      case 1:
+        BlockResidualPrefill<1><<<r.tokens, 512, 0, stream>>>(p);
+        break;
+      case 2:
+        BlockResidualPrefill<2><<<r.tokens, 512, 0, stream>>>(p);
+        break;
+      case 3:
+        BlockResidualPrefill<3><<<r.tokens, 512, 0, stream>>>(p);
+        break;
+      case 4:
+        BlockResidualPrefill<4><<<r.tokens, 512, 0, stream>>>(p);
+        break;
+      default:
+        return cudaErrorInvalidValue;
+    }
   } else {
     if (!scratch) return cudaErrorInvalidValue;
     dim3 grid(ResidualSplits(r.tokens), r.tokens);

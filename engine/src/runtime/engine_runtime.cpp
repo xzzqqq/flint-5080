@@ -147,25 +147,30 @@ class ModelExecutor {
         target_scratch_(scratch_.view()),
         draft_scratch_(active_ ? DFlash2Runner::ReserveScratch(target_scratch_)
                                : ScratchArenaView{}),
-        io_(ScratchArena::Allocate(rows_ *
-                                       (model::kHiddenSize * sizeof(uint16_t) + sizeof(int32_t)) +
-                                   kVocab * sizeof(float) * (active_ ? kBlock : 1) + 2048 +
-                                   (active_ ? rows_ * kTap * sizeof(uint16_t) : 0))),
+        io_(ScratchArena::Allocate(
+            rows_ * (model::kHiddenSize * sizeof(uint16_t) + 2 * sizeof(int32_t)) +
+            kVocab * sizeof(float) * (active_ ? kBlock : 1) + 2048 +
+            (active_ ? rows_ * kTap * sizeof(uint16_t) : 0))),
         cache_(AllocatePrefixCache(cfg, model_config(), active_)),
-        host_ids_(AllocatePinned<int32_t>(rows_)),
+        host_ids_(AllocatePinned<int32_t>(2 * rows_)),
         host_logits_(AllocatePinned<float>(kVocab)),
         kv_(KvStateArena::Allocate(model_config(), cfg.max_context, active_, cfg.full_kv_format)),
         runner_(weights_.view(), kv_.view(), target_scratch_, stream,
                 cfg.match_batched_reductions) {
     ScratchWorkspace ws(io_.view());
-    ids_ = ws.Take<int32_t>(rows_);
+    ids_ = ws.Take<int32_t>(2 * rows_);
     hidden_ = ws.Take<uint16_t>(rows_ * model::kHiddenSize);
     logits_ = ws.Take<float>(kVocab * (active_ ? kBlock : 1));
     next_ = ws.Take<int32_t>(active_ ? kBlock : 1);
+    for (auto& ev : prefill_done_) CheckCuda(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
     if (active_) {
       taps_ = ws.Take<uint16_t>(rows_ * kTap);
       speculative_.emplace(weights_.view(), kv_.view(), draft_scratch_, runner_);
     }
+  }
+  ~ModelExecutor() {
+    for (auto ev : prefill_done_)
+      if (ev) cudaEventDestroy(ev);
   }
 
   [[nodiscard]] const ModelConfig& model_config() const { return weights_.view().config; }
@@ -182,7 +187,7 @@ class ModelExecutor {
  private:
   enum class Phase { kPrefill, kDecode };
   int32_t Forward(RequestParams&, std::span<const int32_t> input, uint32_t position, Phase,
-                  bool head, bool capture_taps);
+                  bool head, bool capture_taps, bool async_prefill = false, int id_slot = 0);
   int32_t Sample(RequestParams& params, std::span<const float> logits) {
     return sampler_.Sample(logits, params.temperature, params.top_k, params.top_p, params.seed);
   }
@@ -218,15 +223,19 @@ class ModelExecutor {
   int32_t *ids_, *next_;
   uint16_t* hidden_;
   float* logits_;
+  cudaEvent_t prefill_done_[2]{};
   mutable std::mutex graph_mutex_;
   ForwardGraphStats graphs_{};
 };
 
 int32_t ModelExecutor::Forward(RequestParams& params, std::span<const int32_t> input,
-                               uint32_t position, Phase phase, bool head, bool capture_taps) {
-  std::ranges::copy(input, host_ids_.get());
+                               uint32_t position, Phase phase, bool head, bool capture_taps,
+                               bool async_prefill, int id_slot) {
+  auto* host_slot = host_ids_.get() + size_t(id_slot) * rows_;
+  auto* dev_slot = ids_ + size_t(id_slot) * rows_;
+  std::ranges::copy(input, host_slot);
   CheckCuda(
-      cudaMemcpyAsync(ids_, host_ids_.get(), input.size_bytes(), cudaMemcpyHostToDevice, stream_));
+      cudaMemcpyAsync(dev_slot, host_slot, input.size_bytes(), cudaMemcpyHostToDevice, stream_));
   const bool decode = phase == Phase::kDecode;
   const bool stochastic = params.temperature > 0;
   const ForwardRunSpec spec{.end_visit = model::kNumLogicalVisits,
@@ -236,7 +245,7 @@ int32_t ModelExecutor::Forward(RequestParams& params, std::span<const int32_t> i
                             .reset_kv = position == 0,
                             .seq_len = static_cast<uint32_t>(input.size()),
                             .pos_offset = position,
-                            .d_input_ids = ids_,
+                            .d_input_ids = dev_slot,
                             .d_hidden_out = hidden_,
                             .d_logits_out = logits_,
                             .d_next_token = next_,
@@ -244,6 +253,10 @@ int32_t ModelExecutor::Forward(RequestParams& params, std::span<const int32_t> i
   const ForwardOptions opts{
       .use_cuda_graph = decode && config_.use_cuda_graph,
       .return_logits = head && (stochastic || (!decode && cache_.has_snapshots()))};
+  if (async_prefill && !head) {
+    runner_.RunAsync(spec, opts);
+    return -1;
+  }
   const auto out = runner_.Run(spec, opts);
   if (opts.use_cuda_graph) PublishGraphs();
   if (!opts.return_logits) return out.next_token_id;
@@ -268,7 +281,13 @@ DecodeState ModelExecutor::Prefill(Request& r) {
     cache_.OnKvWrite(pos);
     uint32_t last_complete_pos = pos;
     uint32_t draft_contiguous_from = model::DraftContextStart(pos);
+    bool slot_pending[2]{false, false};
+    int slot = 0;
     while (pos < prompt.size() && !r.cancelled) {
+      if (slot_pending[slot]) {
+        CheckCuda(cudaEventSynchronize(prefill_done_[slot]));
+        slot_pending[slot] = false;
+      }
       uint32_t chunk = std::min(config_.prefill_chunk_size, uint32_t(prompt.size()) - pos);
       if (plan.pin_pos > pos) chunk = std::min(chunk, plan.pin_pos - pos);
       auto input = prompt.subspan(pos, chunk);
@@ -278,9 +297,17 @@ DecodeState ModelExecutor::Prefill(Request& r) {
           cache_.has_snapshots() && end <= plan.pin_pos ? plan.pin_pos : prompt.size();
       const uint32_t lo = std::max(pos, model::DraftContextStart(target_end));
       const bool capture = active_ && lo < end;
-      token = Forward(r.params, input, pos, Phase::kPrefill, last, capture);
+      const bool async_chunk = !last && !(cache_.has_snapshots() && end == plan.pin_pos);
+      token = Forward(r.params, input, pos, Phase::kPrefill, last, capture, async_chunk, slot);
       if (capture)
         speculative_->draft().StoreContextKv(taps_ + size_t(lo - pos) * kTap, end - lo, lo);
+      if (async_chunk) {
+        CheckCuda(cudaEventRecord(prefill_done_[slot], stream_));
+        slot_pending[slot] = true;
+        slot ^= 1;
+      } else {
+        slot_pending[0] = slot_pending[1] = false;
+      }
       if (lo > pos) draft_contiguous_from = std::min(lo, end);
       if (draft_contiguous_from <= model::DraftContextStart(end)) last_complete_pos = end;
       ++r.prefill_chunks;
@@ -294,6 +321,7 @@ DecodeState ModelExecutor::Prefill(Request& r) {
         copied_state = true;
       }
     }
+    if (slot_pending[0] || slot_pending[1]) CheckCuda(cudaStreamSynchronize(stream_));
     if (active_ && r.cancelled && pos != last_complete_pos) {
       cache_.OnKvWrite(last_complete_pos);
       // The live convolution and ring states have advanced beyond the rewind.

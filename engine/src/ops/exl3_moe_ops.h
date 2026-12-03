@@ -3,7 +3,7 @@
 #include "exl3_ops.h"
 #include "moe_ops.h"
 
-inline constexpr int kMoeMmaPrefillRows = 16;
+inline constexpr int kMoeMmaPrefillRows = 24;
 // Narrow batches rarely route enough rows to one expert to reuse its decoded weights.
 inline constexpr int flint_moe_mma_tile_rows(int tokens) {
   return tokens <= 32 ? 4 : kMoeMmaPrefillRows;

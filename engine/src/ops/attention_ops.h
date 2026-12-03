@@ -79,6 +79,8 @@ int flint_k_l2_clip(ClipParams p, void* cuda_stream);
 int flint_rel_norm_clip(ClipParams p, void* cuda_stream);
 int flint_kv_cache_write(CacheParams p, void* cuda_stream);
 int flint_attention_splits(int capacity);
+int flint_target_attention_splits(int capacity, int tokens, int sliding,
+                                  int match_batched_reductions);
 int flint_bidirectional_attention(AttentionParams p, int first, int splits, void* cuda_stream);
 int flint_attention_forward(AttentionParams p, void* cuda_stream);
 int flint_gated_mul_sigmoid(GateMulParams p, void* cuda_stream);

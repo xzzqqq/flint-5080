@@ -91,19 +91,8 @@ __device__ void LoadDenseSegmentedTrellis(const short* trellis, int segment, int
   if (lane < 16) load(src + 32, high);
 }
 
-__device__ inline void DecodeFragment12(unsigned low, unsigned high, unsigned (&a)[4]) {
-  int lane = threadIdx.x % 32, base = (lane / 2) * 3;
-  auto word = [&](int index) {
-    unsigned lo = __shfl_sync(0xffffffff, low, index & 31);
-    unsigned hi = __shfl_sync(0xffffffff, high, index & 31);
-    return index < 32 ? lo : hi;
-  };
-  bool odd = lane & 1;
-  unsigned prev = word(odd ? base + 1 : (base ? base - 1 : 47));
-  unsigned curr = word(base + (odd ? 2 : 0));
-  unsigned peer = __shfl_xor_sync(0xffffffff, prev, 1);
-  unsigned history = odd ? prev : __funnelshift_l(curr, prev, 16);
-  unsigned upcoming = odd ? curr : __funnelshift_l(peer, curr, 16);
+__device__ inline void DecodeFragment12Window(unsigned history, unsigned upcoming,
+                                              unsigned (&a)[4]) {
 #pragma unroll
   for (int pair = 0; pair < 4; ++pair) {
     unsigned bits[2];
@@ -121,6 +110,22 @@ __device__ inline void DecodeFragment12(unsigned low, unsigned high, unsigned (&
   }
 }
 
+__device__ inline void DecodeFragment12(unsigned low, unsigned high, unsigned (&a)[4]) {
+  int lane = threadIdx.x % 32, base = (lane / 2) * 3;
+  auto word = [&](int index) {
+    unsigned lo = __shfl_sync(0xffffffff, low, index & 31);
+    unsigned hi = __shfl_sync(0xffffffff, high, index & 31);
+    return index < 32 ? lo : hi;
+  };
+  bool odd = lane & 1;
+  unsigned prev = word(odd ? base + 1 : (base ? base - 1 : 47));
+  unsigned curr = word(base + (odd ? 2 : 0));
+  unsigned peer = __shfl_xor_sync(0xffffffff, prev, 1);
+  unsigned history = odd ? prev : __funnelshift_l(curr, prev, 16);
+  unsigned upcoming = odd ? curr : __funnelshift_l(peer, curr, 16);
+  DecodeFragment12Window(history, upcoming, a);
+}
+
 // Lane order of the two FP16 B fragments (high part and scaled residual).
 __device__ inline size_t FragmentOffset(size_t row, int k, int col, int low) {
   int j = col % 32;
@@ -135,6 +140,35 @@ __device__ inline void ApplyMma(const unsigned (&a)[4], const unsigned (&input)[
       "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
       : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
       : "r"(a[0]), "r"(a[2]), "r"(a[1]), "r"(a[3]), "r"(input[0]), "r"(input[1]));
+}
+
+constexpr int kPrefillHalfDrain = 4;
+
+__device__ inline __half2 PackPrefillHalf(float x, float y) {
+  // Trellis weights have magnitude below 4. At most 64 products of magnitude
+  // 4 * 128 fit comfortably in the FP16 accumulator, even with rounding.
+  return __floats2half2_rn(fminf(fmaxf(x, -128.f), 128.f), fminf(fmaxf(y, -128.f), 128.f));
+}
+
+__device__ inline void ApplyMmaHalf(const unsigned (&a)[4], const unsigned (&b)[2],
+                                    unsigned (&acc)[2]) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+      "{%0,%1},{%2,%3,%4,%5},{%6,%7},{%0,%1};"
+      : "+r"(acc[0]), "+r"(acc[1])
+      : "r"(a[0]), "r"(a[2]), "r"(a[1]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+__device__ inline void DrainMmaHalf(unsigned (&chunk)[2], float (&acc)[4]) {
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    __half2_raw pair{static_cast<unsigned short>(chunk[j]),
+                     static_cast<unsigned short>(chunk[j] >> 16)};
+    float2 values = __half22float2(pair);
+    acc[2 * j] += values.x;
+    acc[2 * j + 1] += values.y;
+    chunk[j] = 0;
+  }
 }
 
 }  // namespace flint::exl3
