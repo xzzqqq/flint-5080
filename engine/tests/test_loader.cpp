@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <type_traits>
 
@@ -60,7 +61,7 @@ void WriteFile(const fs::path& path, std::string_view header, std::string_view p
 }
 void TestFile(const fs::path& path) {
   const auto header =
-      R"({"__metadata__":{"test":"\uD83D\uDE42"},"b":{"dtype":"U8","shape":[2],"data_offsets":[4,6]},"a":{"dtype":"F32","shape":[],"data_offsets":[0,4]},"empty":{"dtype":"BOOL","shape":[0],"data_offsets":[6,6]}})";
+      R"({"__metadata__":{"test":"\uD83D\uDE42"},"b":{"dtype":"F8_E4M3","shape":[2],"data_offsets":[4,6]},"a":{"dtype":"F32","shape":[],"data_offsets":[0,4]},"empty":{"dtype":"BOOL","shape":[0],"data_offsets":[6,6]}})";
   WriteFile(path, header, "abcdef");
   {
     auto file = SafetensorsFile::Open(path);
@@ -69,6 +70,7 @@ void TestFile(const fs::path& path) {
             "valid header");
     auto a = file.Find("a"), b = file.Find("b");
     Require(a && b && !file.Find("absent") && a->dtype == TensorDType::kF32 &&
+                b->dtype == TensorDType::kF8E4M3 && TensorDTypeBytes(b->dtype) == 1 &&
                 b->shape == std::vector<int64_t>{2},
             "tensor lookup");
     auto src = file.Bytes(*a);
@@ -245,6 +247,26 @@ void TestBadWeights(const fs::path& dir) {
     WriteFile(path, header, payload);
     Reject(reason, [&] { WeightsArena::Load(dir); });
   };
+  check(R"({"model.llm.unembed.weight":{"dtype":"F8_E4M3","shape":[1],"data_offsets":[0,1]}})", "x",
+        "invalid FP8 scale");
+  check(
+      R"({"model.llm.unembed.weight":{"dtype":"F8_E4M3","shape":[1],"data_offsets":[0,1]},"model.llm.unembed.weight_scale":{"dtype":"F32","shape":[1,1],"data_offsets":[1,5]}})",
+      "xxxxx", "invalid FP8 scale");
+  // Validate the real unembed dimensions without allocating or transferring a
+  // vocabulary-sized fixture. Valid pairs advance to the missing target fields.
+  for (int block : {32, 64, 128}) {
+    constexpr size_t rows = 201024, width = 2304, bytes = rows * width;
+    size_t end = bytes + 4 * bytes / block;
+    std::ostringstream header;
+    header
+        << R"({"model.llm.unembed.weight":{"dtype":"F8_E4M3","shape":[201024,2304],"data_offsets":[0,)"
+        << bytes << R"(]},"model.llm.unembed.weight_scale":{"dtype":"F32","shape":[201024,)"
+        << width / block << R"(],"data_offsets":[)" << bytes << "," << end << "]}}";
+    WriteFile(path, header.str(), "");
+    fs::resize_file(path, fs::file_size(path) + end);
+    Reject(block == 32 ? "unsupported FP8 block size" : "missing tensor",
+           [&] { WeightsArena::Load(dir); });
+  }
   check("{}", "", "missing tensor");
   check(R"({"__metadata__":{"layout_tag":"raw_exl3"}})", "", "missing tensor");
   check(R"({"__metadata__":{"layout_tag":"moe_attn_segmented"}})", "", "missing tensor");
@@ -383,17 +405,55 @@ void CheckExperts(const ModelWeightsView& w) {
       }
 }
 
-void TestModel(const fs::path& dir) {
+void TestDraftBinding(const ModelWeightsView& model, const fs::path& dir) {
+  auto file = SafetensorsFile::Open(dir / "model.safetensors");
+  const auto& draft = model.draft;
+  auto matrix = [&](const std::string& name, const void* bf16, Fp8MatrixView fp8, bool packed) {
+    const auto* entry = file.Find(name);
+    Require(entry && entry->shape.size() == 2, name);
+    if (packed) {
+      Require(!bf16 && entry->dtype == TensorDType::kF8E4M3 && fp8.k == entry->shape[1] &&
+                  fp8.n == entry->shape[0] && (fp8.block_k == 128 || fp8.block_k == 64),
+              "FP8 draft binding " + name);
+      Compare(file, name.c_str(), fp8.data);
+      Compare(file, (name + "_scale").c_str(), fp8.scale);
+    } else {
+      Require(!fp8.data && !fp8.scale && entry->dtype == TensorDType::kBF16, name);
+      Aligned(bf16);
+    }
+  };
+  matrix("fc.weight", draft.fc, draft.fc_fp8, draft.weights_fp8);
+  for (int i = 0; i < 5; ++i) {
+    auto& l = draft.layers[i];
+    auto prefix = "layers." + std::to_string(i) + ".";
+    matrix(prefix + "self_attn.q_proj.weight", l.q_proj, l.q_proj_fp8, draft.weights_fp8);
+    matrix(prefix + "self_attn.k_proj.weight", l.k_proj, l.k_proj_fp8, draft.weights_fp8);
+    matrix(prefix + "self_attn.v_proj.weight", l.v_proj, l.v_proj_fp8, draft.weights_fp8);
+    matrix(prefix + "self_attn.o_proj.weight", l.o_proj, l.o_proj_fp8, draft.weights_fp8);
+    matrix(prefix + "mlp.gate_proj.weight", l.gate_proj, l.gate_proj_fp8, draft.weights_fp8);
+    matrix(prefix + "mlp.up_proj.weight", l.up_proj, l.up_proj_fp8, draft.weights_fp8);
+    matrix(prefix + "mlp.down_proj.weight", l.down_proj, l.down_proj_fp8, draft.weights_fp8);
+  }
+  if (file.Find("unembed.weight")) matrix("unembed.weight", nullptr, draft.unembed_fp8, true);
+}
+void TestModel(const fs::path& dir, const fs::path& draft_dir) {
   const size_t before = FreeBytes();
   size_t peak_free = 0;
   {
     auto start = std::chrono::steady_clock::now();
-    auto weights = WeightsArena::Load(dir);
+    auto weights = WeightsArena::Load(dir, nullptr, draft_dir);
     double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     const auto& w = weights.view();
     CheckExperts(w);
-    Require(w.mapped_tensor_count == 25582 && w.verified_mul1_count == 6264, "real tensor counts");
+    size_t draft_count = 0;
+    if (!draft_dir.empty()) {
+      TestDraftBinding(w, draft_dir);
+      draft_count = SafetensorsFile::Open(draft_dir / "model.safetensors").tensors().size();
+    }
+    Require(w.mapped_tensor_count == 25582 + draft_count + (w.unembed_fp8.data != nullptr) &&
+                w.verified_mul1_count == 6264,
+            "real tensor counts");
     auto scratch = ScratchArena::Allocate();
     const size_t kv_budget = FreeBytes();
     auto kv = KvStateArena::Allocate(w.config, 65536);
@@ -429,7 +489,12 @@ void TestModel(const fs::path& dir) {
               << " available_KV_budget_B=" << kv_budget << " max_tokens_available="
               << KvStateArena::MaxFullSeqLenForBudget(w.config, kv_budget) << "\n";
     Compare(file, "model.llm.embed.weight", w.embed_weight);
-    Compare(file, "model.llm.unembed.weight", w.unembed_weight);
+    if (w.unembed_fp8.data) {
+      Require(!w.unembed_weight, "unexpected BF16 unembed");
+      Compare(file, "model.llm.unembed.weight", w.unembed_fp8.data);
+      Compare(file, "model.llm.unembed.weight_scale", w.unembed_fp8.scale);
+    } else
+      Compare(file, "model.llm.unembed.weight", w.unembed_weight);
     Compare(file, "0.self_attn.q_proj.linear.trellis", w.layers[0].q_proj.trellis);
     Compare(file, "0.experts.gate_up_proj.0.trellis", w.layers[0].gate_up_proj[0].trellis);
     Compare(file, "0.experts.gate_up_proj.1.trellis", w.layers[0].gate_up_proj[1].trellis);
@@ -455,12 +520,15 @@ void TestModel(const fs::path& dir) {
 int main(int argc, char** argv) {
   try {
     const char* dir = std::getenv("FLINT_TEST_MODEL_DIR");
+    fs::path draft_dir;
     const char* golden = std::getenv("FLINT_TEST_GOLDEN_FILE");
     for (int i = 1; i < argc; ++i) {
       std::string_view opt = argv[i];
       Require(++i < argc, "missing option value");
       if (opt == "--model-dir")
         dir = argv[i];
+      else if (opt == "--draft-dir")
+        draft_dir = argv[i];
       else if (opt == "--golden-file")
         golden = argv[i];
       else
@@ -473,7 +541,7 @@ int main(int argc, char** argv) {
     Cuda(cudaFree(nullptr));
     TestFixedSnapshot();
     TestArenas(config);
-    if (dir) TestModel(dir);
+    if (dir) TestModel(dir, draft_dir);
     if (golden) {
       auto file = SafetensorsFile::Open(golden);
       Require(!file.tensors().empty(), "empty golden file");

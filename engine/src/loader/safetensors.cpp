@@ -31,9 +31,9 @@ struct TypeInfo {
   std::string_view name;
   size_t bytes;
 };
-constexpr TypeInfo kTypes[] = {{"BF16", 2}, {"F16", 2}, {"F32", 4}, {"F64", 8},
-                               {"I16", 2},  {"I32", 4}, {"I64", 8}, {"U8", 1},
-                               {"U16", 2},  {"U32", 4}, {"BOOL", 1}};
+constexpr TypeInfo kTypes[] = {{"BF16", 2}, {"F16", 2}, {"F32", 4},  {"F64", 8},
+                               {"I16", 2},  {"I32", 4}, {"I64", 8},  {"U8", 1},
+                               {"U16", 2},  {"U32", 4}, {"BOOL", 1}, {"F8_E4M3", 1}};
 D ParseType(const std::string& name) {
   for (size_t i = 0; i < std::size(kTypes); ++i)
     if (kTypes[i].name == name) return static_cast<D>(i);

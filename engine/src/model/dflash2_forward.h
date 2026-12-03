@@ -4,6 +4,7 @@
 #include "ops/gemm_cublas.h"
 
 struct DFlash2StoreParams;
+struct DFlash2Fp8StoreParams;
 
 namespace flint {
 class InklingRunner;
@@ -39,6 +40,7 @@ class DFlash2Runner {
   void Draft(const ForwardDraftSpec&, ForwardDraftResult&, DFlash2Capture* = nullptr);
 
  private:
+  DFlash2Fp8StoreParams Fp8Store(const DFlash2StoreParams&) const;
   void EnqueueSmallStore(DFlash2StoreParams params, const void* taps);
   struct {
     const void* taps{};

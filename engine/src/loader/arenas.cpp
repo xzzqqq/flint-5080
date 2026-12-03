@@ -40,6 +40,28 @@ class Fields {
     Insert(name, {dtype, std::move(shape),
                   [&dst](const void* address) { dst = static_cast<const T*>(address); }});
   }
+  void Dense(const SafetensorsFile& file, const std::string& name, uint32_t n, uint32_t k, bool fp8,
+             const void*& bf16, Fp8MatrixView& packed) {
+    if (!fp8) {
+      Add(name, D::kBF16, {n, k}, bf16);
+      return;
+    }
+    Fp8(file, name, n, k, packed);
+  }
+  void Fp8(const SafetensorsFile& file, const std::string& name, uint32_t n, uint32_t k,
+           Fp8MatrixView& packed) {
+    const auto scale_name = name + "_scale";
+    const auto* scales = file.Find(prefix_ + scale_name);
+    if (!scales || scales->dtype != D::kF32 || scales->shape.size() != 2 || scales->shape[0] != n ||
+        scales->shape[1] <= 0 || k % scales->shape[1] != 0)
+      throw std::runtime_error("invalid FP8 scale " + prefix_ + scale_name);
+    const auto block = k / scales->shape[1];
+    if (block != 64 && block != 128)
+      throw std::runtime_error("unsupported FP8 block size for " + prefix_ + name);
+    packed = {.k = k, .n = n, .block_k = static_cast<uint16_t>(block)};
+    Add(name, D::kF8E4M3, {n, k}, packed.data);
+    Add(scale_name, D::kF32, {n, k / block}, packed.scale);
+  }
   void Matrix(const std::string& name, uint32_t k, uint32_t n, uint8_t k2, Exl3MatrixView& dst,
               bool segmented = false) {
     dst.k = k;
@@ -64,14 +86,20 @@ class Fields {
   std::string prefix_;
 };
 
-Schema WeightSchema(ModelWeightsView& model, bool segmented, bool attention) {
+bool IsFp8(const SafetensorsFile& file, const char* name) {
+  const auto* entry = file.Find(name);
+  return entry && entry->dtype == D::kF8E4M3;
+}
+
+Schema WeightSchema(const SafetensorsFile& file, ModelWeightsView& model, bool segmented,
+                    bool attention) {
   Schema schema;
   Fields global(schema, "model.llm.");
   global.Add("embed.weight", D::kBF16, {model::kVocabSize, model::kHiddenSize}, model.embed_weight);
   global.Add("embed_norm.weight", D::kBF16, {model::kHiddenSize}, model.embed_norm_weight);
   global.Add("norm.weight", D::kBF16, {model::kHiddenSize}, model.final_norm_weight);
-  global.Add("unembed.weight", D::kBF16, {model::kVocabSize, model::kHiddenSize},
-             model.unembed_weight);
+  global.Dense(file, "unembed.weight", model::kVocabSize, model::kHiddenSize,
+               IsFp8(file, "model.llm.unembed.weight"), model.unembed_weight, model.unembed_fp8);
   global.Add("attn_res.output_query", D::kF32, {model::kHiddenSize}, model.output_query);
   global.Add("middle_cycle_cross_pass_queries", D::kF32,
              {2 * (model::kLoopCoreEnd - model::kLoopCoreStart), model::kHiddenSize},
@@ -157,10 +185,13 @@ Schema WeightSchema(ModelWeightsView& model, bool segmented, bool attention) {
   return schema;
 }
 
-Schema DraftSchema(DraftWeightsView& w) {
+Schema DraftSchema(const SafetensorsFile& file, DraftWeightsView& w) {
   Schema schema;
   Fields f(schema, "");
-  f.Add("fc.weight", D::kBF16, {2304, 9216}, w.fc);
+  w.weights_fp8 = IsFp8(file, "fc.weight");
+  f.Dense(file, "fc.weight", 2304, 9216, w.weights_fp8, w.fc, w.fc_fp8);
+  if (file.Find("unembed.weight"))
+    f.Fp8(file, "unembed.weight", model::kVocabSize, model::kHiddenSize, w.unembed_fp8);
   f.Add("hidden_norm.weight", D::kBF16, {2304}, w.hidden_norm);
   f.Add("norm.weight", D::kBF16, {2304}, w.norm);
   f.Add("candidate_selector.hidden_projection.weight", D::kBF16, {256, 2304}, w.projection);
@@ -175,15 +206,17 @@ Schema DraftSchema(DraftWeightsView& w) {
     layer.Add("mlp_conv.kernel_projection.weight", D::kBF16, {576, 2304}, l.mlp_kernel);
     layer.Add("input_layernorm.weight", D::kBF16, {2304}, l.input_layernorm);
     layer.Add("post_attention_layernorm.weight", D::kBF16, {2304}, l.post_attention_layernorm);
-    layer.Add("self_attn.q_proj.weight", D::kBF16, {4096, 2304}, l.q_proj);
-    layer.Add("self_attn.k_proj.weight", D::kBF16, {1024, 2304}, l.k_proj);
-    layer.Add("self_attn.v_proj.weight", D::kBF16, {1024, 2304}, l.v_proj);
-    layer.Add("self_attn.o_proj.weight", D::kBF16, {2304, 4096}, l.o_proj);
+    layer.Dense(file, "self_attn.q_proj.weight", 4096, 2304, w.weights_fp8, l.q_proj, l.q_proj_fp8);
+    layer.Dense(file, "self_attn.k_proj.weight", 1024, 2304, w.weights_fp8, l.k_proj, l.k_proj_fp8);
+    layer.Dense(file, "self_attn.v_proj.weight", 1024, 2304, w.weights_fp8, l.v_proj, l.v_proj_fp8);
+    layer.Dense(file, "self_attn.o_proj.weight", 2304, 4096, w.weights_fp8, l.o_proj, l.o_proj_fp8);
     layer.Add("self_attn.q_norm.weight", D::kBF16, {128}, l.q_norm);
     layer.Add("self_attn.k_norm.weight", D::kBF16, {128}, l.k_norm);
-    layer.Add("mlp.gate_proj.weight", D::kBF16, {6912, 2304}, l.gate_proj);
-    layer.Add("mlp.up_proj.weight", D::kBF16, {6912, 2304}, l.up_proj);
-    layer.Add("mlp.down_proj.weight", D::kBF16, {2304, 6912}, l.down_proj);
+    layer.Dense(file, "mlp.gate_proj.weight", 6912, 2304, w.weights_fp8, l.gate_proj,
+                l.gate_proj_fp8);
+    layer.Dense(file, "mlp.up_proj.weight", 6912, 2304, w.weights_fp8, l.up_proj, l.up_proj_fp8);
+    layer.Dense(file, "mlp.down_proj.weight", 2304, 6912, w.weights_fp8, l.down_proj,
+                l.down_proj_fp8);
   }
   return schema;
 }
@@ -295,14 +328,14 @@ WeightsArena WeightsArena::Load(const std::filesystem::path& dir, cudaStream_t s
   if (tag != metadata.end() && tag->second != "raw_exl3" && !segmented)
     throw std::runtime_error("unsupported weight layout_tag: " + tag->second);
   std::vector<Copy> plan;
-  PlanWeights(file, view, WeightSchema(view, segmented, attention), plan);
+  PlanWeights(file, view, WeightSchema(file, view, segmented, attention), plan);
   view.mapped_tensor_count = file.tensors().size();
   std::optional<SafetensorsFile> draft;
   if (!draft_dir.empty()) {
     view.config.draft = LoadDraftConfig(draft_dir / "config.json");
     view.config.has_draft = 1;
     draft.emplace(SafetensorsFile::Open(draft_dir / "model.safetensors"));
-    PlanWeights(*draft, view, DraftSchema(view.draft), plan);
+    PlanWeights(*draft, view, DraftSchema(*draft, view.draft), plan);
     view.has_draft = 1;
     view.mapped_tensor_count += draft->tensors().size();
   }

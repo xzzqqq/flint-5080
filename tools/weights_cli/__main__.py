@@ -30,6 +30,24 @@ def build_parser():
     repack.add_argument("--out", required=True, help="New checkpoint directory.")
     repack.add_argument("--local", action="store_true")
     repack.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    quant = subs.add_parser(
+        "quantize", help="Quantize drafter or unembed weights to blockwise FP8."
+    )
+    quant.add_argument(
+        "--draft", action="store_true", help="Convert fc and all 35 drafter layer projections."
+    )
+    quant.add_argument(
+        "--draft-unembed",
+        action="store_true",
+        help="Add the target output weights to the draft checkpoint.",
+    )
+    quant.add_argument("--unembed", action="store_true", help="Convert the target output weights.")
+    quant.add_argument("--target-path", help="BF16 target checkpoint for --draft-unembed.")
+    quant.add_argument("--block-k", type=int, default=128, choices=(64, 128))
+    quant.add_argument("--path", help="Source checkpoint directory.")
+    quant.add_argument("--out", required=True, help="New checkpoint directory.")
+    quant.add_argument("--local", action="store_true")
+    quant.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     golden = subs.add_parser("golden", help="Generate reference fixtures from a checkpoint.")
     golden.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=json_help)
     golden.add_argument("--local", action="store_true", help="Run on this host.")
@@ -60,9 +78,12 @@ def build_parser():
     )
     kld.add_argument("--case", action="append", default=[], help="Select a named case.")
     kld.add_argument("--all-positions", action="store_true", help="Include prompt positions.")
-    kld.add_argument("--chunk-size", type=positive, help="Teacher-forcing rows per forward (1–8).")
+    kld.add_argument(
+        "--chunk-size", type=positive, help="Teacher-forcing rows per forward (1–32, default 8)."
+    )
     kld.add_argument("--no-build", action="store_true")
     kld.add_argument("--local", action="store_true", help="Run on this host.")
+    kld.add_argument("--cand-path", help="Candidate checkpoint on the execution host.")
     kld.add_argument("--path", help="Checkpoint directory on the execution host.")
     chat = subs.add_parser("chat-golden", help="Generate offline HF chat and tokenizer references.")
     chat.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=json_help)

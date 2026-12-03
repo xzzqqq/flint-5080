@@ -21,7 +21,7 @@ namespace flint {
 namespace fs = std::filesystem;
 namespace {
 
-constexpr unsigned kLogitRows = 8;
+constexpr unsigned kLogitRows = 32;
 
 size_t FreeBytes() {
   size_t free, total;
@@ -117,7 +117,7 @@ Replay::Replay(DaemonConfig cfg) : config_(std::move(cfg)) {
     // the process lifetime. Warm both replay paths on two live A/B modules
     // before sampling steady-state unload losses.
     if (weights_) {
-      unsigned batch_rows = std::min(capacity_, kLogitRows);
+      unsigned batch_rows = std::min(capacity_, unsigned(kDraftBlockSize));
       CheckCuda(cudaMemsetAsync(ids_, 0, batch_rows * sizeof(int), stream_));
       const auto free_before = FreeBytes();
       auto spec = Spec(0, model::kNumLogicalVisits, 1, 0, true, true);
@@ -134,7 +134,7 @@ Replay::Replay(DaemonConfig cfg) : config_(std::move(cfg)) {
         a->Run(batch, {.return_logits = 1});
         if (draft && capacity_ >= 3) {
           spec.d_taps_out = taps_;
-          unsigned len = std::min(capacity_ - 1, kLogitRows);
+          unsigned len = std::min(capacity_ - 1, unsigned(kDraftBlockSize));
           for (auto* module : {&*a, &*b}) {
             int anchor = module->Run(spec).next_token_id;
             module->StoreContext(taps_, 1, 0);
@@ -303,7 +303,7 @@ Object Replay::Kld(const Json& q) {
   const auto start = Clock::now();
   if (!weights_) throw std::runtime_error("KLD requires a loaded model");
   const unsigned limit = std::min(capacity_, kLogitRows);
-  const auto chunk = Count(q, "chunk_size", limit, 1, limit);
+  const auto chunk = Count(q, "chunk_size", std::min(limit, 8u), 1, limit);
   const auto default_format = config_.FullKvFormatName();
   const auto ref_format = q.get<std::string>("ref_kv_format", default_format);
   const auto cand_format = q.get<std::string>("cand_kv_format", default_format);
@@ -345,7 +345,7 @@ Object Replay::Kld(const Json& q) {
   if (cases.empty()) throw std::invalid_argument("KLD requires cases");
   auto ref = q.at("so_ref").as<std::string>(), cand = q.at("so_cand").as<std::string>();
   // Load each DSO once. Only evaluated reference rows survive the module switch.
-  for (bool reference : {true, false}) {
+  auto pass = [&](bool reference) {
     auto view = kv_->view();
     view.full_kv_format = reference ? ref_kv : cand_kv;
     auto module = Load(reference ? ref : cand, &view);
@@ -356,8 +356,9 @@ Object Replay::Kld(const Json& q) {
       ResetKv();
       for (unsigned pos = 0; pos < c.ids.size();) {
         bool evaluate = pos >= c.eval_start;
-        unsigned rows = evaluate ? std::min<size_t>(chunk, c.ids.size() - pos)
-                                 : std::min({256u, capacity_, c.eval_start - pos});
+        unsigned rows =
+            evaluate ? std::min<size_t>(c.continuation_tokens ? 1u : chunk, c.ids.size() - pos)
+                     : std::min({256u, capacity_, c.eval_start - pos});
         CheckCuda(cudaMemcpyAsync(ids_, c.ids.data() + pos, rows * sizeof(int),
                                   cudaMemcpyHostToDevice, stream_));
         auto spec = Spec(0, model::kNumLogicalVisits, rows, pos, true, evaluate);
@@ -386,6 +387,26 @@ Object Replay::Kld(const Json& q) {
       if (!reference) std::vector<float>().swap(c.reference);
       c.elapsed_ms += std::chrono::duration<double, std::milli>(Clock::now() - case_start).count();
     }
+  };
+  const fs::path candidate = q.get<std::string>("cand_model_dir", config_.model_dir.string());
+  const bool swap_weights = !fs::equivalent(candidate, config_.model_dir);
+  pass(true);
+  if (swap_weights) {
+    auto reload = [&](const fs::path& dir, const fs::path& draft) {
+      CheckCuda(cudaStreamSynchronize(stream_));
+      weights_.reset();
+      weights_.emplace(WeightsArena::Load(dir, stream_, draft));
+    };
+    try {
+      reload(candidate, {});
+      pass(false);
+    } catch (...) {
+      reload(config_.model_dir, config_.draft_dir);
+      throw;
+    }
+    reload(config_.model_dir, config_.draft_dir);
+  } else {
+    pass(false);
   }
   auto report = [](const KldSummary& s) -> Object {
     return {{"nonfinite_logits", false},  // AccumulateKld rejects any NaN or infinity.
@@ -418,6 +439,8 @@ Object Replay::Kld(const Json& q) {
     total.max_abs_logit_diff = std::max(total.max_abs_logit_diff, c.metrics.max_abs_logit_diff);
   }
   auto reply = report(total.Summary());
+  reply["ref_model_dir"] = config_.model_dir.string();
+  reply["cand_model_dir"] = candidate.string();
   reply["ref_kv_format"] = ref_format;
   reply["cand_kv_format"] = cand_format;
   reply["ref"] = ref;

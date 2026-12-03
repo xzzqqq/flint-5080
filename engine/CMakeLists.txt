@@ -48,8 +48,8 @@ target_link_libraries(engine_loader PUBLIC CUDA::cudart)
 
 add_library(engine_ops OBJECT
     src/ops/exl3_linear.cu src/ops/exl3_dense_mma.cu src/ops/exl3_moe_mma.cu src/ops/exl3_moe_prefill.cu
-    src/ops/norm_embed.cu src/ops/sconv.cu src/ops/small_bf16.cu
-    src/ops/dflash2.cu src/ops/dflash2_mma.cu src/ops/spec_verify.cu src/ops/spec_rollback.cu src/ops/attention.cu src/ops/moe.cu src/ops/loop_res.cu
+    src/ops/unembed_fp8.cu src/ops/norm_embed.cu src/ops/sconv.cu src/ops/small_bf16.cu
+    src/ops/dflash2.cu src/ops/dflash2_mma.cu src/ops/dflash2_fp8_mma.cu src/ops/spec_verify.cu src/ops/spec_rollback.cu src/ops/attention.cu src/ops/moe.cu src/ops/loop_res.cu
     src/ops/gemm_cublas.cpp)
 set_target_properties(engine_ops PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(engine_ops PUBLIC src)
@@ -112,6 +112,10 @@ target_link_libraries(forge_tests PRIVATE forge_replay)
 add_dependencies(forge_tests forge-host)
 add_test(NAME forge_tests COMMAND forge_tests $<TARGET_FILE:forge-host> $<TARGET_FILE:stub_forward>)
 set_tests_properties(forge_tests PROPERTIES TIMEOUT 60)
+
+add_executable(unembed_fp8_tests tests/test_unembed_fp8.cpp)
+target_link_libraries(unembed_fp8_tests PRIVATE engine_ops engine_loader)
+add_test(NAME unembed_fp8_tests COMMAND unembed_fp8_tests)
 
 add_executable(ops_tests tests/test_ops_golden.cpp)
 target_link_libraries(ops_tests PRIVATE engine_model engine_ops engine_loader)

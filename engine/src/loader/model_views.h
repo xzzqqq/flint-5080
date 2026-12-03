@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ops/fp8_matrix.h"
+
 enum {
   FLINT_NUM_PHYSICAL_LAYERS = 24,
   FLINT_NUM_LOGICAL_VISITS = 48,
@@ -75,15 +77,20 @@ typedef struct DraftLayerWeightsView {
   const void *q_proj, *k_proj, *v_proj, *o_proj, *q_norm, *k_norm;
   const void *attention_base, *attention_kernel, *mlp_base, *mlp_kernel, *gate_proj, *up_proj,
       *down_proj;
+  Fp8MatrixView q_proj_fp8, k_proj_fp8, v_proj_fp8, o_proj_fp8, gate_proj_fp8, up_proj_fp8,
+      down_proj_fp8;
 } DraftLayerWeightsView;
 typedef struct DraftWeightsView {
   const void *fc, *hidden_norm, *norm, *projection, *predecessor, *successor;
   DraftLayerWeightsView layers[5];
+  Fp8MatrixView fc_fp8, unembed_fp8;
+  uint8_t weights_fp8;
 } DraftWeightsView;
 
 typedef struct ModelWeightsView {
   ModelConfig config;
   const void *embed_weight, *embed_norm_weight, *final_norm_weight, *unembed_weight;
+  Fp8MatrixView unembed_fp8;
   const float *output_query, *cross_pass_queries, *cross_pass_kv_queries;
   LayerWeightsView layers[FLINT_NUM_PHYSICAL_LAYERS];
   void* arena_base;

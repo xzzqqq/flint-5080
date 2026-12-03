@@ -387,6 +387,7 @@ def test_kld_sequences(tmp_path):
         (True, ["--no-build"], False, False),
         (True, ["--cand", "saved"], False, False),
         (False, [], False, False),
+        (False, ["--cand-path", "packed"], False, False),
         (False, ["--ref-kv-format", "bf16"], False, False),
         (False, ["--cand-kv-format", "bf16"], False, False),
         (True, ["--ref-kv-format", "bf16"], True, False),
@@ -407,6 +408,7 @@ def test_kld_lifecycle(cfg, resident, flags, build, failure):
                 running=resident, weights_bytes=12, model_dir="model", full_kv_format="bf16"
             )
         if op == "kld":
+            assert payload.get("cand_model_dir") == args.cand_path
             assert payload["ref_kv_format"] == args.ref_kv_format
             assert payload["cand_kv_format"] == args.cand_kv_format
             assert payload["cases"] == cases
@@ -451,6 +453,19 @@ def test_kld_rejects_undersized_resident_arena(cfg, flag, status):
         with pytest.raises(ValueError, match="forge start --full-kv-format bf16"):
             commands.kld(cfg, args, RunResult("weights kld", True, {}))
         assert call.call_count == 1
+
+
+def test_kld_rejects_resident_checkpoint_swap(cfg):
+    args = cli.build_parser().parse_args(
+        ["kld", "--local", "--path", "model", "--cand-path", "packed"]
+    )
+    with patch.object(
+        commands.forge,
+        "host_call",
+        return_value=dict(running=True, weights_bytes=12, model_dir="model"),
+    ):
+        with pytest.raises(ValueError, match="transient"):
+            commands.kld(cfg, args, RunResult("weights kld", True, {}))
 
 
 def test_kld_rejects_no_model(cfg):
