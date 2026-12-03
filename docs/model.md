@@ -20,7 +20,7 @@
 
 **Active production formats & layouts** (all standard `safetensors`, zero proprietary containers):
 
-- **Segmented EXL3 (`moe_attn_segmented`)**: Offline `weights repack` rearranges all 6,144 MoE expert matrices into `[12, N/16, 3, 4*k2, K/576, 2]` and all 120 `6.0b` Attention projections (`q/k/v/o_gate/o_proj`) into `[12, N/16, K/768, 48, 4, 2]` at zero VRAM overhead, preserving quantization bitstreams and scales. All batch widths (`T = 1..256`) run 22-bit compensated FP16 MMA with FP32 accumulation; `raw_exl3` and `match_batched_reductions` retain the canonical ordered-FP32 SIMT path.
+- **Segmented EXL3 (`moe_attn_segmented`)**: Offline `weights repack` rearranges all 6,144 MoE expert matrices into `[12, N/16, 3, 4*k2, K/576, 2]` and all 120 `6.0b` Attention projections (`q/k/v/o_gate/o_proj`) into `[12, N/16, K/768, 48, 4, 2]` at zero VRAM overhead, preserving quantization bitstreams and scales. Decode/C2 widths (`T <= 32`) run 22-bit compensated FP16 MMA with FP32 accumulation; prefill (`T > 32`) runs L2-cached 1-pass (8 rows/MMA) `f16`-accum MMA with 4-tile FP32 drains; `raw_exl3` and `match_batched_reductions` retain the canonical ordered-FP32 SIMT path.
 - **Blockwise FP8 W8A16 (recommended)**: Offline `weights quantize` stores DFlash 2's `fc` + 35 projections and the shared `unembed` (or standalone drafter head fallback) as row-major `F8_E4M3 [N, K]` + `<name>_scale` (`F32 [N, K/block_k]`, default `block_k=128`, `1.03125 B/element`; norms/convs/selector stay BF16). Saves **777.19 MiB** resident VRAM (`349.29 MiB` drafter + `427.90 MiB` shared unembed) with agent continuation **KL 5.1e-5** vs BF16 ([FP8 drafter](findings/2026-12-03-fp8-drafter.md), [FP8 unembed](findings/2026-12-03-fp8-unembed.md)).
 - **NVFP4 Full KV & BF16 SWA KV**: Target Full KV uses `BLOCK_T=64` block-major NVFP4 (`FP4 E2M1` pairs + 1 B `FP8 E4M3` scale per 16 elements along `head_dim`, `0.5625 B/element`, 256 B aligned data/scale planes) with `sm_120a` Tensor Core attention. Target SWA (40 layers) and drafter SWA (5 layers) stay BF16 ring buffers; SConv state/trace uses time-major `[3, C]` / `[3+T, C]` layouts.
 
@@ -48,7 +48,7 @@ On RTX 5080 (16,303 MiB board, ~15,840 MiB CUDA-visible) with 450 MiB scratch, z
 | Fixed state total (= 1 optional GPU snapshot) | 203.81 MiB | 203.81 MiB | 203.81 MiB |
 | Target 8 Full visits per-token KV | **9 KiB/tok** | **9 KiB/tok** | 32 KiB/tok |
 | 128K Full KV / Total KV + fixed state | 1,152 / 1,355.81 MiB | 1,152 / 1,355.81 MiB | 4,096 / 4,299.81 MiB |
-| Measured `max_context` (512 MiB reserve, 0 snapshots) | **270,080** | 181,568 | 51,074 |
+| Measured `max_context` (512 MiB reserve, 0 snapshots) | **268,032** | 181,568 | 51,074 |
 
 Forge uses the same weights arena (`12.60 GB` FP8 / `13.42 GB` BF16) plus 450 MiB scratch and ~69.1 MiB I/O buffers, auto-sizing `kv_seq_len` against the 512 MiB reserve ([NVFP4 rollout](findings/2026-11-28-nvfp4-full-kv.md), [Full 48-case FP8 report](findings/2026-12-03-agent48-full-benchmark.md)).
 
