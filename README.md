@@ -2,7 +2,7 @@
 
 A from-scratch `sm_120a` inference engine for **Inkling 2 Mini** on a single **RTX 5080 16 GB**, built for decode-first, low-concurrency 128K+ coding agents and personal chat via **per-model infrastructure**, **whole-graph hot-reload**, and an **agent-native engineering loop**.
 
-On a 48-case SWE-bench coding-agent suite (3.4K–77.9K context), Flint-5080 sustains **415 tok/s median** (**459 tok/s** pooled, peaking at **617 tok/s**) decode and **5,374 tok/s** pooled cold prefill—the fastest open-source single-RTX 5080 engine for Inkling 2 Mini as of Dec 2026.
+On a 48-case SWE-bench coding-agent suite (3.4K–77.9K context), Flint-5080 sustains **415 tok/s median** (**459 tok/s** pooled, peaking at **617 tok/s**) decode—the fastest open-source single-RTX 5080 decode for Inkling 2 Mini as of Dec 2026—while sustaining **5,374 tok/s** cold prefill.
 
 ---
 
@@ -10,7 +10,7 @@ On a 48-case SWE-bench coding-agent suite (3.4K–77.9K context), Flint-5080 sus
 
 - **Constraint**: Keep Inkling 2 Mini, its speculative drafter, and 128K+ KV cache completely inside 16 GiB VRAM with zero CPU RAM offload.
 - **Choice**: `3.3 bpw` EXL3 target (`Maxrio/Inkling-2-Mini-exl3`, segmented MMA repack) + DFlash 2 drafter (`incoai/Inkling-2-Mini-DFlash2`), block-128 FP8 for the drafter and shared unembed, and NVFP4 Full KV with BF16 SWA/drafter KV—leaving **268,032 tokens** of context capacity in 16 GiB VRAM ([model & VRAM budget](docs/model.md)).
-- **Tradeoffs**: `3.3 bpw` EXL3 introduces a small distance from the ~20 GB official checkpoint (`0.0121` teacher-forced KL; block-128 FP8 drafter/unembed adds `5.1e-5` agent KL, and prefill-only `T > 32` 1-pass FP16 MMA adds `0.0011` agent KL with `99.63%` top-1 agreement while `T <= 32` decode stays bit-exact); scope is Linux single-RTX 5080, low concurrency (C1 first, C2 when feasible), text-only.
+- **Tradeoffs**: Decode latency is the primary optimization target (weight layout and `3.3 bpw` EXL3 prioritize decode DRAM bandwidth over native FP4 prefill peak, and prefill optimizations enforce zero decode regression); `3.3 bpw` EXL3 introduces a small distance from the ~20 GB official checkpoint (`0.0121` teacher-forced KL; block-128 FP8 drafter/unembed adds `5.1e-5` agent KL, and prefill-only `T > 32` 1-pass FP16 MMA adds `0.0011` agent KL with `99.63%` top-1 agreement while `T <= 32` decode stays bit-exact); scope is Linux single-RTX 5080, low concurrency (C1 first, C2 when feasible), text-only.
 
 ---
 
@@ -18,12 +18,12 @@ On a 48-case SWE-bench coding-agent suite (3.4K–77.9K context), Flint-5080 sus
 
 Single **RTX 5080 16 GB** (`sm_120a`, 960 GB/s, CUDA 13.0), C1 greedy, NVFP4 Full KV, DFlash 2 width 8, block-128 FP8 drafter and shared unembed (`prefill_chunk_size = 1024`, `max_context = 268,032`). See [Benchmark Protocol](docs/benchmark.md), the [prefill optimization report](docs/findings/2026-12-04-prefill-optimization.md), and the [48-case baseline report](docs/findings/2026-12-03-agent48-full-benchmark.md).
 
-| Workload | Context | Prefill tok/s | Decode tok/s | ms/round | tok/round |
+| Workload | Context | Decode tok/s | ms/round | tok/round | Prefill tok/s |
 |---|---:|---:|---:|---:|---:|
-| **`agent48` (48 SWE-bench cases)** | **3.4K–77.9K** (mean 27.6K) | **5,374** pooled / **5,600** median | **415.1** median / **459.2** pooled\* (peak **616.8**) | **12.05** med / **12.20** pooled | **4.94** med / **5.60** pooled |
-| `agent48` Q4 (longest quartile) | 37.7K–77.9K | **5,106** pooled | **420.2** pooled (peak **550.8** @ 77.9K) | 12.51 | 5.26 |
-| `short` (`chat` / `debug` / `review`) | 63–1,091 | **2,019–5,591** | **278.6–483.7** | 10.91–11.44 | 3.15–5.25 |
-| AR `--no-spec` (`short_math`, Forge) | 27 | — | **144.5** | 6.92 ms/tok | 1.00 |
+| **`agent48` (48 SWE-bench cases)** | **3.4K–77.9K** (mean 27.6K) | **415.1** median / **459.2** pooled\* (peak **616.8**) | **12.05** med / **12.20** pooled | **4.94** med / **5.60** pooled | **5,374** pooled / **5,600** median |
+| `agent48` Q4 (longest quartile) | 37.7K–77.9K | **420.2** pooled (peak **550.8** @ 77.9K) | 12.51 | 5.26 | **5,106** pooled |
+| `short` (`chat` / `debug` / `review`) | 63–1,091 | **278.6–483.7** | 10.91–11.44 | 3.15–5.25 | **2,019–5,591** |
+| AR `--no-spec` (`short_math`, Forge) | 27 | **144.5** | 6.92 ms/tok | 1.00 | — |
 
 *\*47/48 cases finish cleanly with `tool_calls` (**422.4 tok/s** pooled across those 47); 1 case hits `max_tokens = 8192` under greedy decoding.*
 
