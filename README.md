@@ -2,7 +2,7 @@
 
 A from-scratch `sm_120a` inference engine for **Inkling 2 Mini** on a single **RTX 5080 16 GB**, built for decode-first, low-concurrency 128K+ coding agents and personal chat via **per-model infrastructure**, **whole-graph hot-reload**, and an **agent-native engineering loop**.
 
-On the 48-case SWE-bench coding-agent suite (3.4K–77.9K context), Flint-5080 sustains **8,839 tok/s** pooled cold prefill (`150.0 s` for 1.33M tokens, 2,048-token default chunks) and **430 tok/s median** (**423 tok/s** pooled across 48/48 `tool_calls`, peaking at **645 tok/s**, **11.46 ms/round**) decode on a single RTX 5080 16 GB ([prefill SOL](docs/findings/2026-12-05-prefill-sol-optimization.md) · [decode SOL](docs/findings/2026-12-04-track-a-decode-sol-optimization.md)).
+On the 48-case SWE-bench coding-agent suite (3.4K–77.9K context, 24.9K median), Flint-5080 sustains **430 tok/s median** decode (up to **645 tok/s**, **11.46 ms/round**, **423 tok/s** pooled across 48/48 `tool_calls`) and **9.4K tok/s median** cold prefill (**8,839 tok/s** pooled, up to **11.2K tok/s** at `2K`, `150.0 s` for 1.33M tokens) on a single RTX 5080 16 GB ([prefill SOL](docs/findings/2026-12-05-prefill-sol-optimization.md) · [decode SOL](docs/findings/2026-12-04-track-a-decode-sol-optimization.md)).
 
 ---
 
