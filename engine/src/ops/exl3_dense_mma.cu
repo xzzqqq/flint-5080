@@ -43,6 +43,40 @@ __host__ __device__ int PaddedPrefillRows(int rows) {
   return (rows + kDensePrefillRows - 1) / kDensePrefillRows * kDensePrefillRows;
 }
 
+// Limit one FP16 segment to 192 products with inputs <= 64 or 256 with inputs <= 32.
+template <int K>
+constexpr float kSegmentScale = K == 2304 ? .5f : .25f;
+
+template <int K>
+__device__ void StorePrefillPanel(DenseMmaParams p, BfQuad x, HalfQuad scale, int packed_rows,
+                                  int row, int first, int m) {
+  const int lane = threadIdx.x % 32;
+  float v[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) v[j] = __bfloat162float(x.v[j]) * __half2float(scale.v[j]);
+  PanelWht(v);
+  // Exchange K halves across lanes so each aligned store supplies one MMA B operand.
+  unsigned words[2];
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    auto scaled = [](float a) { return fminf(fmaxf(a, -128.f), 128.f) * kSegmentScale<K>; };
+    __half2_raw h = __floats2half2_rn(scaled(v[2 * j]), scaled(v[2 * j + 1]));
+    words[j] = unsigned(h.x) | (unsigned(h.y) << 16);
+  }
+  unsigned lo = __shfl_xor_sync(0xffffffff, words[0], 2);
+  unsigned hi = __shfl_xor_sync(0xffffffff, words[1], 2);
+  uint2 pair = lane & 2 ? make_uint2(hi, words[1]) : make_uint2(words[0], lo);
+  const size_t block = (size_t(m) * packed_rows + row) / 8;
+  const size_t offset = ((block * (K / 16) + first / 16) * 8 + row % 8) * 4;
+  static_cast<uint2*>(p.fragments)[offset + 2 * (lane & 1) + ((lane >> 1) & 1)] = pair;
+}
+
+__device__ __forceinline__ float FastSigmoid(float x) {
+  float e;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(-x * 1.4426950408889634f));
+  return __frcp_rn(1.f + e);
+}
+
 template <int K, bool Prefill = false>
 __global__ void DensePrepare(DenseMmaParams p) {
   const int task = blockIdx.x * kWarps + threadIdx.x / 32;
@@ -64,27 +98,46 @@ __global__ void DensePrepare(DenseMmaParams p) {
     if (p.gate) {
       auto gate = static_cast<const BfQuad*>(p.gate)[index];
 #pragma unroll
-      for (int j = 0; j < 4; ++j) x.v[j] = flint::dense::Gate(x.v[j], gate.v[j]);
+      for (int j = 0; j < 4; ++j) {
+        if constexpr (Prefill)
+          x.v[j] = __float2bfloat16_rn(float(x.v[j]) * FastSigmoid(float(gate.v[j])));
+        else
+          x.v[j] = flint::dense::Gate(x.v[j], gate.v[j]);
+      }
     }
   }
-  float v[4];
+  if constexpr (Prefill) {
+    StorePrefillPanel<K>(p, x, scale, packed_rows, row, first, m);
+  } else {
+    float v[4];
 #pragma unroll
-  for (int j = 0; j < 4; ++j) v[j] = __bfloat162float(x.v[j]) * __half2float(scale.v[j]);
-  PanelWht(v);
-#pragma unroll
-  for (int j = 0; j < 4; j += 2) {
+    for (int j = 0; j < 4; ++j) v[j] = __bfloat162float(x.v[j]) * __half2float(scale.v[j]);
+    PanelWht(v);
     auto* fragments = static_cast<__half*>(p.fragments);
-    if constexpr (Prefill) {
-      const int col = first + j, pair = col % 16 / 2;
-      const size_t block = (size_t(m) * packed_rows + row) / 8;
-      const size_t offset =
-          ((block * (K / 16) + col / 16) * 8 + row % 8) * 8 + pair % 4 * 2 + pair / 4;
-      reinterpret_cast<__half2*>(fragments)[offset] = flint::exl3::PackPrefillHalf(v[j], v[j + 1]);
-    } else {
+#pragma unroll
+    for (int j = 0; j < 4; j += 2) {
       size_t fragment_row = size_t(m) * p.rows + row;
       auto* dst = fragments + flint::exl3::FragmentOffset(fragment_row, K, first + j, 0);
       flint::dense::StoreCompensated(dst, K, v[j], v[j + 1]);
     }
+  }
+}
+
+__global__ void DensePrepareShared(DenseMmaParams p, unsigned groups) {
+  constexpr int K = 2304;
+  const int task = blockIdx.x * kWarps + threadIdx.x / 32;
+  const int row = task / (K / 128), lane = threadIdx.x % 32;
+  const int packed_rows = PaddedPrefillRows(p.rows);
+  if (row >= packed_rows) return;
+  const int first = task % (K / 128) * 128 + lane * 4;
+  const unsigned mask = (groups >> (4 * blockIdx.y)) & 15;
+  const auto* input = static_cast<const BfQuad*>(p.matrix[__ffs(mask) - 1].input);
+  auto x = input[(size_t(min(row, p.rows - 1)) * K + first) / 4];
+#pragma unroll
+  for (int m = 0; m < 4; ++m) {
+    if (!(mask & (1u << m))) continue;
+    auto scale = static_cast<const HalfQuad*>(p.matrix[m].suh)[first / 4];
+    StorePrefillPanel<K>(p, x, scale, packed_rows, row, first, m);
   }
 }
 
@@ -204,7 +257,6 @@ __global__ void __launch_bounds__((Finish ? 8 : kWarps) * 32, 2)
     DenseMmaPrefill(DenseMmaParams p, FusedQkvPrepParams prep = {}) {
   using S = Shape<K>;
   constexpr int groups = K / (kSegments * 64), row_groups = kDensePrefillRows / 8;
-  static_assert(flint::exl3::kPrefillHalfDrain > 0 && 4 % flint::exl3::kPrefillHalfDrain == 0);
   const int lane = threadIdx.x % 32;
   const int tile = blockIdx.y * (Finish ? 8 : kWarps) + threadIdx.x / 32;
   const int first_row = blockIdx.x * kDensePrefillRows;
@@ -219,7 +271,7 @@ __global__ void __launch_bounds__((Finish ? 8 : kWarps) * 32, 2)
       static_cast<const uint2*>(p.fragments) + row_base * (K / 4) + lane / 4 * 4 + lane % 4;
   float sum[row_groups][4] = {};
   for (int seg = 0; seg < kSegments; ++seg) {
-    float acc[row_groups][4] = {};
+    unsigned chunk[row_groups][2] = {};
 #pragma unroll
     for (int k = 0; k < groups; ++k) {
       auto words =
@@ -227,7 +279,6 @@ __global__ void __launch_bounds__((Finish ? 8 : kWarps) * 32, 2)
       auto prev = __ldcs(words + prev_word), curr = __ldcs(words + curr_word);
       unsigned lo[] = {prev.x, prev.y, prev.z, prev.w};
       unsigned hi[] = {curr.x, curr.y, curr.z, curr.w};
-      unsigned chunk[row_groups][2] = {};
 #pragma unroll
       for (int t = 0; t < 4; ++t) {
         unsigned a[4];
@@ -237,15 +288,11 @@ __global__ void __launch_bounds__((Finish ? 8 : kWarps) * 32, 2)
           auto v = __ldca(input + g * (2 * K) + ((seg * groups + k) * 4 + t) * 32);
           unsigned b[2] = {v.x, v.y};
           flint::exl3::ApplyMmaHalf(a, b, chunk[g]);
-          if ((t + 1) % flint::exl3::kPrefillHalfDrain == 0)
-            flint::exl3::DrainMmaHalf(chunk[g], acc[g]);
         }
       }
     }
 #pragma unroll
-    for (int g = 0; g < row_groups; ++g)
-#pragma unroll
-      for (int j = 0; j < 4; ++j) sum[g][j] += acc[g][j];
+    for (int g = 0; g < row_groups; ++g) flint::exl3::DrainMmaHalf(chunk[g], sum[g]);
   }
   if constexpr (Finish) {
     // Eight warps produce a complete 128-column WHT panel. Transpose the
@@ -258,7 +305,7 @@ __global__ void __launch_bounds__((Finish ? 8 : kWarps) * 32, 2)
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         int r = lane % 4 * 2 + j % 2, c = warp * 16 + lane / 4 + j / 2 * 8;
-        panel[r][c ^ (r * 4)] = sum[g][j];
+        panel[r][c ^ (r * 4)] = sum[g][j] / kSegmentScale<K>;
       }
       __syncthreads();
       int row = first_row + g * 8 + warp;
@@ -282,7 +329,7 @@ __global__ void __launch_bounds__((Finish ? 8 : kWarps) * 32, 2)
       for (int j = 0; j < 4; ++j) {
         int row = first_row + g * 8 + lane % 4 * 2 + j % 2;
         int col = tile * 16 + lane / 4 + j / 2 * 8;
-        if (row < p.rows) p.partials[size_t(row) * S::columns + col] = sum[g][j];
+        if (row < p.rows) p.partials[size_t(row) * S::columns + col] = sum[g][j] / kSegmentScale<K>;
       }
   }
 }
@@ -329,6 +376,23 @@ __global__ void DenseFinish(DenseMmaParams p) {
       FinishPanel<K, Splits>(p, row, panel);
 }
 
+constexpr int kConvPrefillRows = 16;
+__global__ void DenseFinishConvPrefill(DenseMmaParams p, FusedSublayerSconvParams conv) {
+  auto finish = [&](int row) { return FinishPanel<3072, 1>(p, row, blockIdx.x); };
+  auto store = [&](int idx, const float (&y)[4]) {
+    auto h = static_cast<const BfQuad*>(conv.hidden)[idx];
+    auto* partial = reinterpret_cast<float4*>(conv.partial);
+    if (conv.saved_block) {
+      static_cast<BfQuad*>(conv.saved_block)[idx] = h;
+      partial[idx] = {y[0], y[1], y[2], y[3]};
+    } else {
+      partial[idx] = {y[0] + float(h.v[0]), y[1] + float(h.v[1]), y[2] + float(h.v[2]),
+                      y[3] + float(h.v[3])};
+    }
+  };
+  flint::sconv::FinishPrefillTile<kConvPrefillRows, Shape<3072>::columns>(
+      p.rows, conv.conv.weight, conv.conv.state, finish, store);
+}
 __global__ void DenseFinishConv(DenseMmaParams p, FusedSublayerSconvParams conv) {
   constexpr int width = Shape<3072>::columns;
   int row = threadIdx.x / 32, lane = threadIdx.x % 32, panel = blockIdx.x;
@@ -430,9 +494,23 @@ int Project(DenseMmaParams p, cudaStream_t s, const FusedSublayerSconvParams* co
   const int input_rows = p.rows > 32 ? PaddedPrefillRows(p.rows) : p.rows;
   dim3 prepare((input_rows * (K / 128) + kWarps - 1) / kWarps, S::count);
   if (!prepared) {
-    if (p.rows > 32)
-      DensePrepare<K, true><<<prepare, threads, 0, s>>>(p);
-    else
+    if (p.rows > 32) {
+      if constexpr (K == 2304) {
+        // Each nibble selects projections that share one input row.
+        unsigned groups = 0, count = 0;
+        for (int m = 0; m < 4; ++m) {
+          unsigned mask = 0;
+          for (int n = 0; n < 4; ++n)
+            if (p.matrix[n].input == p.matrix[m].input) mask |= 1u << n;
+          if (mask & ((1u << m) - 1)) continue;
+          groups |= mask << (4 * count++);
+        }
+        prepare.y = count;
+        DensePrepareShared<<<prepare, threads, 0, s>>>(p, groups);
+      } else {
+        DensePrepare<K, true><<<prepare, threads, 0, s>>>(p);
+      }
+    } else
       DensePrepare<K><<<prepare, threads, 0, s>>>(p);
     if (auto err = cudaGetLastError(); err != cudaSuccess) return err;
   }
@@ -462,7 +540,12 @@ int Project(DenseMmaParams p, cudaStream_t s, const FusedSublayerSconvParams* co
   }
   if constexpr (K == 3072) {
     if (conv) {
-      DenseFinishConv<<<S::columns / 128, 256, 0, s>>>(p, *conv);
+      if (p.rows > 32)
+        DenseFinishConvPrefill<<<dim3(S::columns / 128,
+                                      (p.rows + kConvPrefillRows - 1) / kConvPrefillRows),
+                                 256, 0, s>>>(p, *conv);
+      else
+        DenseFinishConv<<<S::columns / 128, 256, 0, s>>>(p, *conv);
       return cudaGetLastError();
     }
   }
@@ -482,7 +565,8 @@ int flint_dense_qkvg(DenseMmaParams p, void* stream, const FusedQkvPrepParams* p
 }
 int flint_dense_output(DenseMmaParams p, void* stream, const FusedSublayerSconvParams* conv,
                        bool prepared) {
-  if ((prepared || conv) && p.rows != 8) return cudaErrorInvalidValue;
+  if ((prepared && p.rows != 8) || (conv && p.rows != 8 && (p.rows <= 32 || conv->conv.trace)))
+    return cudaErrorInvalidValue;
   return Project<3072>(p, static_cast<cudaStream_t>(stream), conv, nullptr, prepared);
 }
 

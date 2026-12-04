@@ -388,12 +388,24 @@ void Attention(const Gemm& g, ScratchArenaView scratch, const LayerWeightsView& 
                InlineRelative(cache, full, count, fast)) > scratch.bytes)
       count = (count - 1) / 8 * 8;
     size_t offset = size_t(row) * model::kHiddenSize;
+    auto* conv = b.output_conv;
+    FusedSublayerSconvParams chunk{};
+    if (conv && count != t) {
+      chunk = *conv;
+      chunk.conv.tokens = count;
+      chunk.conv.x = chunk.conv.y = static_cast<uint16_t*>(b.y) + offset;
+      chunk.hidden = static_cast<uint16_t*>(chunk.hidden) + offset;
+      chunk.partial += offset;
+      if (chunk.saved_block) chunk.saved_block = static_cast<uint16_t*>(chunk.saved_block) + offset;
+      conv = count > 32 ? &chunk : nullptr;
+    }
     AttentionChunk(
         g, scratch, l, cache,
         {static_cast<const uint16_t*>(b.q) + offset, static_cast<const uint16_t*>(b.k) + offset,
          static_cast<const uint16_t*>(b.v) + offset, static_cast<uint16_t*>(b.y) + offset, count,
-         b.position + row, b.visit, b.d_pos, b.kv_trace, b.dual, b.output_conv},
+         b.position + row, b.visit, b.d_pos, b.kv_trace, b.dual, conv},
         full, row, small_bf16);
+    if (b.output_conv && !conv) CheckCuda(flint_fused_sublayer_sconv(chunk, g.stream()));
     row += count;
   }
 }
@@ -420,9 +432,11 @@ void GroupedMoe(cudaStream_t stream, ScratchWorkspace ws, const ExpertProjection
   if (use_mma) {
     // Narrow batches keep compensated FP16 inputs and FP32 partials. Wide
     // prefill pads each expert's input and writes its finished BF16 panels.
-    auto rotated = ws.Take<uint16_t>(size_t(flint_moe_fragment_rows(rows, kNumExperts, tile_rows)) *
-                                     kHiddenSize);
-    auto parts = ws.Take<float>(t > 32 ? elements / 2 : elements);
+    size_t fragment_rows = flint_moe_fragment_rows(rows, kNumExperts, tile_rows);
+    auto rotated = ws.Take<uint16_t>(fragment_rows * kHiddenSize);
+    auto parts = t > 32 ? reinterpret_cast<float*>(ws.Take<uint16_t>(
+                              std::max(elements, fragment_rows * kIntermediateSize)))
+                        : ws.Take<float>(elements);
     CheckCuda(flint_moe_mma_layout(
         {experts, group.tile_expert, group.tile_begin, group.tile_end, group.num_tiles,
          group.grouped_source, x, y, kHiddenSize, kHiddenSize, parts},
@@ -487,42 +501,33 @@ void RunMessageGate(const Gemm& g, ScratchArenaView w, const ControllerWeightsVi
                     const float* msg_inv, const void* norm_weight, void* norm_out,
                     const PrefillMessage* prefill) {
   ScratchWorkspace ws(w);
-  auto prep = prefill ? nullptr : ws.Take<uint16_t>(size_t(t) * model::kMessageGateInDim),
-       z = ws.Take<uint16_t>(t * model::kLoopGateRank);
   const size_t gate_elements = size_t(t) * model::kHiddenSize;
+  if (prefill) {
+    auto* z = ws.Take<uint16_t>(size_t(t) * model::kLoopGateRank);
+    auto* mix = ws.Take<float>(gate_elements);
+    g.Multiply(prefill->prepared, ctl.down_weight, z, t, model::kLoopGateRank,
+               model::kMessageGateInDim, FLINT_BF16, FLINT_BF16, true);
+    CheckCuda(flint_prefill_ctl_up_mix(z, ctl.forget_weight, ctl.gain_weight, x, prefill->block,
+                                       prefill->hidden, prefill->weights, mix, norm_weight,
+                                       norm_out, t, g.stream()));
+    return;
+  }
+  auto* prep = ws.Take<uint16_t>(size_t(t) * model::kMessageGateInDim);
+  auto* z = ws.Take<uint16_t>(t * model::kLoopGateRank);
   auto* forget = ws.Take<float>(2 * gate_elements);
   auto* gain = forget + gate_elements;
   const PrepParams inputs{x, msg, prep, t, model::kHiddenSize};
   if (t > 16 && !g.match_batched_reductions()) {
-    if (!prefill) {
-      if (x_inv && msg_inv)
-        CheckCuda(flint_message_gate_prep_with_inv(inputs, x_inv, msg_inv, g.stream()));
-      else
-        CheckCuda(flint_message_gate_prep(inputs, g.stream()));
-    }
-    g.Multiply(prefill ? prefill->prepared : prep, ctl.down_weight, z, t, model::kLoopGateRank,
-               model::kMessageGateInDim, FLINT_BF16, FLINT_BF16, true);
-    // Adjacent [hidden, rank] matrices can share one projection and output row.
-    const bool joined = prefill && static_cast<const uint16_t*>(ctl.forget_weight) +
-                                           model::kHiddenSize * model::kLoopGateRank ==
-                                       ctl.gain_weight;
-    if (joined) {
-      g.Multiply(z, ctl.forget_weight, forget, t, 2 * model::kHiddenSize, model::kLoopGateRank,
-                 FLINT_BF16, FLINT_F32, true);
-    } else {
-      g.Multiply(z, ctl.forget_weight, forget, t, model::kHiddenSize, model::kLoopGateRank,
-                 FLINT_BF16, FLINT_F32, true);
-      g.Multiply(z, ctl.gain_weight, gain, t, model::kHiddenSize, model::kLoopGateRank, FLINT_BF16,
-                 FLINT_F32, true);
-    }
-    if (prefill) {
-      CheckCuda(flint_prefill_mix_norm(
-          {x, nullptr, forget, joined ? forget + model::kHiddenSize : gain, y,
-           t * model::kHiddenSize},
-          norm_weight, norm_out, t, prefill->block, prefill->hidden, prefill->weights,
-          joined ? 2 * model::kHiddenSize : model::kHiddenSize, g.stream()));
-      return;
-    }
+    if (x_inv && msg_inv)
+      CheckCuda(flint_message_gate_prep_with_inv(inputs, x_inv, msg_inv, g.stream()));
+    else
+      CheckCuda(flint_message_gate_prep(inputs, g.stream()));
+    g.Multiply(prep, ctl.down_weight, z, t, model::kLoopGateRank, model::kMessageGateInDim,
+               FLINT_BF16, FLINT_BF16, true);
+    g.Multiply(z, ctl.forget_weight, forget, t, model::kHiddenSize, model::kLoopGateRank,
+               FLINT_BF16, FLINT_F32, true);
+    g.Multiply(z, ctl.gain_weight, gain, t, model::kHiddenSize, model::kLoopGateRank, FLINT_BF16,
+               FLINT_F32, true);
     if (norm_weight && norm_out) {
       CheckCuda(flint_message_gate_mix_norm({x, msg, forget, gain, y, t * model::kHiddenSize},
                                             norm_weight, norm_out, t, model::kHiddenSize,
@@ -612,19 +617,38 @@ bool RunSparseMoeBlock(const Gemm& g, ScratchArenaView w, const LayerWeightsView
   if (use_grouped_mma && t > 32) {
     constexpr size_t padding = size_t(model::kNumExperts) * kMoePrefillFragmentRows *
                                model::kHiddenSize * sizeof(uint16_t);
-    const auto wide = capacity_for(mma_row_bytes / 2, padding);
+    constexpr size_t down_padding = size_t(model::kNumExperts) * kMoePrefillFragmentRows *
+                                    model::kIntermediateSize * sizeof(uint16_t);
+    const auto wide =
+        std::min(capacity_for(mma_row_bytes / 2, padding),
+                 capacity_for((model::kHiddenSize + model::kIntermediateSize) * sizeof(uint16_t),
+                              padding + down_padding));
     capacity = wide > 32 ? wide : std::min<size_t>(32, narrow);
   }
   if (!capacity) throw std::length_error("insufficient grouped MoE scratch");
-  if (t != 8 || !use_grouped_mma || capacity < 8) conv = nullptr;
+  if (!use_grouped_mma || (t <= 32 && (t != 8 || capacity < 8))) conv = nullptr;
   for (int row = 0; row < t;) {
     int count = std::min<size_t>(t - row, capacity);
     if (use_grouped_mma && count <= 32) count = std::min<size_t>(count, narrow);
     size_t offset = size_t(row) * model::kHiddenSize;
-    GroupedMoe(g.stream(), ws, experts, static_cast<const uint16_t*>(x) + offset,
-               static_cast<uint16_t*>(y) + offset, ids + size_t(row) * model::kTopKExperts,
-               weights + size_t(row) * model::kTopKExperts, count, use_grouped_mma,
-               l.gate_up_proj[0].trellis_segmented, conv);
+    auto* out = static_cast<uint16_t*>(y) + offset;
+    auto* fused_conv = conv;
+    MoeConvParams chunk{};
+    if (conv && count != t) {
+      chunk = *conv;
+      chunk.hidden = static_cast<uint16_t*>(conv->hidden) + offset;
+      chunk.partial += offset;
+      fused_conv = count > 32 ? &chunk : nullptr;
+    }
+    GroupedMoe(g.stream(), ws, experts, static_cast<const uint16_t*>(x) + offset, out,
+               ids + size_t(row) * model::kTopKExperts, weights + size_t(row) * model::kTopKExperts,
+               count, use_grouped_mma, l.gate_up_proj[0].trellis_segmented, fused_conv);
+    if (conv && !fused_conv) {
+      ConvParams params{out,   chunk.weight,       nullptr,    chunk.state, out,
+                        count, model::kHiddenSize, FLINT_BF16, FLINT_BF16};
+      CheckCuda(flint_fused_sublayer_sconv({params, chunk.hidden, chunk.partial, nullptr, 1},
+                                           g.stream()));
+    }
     row += count;
   }
   return conv != nullptr;

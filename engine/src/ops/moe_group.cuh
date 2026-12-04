@@ -70,4 +70,70 @@ __device__ void BuildMoeGroups(MoeGroupParams p) {
     p.slot_to_grouped[s] = row;
   }
 }
+
+// Each CTA owns a contiguous block of routing slots and a private histogram.
+constexpr int kPrefillGroupThreads = 256;
+__global__ static void HistogramPrefill(MoeGroupParams p, int* hist) {
+  __shared__ int counts[128];
+  int lane = threadIdx.x, slot = blockIdx.x * blockDim.x + lane;
+  if (lane < 128) counts[lane] = 0;
+  __syncthreads();
+  if (slot < p.tokens * 8) atomicAdd(&counts[p.ids[slot]], 1);
+  __syncthreads();
+  if (lane < 128) hist[blockIdx.x * 128 + lane] = counts[lane];
+}
+
+template <int FragmentRows>
+__global__ void BuildPrefillTiles(MoeGroupParams p, int blocks, int* hist, int* padding) {
+  int e = threadIdx.x, count = 0;
+  for (int b = 0; b < blocks; ++b) {
+    int& value = hist[b * 128 + e];
+    int n = value;
+    value = count;
+    count += n;
+  }
+  __shared__ int row_ends[128], tile_ends[128];
+  int tiles = (count + p.tile_rows - 1) / p.tile_rows;
+  row_ends[e] = count;
+  tile_ends[e] = tiles;
+  for (int d = 1; d < 128; d *= 2) {
+    __syncthreads();
+    int r = e >= d ? row_ends[e - d] : 0;
+    int t = e >= d ? tile_ends[e - d] : 0;
+    __syncthreads();
+    row_ends[e] += r;
+    tile_ends[e] += t;
+  }
+  int begin = row_ends[e] - count, tile = tile_ends[e] - tiles;
+  if (e == 127) *p.num_tiles = tile_ends[e];
+  // Place multi-tile experts first, then prefer 3.5-bit experts within each band.
+  __shared__ int bucket_tiles[4];
+  if (e < 4) bucket_tiles[e] = 0;
+  __syncthreads();
+  int bucket = 2 * (tiles <= 1) + ((e & 1) == 0);
+  tile = atomicAdd(&bucket_tiles[bucket], tiles);
+  __syncthreads();
+  for (int b = 0; b < bucket; ++b) tile += bucket_tiles[b];
+  padding[e] = e * FragmentRows + ((-begin) & (FragmentRows - 1));
+  for (int b = 0; b < blocks; ++b) hist[b * 128 + e] += begin;
+  for (int row = begin; row < begin + count; row += p.tile_rows, ++tile) {
+    p.tile_expert[tile] = e;
+    p.tile_begin[tile] = row;
+    p.tile_end[tile] = min(row + p.tile_rows, begin + count);
+  }
+}
+
+__global__ static void ScatterPrefill(MoeGroupParams p, const int* hist, const int* padding,
+                                      int* grouped_token) {
+  __shared__ int cursor[128];
+  int lane = threadIdx.x, slot = blockIdx.x * blockDim.x + lane;
+  if (lane < 128) cursor[lane] = hist[blockIdx.x * 128 + lane];
+  __syncthreads();
+  if (slot >= p.tokens * 8) return;
+  int e = p.ids[slot], row = atomicAdd(&cursor[e], 1);
+  p.grouped_expert[row] = e;
+  p.grouped_source[row] = row + padding[e];
+  p.slot_to_grouped[slot] = row;
+  grouped_token[row] = slot / 8;
+}
 }  // namespace flint

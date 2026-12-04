@@ -21,7 +21,8 @@ typedef struct {
   const void* input;
   void* output;
   int k, n;
-  // Prefill stores finished BF16 expert panels here. Narrow batches retain FP32 projections.
+  // Wide Gate/Up writes FP16 Down fragments and wide Down writes grouped BF16 output.
+  // Narrow projections use FP32 partials.
   float* projected;
 } MoeMmaParams;
 int flint_moe_mma_layout(MoeMmaParams p, const ExpertProjection* down, const float* weights,
