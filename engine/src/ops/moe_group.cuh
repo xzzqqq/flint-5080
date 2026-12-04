@@ -4,7 +4,7 @@
 
 namespace flint {
 // One block of 128 threads, one per expert. Partition token-major slots into expert tiles.
-template <bool StoreSlot, bool OrderByCost = false>
+template <bool StoreSlot, bool OrderByCost = false, int FragmentRows = 0>
 __device__ void BuildMoeGroups(MoeGroupParams p) {
   constexpr int experts = 128, warps = experts / 32;
   __shared__ int counts[experts], cursor[experts];
@@ -57,11 +57,16 @@ __device__ void BuildMoeGroups(MoeGroupParams p) {
     p.tile_begin[tile] = row;
     p.tile_end[tile] = min(row + p.tile_rows, rows);
   }
+  // Wide prefill reuses the dead count array for each expert's fragment offset.
+  if constexpr (FragmentRows) counts[e] = e * FragmentRows + ((-begin) & (FragmentRows - 1));
   __syncthreads();
   for (int s = e; s < slots; s += experts) {
     int expert = p.ids[s], row = atomicAdd(&cursor[expert], 1);
     p.grouped_expert[row] = expert;
-    p.grouped_source[row] = StoreSlot ? s : s / 8;
+    if constexpr (FragmentRows)
+      p.grouped_source[row] = row + counts[expert];
+    else
+      p.grouped_source[row] = StoreSlot ? s : s / 8;
     p.slot_to_grouped[s] = row;
   }
 }

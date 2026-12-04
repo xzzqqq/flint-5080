@@ -3,9 +3,11 @@
 #include "loader/model_constants.h"
 
 namespace flint {
+inline constexpr uint32_t kMaxPrefillChunkSize = 2048;
+
 struct RuntimeConfig {
   std::string model_dir, draft_model_dir;
-  uint32_t max_context = 0, prefill_chunk_size = 1024;
+  uint32_t max_context = 0, prefill_chunk_size = 2048;
   size_t scratch_bytes = 450ull << 20, vram_reserve_bytes = 512ull << 20;
   FlintKvFormat full_kv_format = FLINT_KV_NVFP4;
   uint32_t prefix_cache_slots = 0;
@@ -46,7 +48,7 @@ struct RuntimeConfig {
     read("match_batched_reductions", c.match_batched_reductions);
     if (c.spec_verify_len < 2 || c.spec_verify_len > model::kDraftConfig.block_size)
       throw std::invalid_argument("spec_verify_len must be in [2, 8]");
-    if (!c.prefill_chunk_size || c.prefill_chunk_size > 2048)
+    if (!c.prefill_chunk_size || c.prefill_chunk_size > kMaxPrefillChunkSize)
       throw std::invalid_argument("prefill_chunk_size must be in [1, 2048]");
     if (c.scratch_bytes < (64ull << 20))
       throw std::invalid_argument("scratch_bytes must be >= 64 MiB");

@@ -40,6 +40,7 @@ typedef struct {
   void* saved_block; /* Attention boundary saves hidden and starts a new partial. */
   int mlp;
 } FusedSublayerSconvParams;
+int flint_kv_prep_prefill(FusedQkvPrepParams p, void* stream);
 int flint_fused_qkv_prep(FusedQkvPrepParams p, void* stream);
 int flint_fused_sublayer_sconv(FusedSublayerSconvParams p, void* stream);
 int flint_static_sconv(ConvParams p, void* cuda_stream);

@@ -269,7 +269,7 @@ __global__ void FusedSublayerSconvPrefill(FusedSublayerSconvParams p, int rows) 
   if (!first) FinishHistory(input, state, stride, pack, conv.tokens, rows, h);
 }
 }  // namespace
-int flint_fused_qkv_prep(FusedQkvPrepParams p, void* s) {
+static int LaunchQkvPrep(FusedQkvPrepParams p, void* s, bool query) {
   int t = p.kv[0].tokens;
   if (t <= 0 || !p.q || !p.q_scale || (p.delta_parts && p.delta_splits <= 0))
     return cudaErrorInvalidValue;
@@ -277,9 +277,14 @@ int flint_fused_qkv_prep(FusedQkvPrepParams p, void* s) {
     if (kv.tokens != t || kv.channels != 1024 || kv.x == kv.y || kv.input != FLINT_BF16 ||
         kv.output != FLINT_BF16 || (p.full && !p.delta_parts && !kv.delta))
       return cudaErrorInvalidValue;
-  int blocks = 16 * ((t + kTimeTile - 1) / kTimeTile) + 6 * t;
+  int blocks = 16 * ((t + kTimeTile - 1) / kTimeTile) + (query ? 6 * t : 0);
   FusedQkvPrep<<<blocks, 128, 0, static_cast<cudaStream_t>(s)>>>(p);
   return cudaGetLastError();
+}
+int flint_fused_qkv_prep(FusedQkvPrepParams p, void* s) { return LaunchQkvPrep(p, s, true); }
+int flint_kv_prep_prefill(FusedQkvPrepParams p, void* s) {
+  if (p.kv[0].tokens <= 32) return cudaErrorInvalidValue;
+  return LaunchQkvPrep(p, s, false);
 }
 int flint_fused_sublayer_sconv(FusedSublayerSconvParams p, void* s) {
   // Trace mode leaves state immutable, so each token can process its window independently.

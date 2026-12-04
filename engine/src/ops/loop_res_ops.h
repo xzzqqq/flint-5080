@@ -42,6 +42,12 @@ typedef struct {
   void* normalized;
   float* inv_rms_out; /* FP32 [queries,tokens], required with base.y. */
 } FastResidualParams;
+typedef struct {
+  void* rows;
+  float* weights; /* [query, token, 2] for the cross-pass states; null for gate LHS. */
+  int copies;
+} GatePrepOutput;
+int flint_residual_gate_prefill(FastResidualParams p, GatePrepOutput gate, void* stream);
 size_t flint_block_residual_scratch_bytes(int tokens);
 int flint_block_residual_fast(FastResidualParams p, void* scratch, void* stream);
 int flint_residual_norm_states(ResidualParams p, float* states, void* stream);
@@ -50,6 +56,8 @@ int flint_message_gate_prep(PrepParams p, void* cuda_stream);
 int flint_message_gate_prep_with_inv(PrepParams p, const float* x_inv, const float* msg_inv,
                                      void* cuda_stream);
 int flint_message_gate_mix(MixParams p, void* cuda_stream);
+int flint_prefill_mix_norm(MixParams p, const void* norm, void* out, int tokens, const void* block,
+                           const void* hidden, const float* weights, int gate_stride, void* stream);
 int flint_message_gate_mix_norm(MixParams p, const void* norm_weight, void* norm_out, int tokens,
                                 int width, void* cuda_stream);
 int flint_merge_cross_pass_queries(MergeParams p, void* cuda_stream);

@@ -36,8 +36,12 @@ bool RunSparseMoeBlock(const Gemm&, ScratchArenaView, const LayerWeightsView&, c
                        float* logits = nullptr, int* ids = nullptr, float* weights = nullptr,
                        int* capture_ids = nullptr, const MoeConvParams* conv = nullptr);
 void RunBlockResidual(const Gemm&, ScratchArenaView, ResidualParams);
+struct PrefillMessage {
+  const void *prepared, *block, *hidden;
+  const float* weights;
+};
 void RunMessageGate(const Gemm&, ScratchArenaView, const ControllerWeightsView&, const float* x,
                     const float* message, float* y, int tokens, const float* x_inv = nullptr,
                     const float* msg_inv = nullptr, const void* norm_weight = nullptr,
-                    void* norm_out = nullptr);
+                    void* norm_out = nullptr, const PrefillMessage* prefill = nullptr);
 }  // namespace flint

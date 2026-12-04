@@ -68,7 +68,7 @@ Replay::Replay(DaemonConfig cfg) : config_(std::move(cfg)) {
   bool draft = weights_ && weights_->view().has_draft;
   scratch_.emplace(ScratchArena::Allocate(size_t(config_.scratch_mb) << 20));
   auto chunk =
-      std::min<size_t>(model::kSlidingWindow, scratch_->view().bytes / (width_ * sizeof(float)));
+      std::min<size_t>(kMaxPrefillChunkSize, scratch_->view().bytes / (width_ * sizeof(float)));
   auto io_bytes = [&](size_t rows) {
     return (2 + model::kCarryPlanes + (draft ? 4 : 0)) * rows * width_ * sizeof(uint16_t) +
            kLogitRows * vocab_ * sizeof(float) + (rows + kLogitRows) * sizeof(int);

@@ -525,6 +525,200 @@ __global__ void MixNorm(MixParams p, const void* norm_weight, void* norm_out) {
   if (has1) store(i0 + 512, y1);
 }
 
+// Preserve the 512-lane RMS tree while each thread processes several float4 groups.
+template <int threads>
+__device__ float PrefillInvRms(const float4 (&values)[512 / threads + 1], float* sums) {
+  constexpr int groups = 512 / threads;
+  int i0 = threadIdx.x;
+  float roots[groups];
+#pragma unroll
+  for (int g = 0; g < groups; ++g) {
+    auto a = values[g];
+    float4 v{__fmul_rn(a.x, a.x), __fmul_rn(a.y, a.y), __fmul_rn(a.z, a.z), __fmul_rn(a.w, a.w)};
+    if (!g && i0 < 64) {
+      auto b = values[groups];
+      v = {__fadd_rn(v.x, __fmul_rn(b.x, b.x)), __fadd_rn(v.y, __fmul_rn(b.y, b.y)),
+           __fadd_rn(v.z, __fmul_rn(b.z, b.z)), __fadd_rn(v.w, __fmul_rn(b.w, b.w))};
+    }
+    roots[g] = (((0.f + v.x) + v.y) + v.z) + v.w;
+  }
+#pragma unroll
+  for (int d = groups / 2; d; d /= 2)
+#pragma unroll
+    for (int g = 0; g < d; ++g) roots[g] += roots[g + d];
+  sums[i0] = roots[0];
+  __syncthreads();
+#pragma unroll
+  for (int d = threads / 2; d >= 32; d /= 2) {
+    if (i0 < d) sums[i0] += sums[i0 + d];
+    __syncthreads();
+  }
+  if (i0 < 32) {
+    float sum = sums[i0];
+#pragma unroll
+    for (int d = 16; d; d /= 2) sum += __shfl_down_sync(~0u, sum, d);
+    if (!i0) sums[0] = rsqrtf(__fadd_rn(__fmul_rn(sum, 1.f / kChannels), 1e-6f));
+  }
+  __syncthreads();
+  return sums[0];
+}
+template <int Queries, bool Emit = false>
+__global__ void ResidualRows(FastResidualParams p, GatePrepOutput gate = {}) {
+  __shared__ float warp_stats[8 * kMaxStats], stats[kMaxStats], weights[Queries][8], sums[256];
+  const auto& r = p.base;
+  const int t = blockIdx.x, nb = (Emit && Queries == 4) ? 2 : r.num_blocks + 1;
+  // Each warp owns the original 32-channel dot-product lanes for one state.
+  for (int job = threadIdx.x / 32; job < 8 * nb; job += blockDim.x / 32) {
+    int w = job / nb, block = job % nb, ch = w * 32 + threadIdx.x % 32;
+    float v[Queries + 1]{};
+    auto accum = [&](auto* src) {
+#pragma unroll
+      for (int stripe = 0; stripe < 9; ++stripe) {
+        int c = 256 * stripe + ch;
+        float x = float(src[c]);
+        v[0] = fmaf(x, x, v[0]);
+#pragma unroll
+        for (int q = 0; q < Queries; ++q) {
+          auto query = reinterpret_cast<const float*>(Query4(p, q));
+          v[q + 1] = fmaf(x, query[c], v[q + 1]);
+        }
+      }
+    };
+    if (block < nb - 1)
+      accum(static_cast<const __nv_bfloat16*>(r.blocks) + (block * r.tokens + t) * kChannels);
+    else if (r.partial_type == FLINT_BF16)
+      accum(static_cast<const __nv_bfloat16*>(r.partial) + t * kChannels);
+    else
+      accum(static_cast<const float*>(r.partial) + t * kChannels);
+#pragma unroll
+    for (int j = 0; j <= Queries; ++j) {
+#pragma unroll
+      for (int d = 16; d; d /= 2) v[j] += __shfl_down_sync(~0u, v[j], d);
+      if (!(threadIdx.x % 32)) warp_stats[w * kMaxStats + j * nb + block] = v[j];
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x < nb * (Queries + 1)) {
+    float sum = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) sum += warp_stats[w * kMaxStats + threadIdx.x];
+    stats[threadIdx.x] = sum;
+  }
+  __syncthreads();
+  {
+    const int q = threadIdx.x / 8, b = threadIdx.x % 8;
+    if (q < Queries) {
+      const unsigned mask = 0xffu << ((q % 4) * 8);
+      float inv = 0, score = -CUDART_INF_F;
+      if (b < nb) {
+        inv = rsqrtf(stats[b] / r.width + 1e-6f);
+        score = stats[(q + 1) * nb + b] * inv * rsqrtf(float(r.width));
+      }
+      float peak = score;
+      for (int d = 4; d; d /= 2) peak = fmaxf(peak, __shfl_xor_sync(mask, peak, d, 8));
+      float e = expf(score - peak), total = e;
+      for (int d = 4; d; d /= 2) total += __shfl_xor_sync(mask, total, d, 8);
+      weights[q][b] = (e / total) * inv;
+    }
+  }
+  __syncthreads();
+  constexpr int threads = 256, groups = 512 / threads;
+  int i0 = threadIdx.x;
+  float4 y[Queries][groups + 1]{};
+  for (int a = 0; a < nb; ++a) {
+#pragma unroll
+    for (int g = 0; g <= groups; ++g) {
+      int i = i0 + g * threads;
+      if (i >= kChannels / 4) continue;
+      auto x = State4(r, a, t, i);
+#pragma unroll
+      for (int j = 0; j < Queries; ++j) {
+        auto& v = y[j][g];
+        float w = weights[j][a];
+        v = {fmaf(w, x.x, v.x), fmaf(w, x.y, v.y), fmaf(w, x.z, v.z), fmaf(w, x.w, v.w)};
+      }
+    }
+  }
+  auto store = [&](int j, int i, float4 y, float inv) {
+    const int dst = (j * r.tokens + t) * (kChannels / 4) + i;
+    if constexpr (Emit) {
+      bool msg = gate.weights != nullptr;
+      for (int copy = 0; copy < gate.copies; ++copy) {
+        auto* out = static_cast<__nv_bfloat162*>(gate.rows) +
+                    ((size_t(j + copy) * r.tokens + t) * 2 + msg) * (kChannels / 2) + i * 2;
+        out[0] = __floats2bfloat162_rn(y.x * inv, y.y * inv);
+        out[1] = __floats2bfloat162_rn(y.z * inv, y.w * inv);
+      }
+      if (msg) {
+        if (!i) {
+          gate.weights[(j * r.tokens + t) * 2] = weights[j][0];
+          gate.weights[(j * r.tokens + t) * 2 + 1] = weights[j][1];
+        }
+      } else
+        reinterpret_cast<float4*>(r.y)[dst] = y;
+      return;
+    }
+    if (p.normalized) {
+      const float4 w = LoadB4(p.norm_weights[j], i);
+      auto* out = static_cast<__nv_bfloat162*>(p.normalized) + 2 * dst;
+      out[0] = __floats2bfloat162_rn(y.x * inv * w.x, y.y * inv * w.y);
+      out[1] = __floats2bfloat162_rn(y.z * inv * w.z, y.w * inv * w.w);
+    } else
+      reinterpret_cast<float4*>(r.y)[dst] = y;
+  };
+#pragma unroll
+  for (int j = 0; j < Queries; ++j) {
+    float inv = PrefillInvRms<threads>(y[j], sums);
+    if (!i0 && p.inv_rms_out) p.inv_rms_out[j * r.tokens + t] = inv;
+#pragma unroll
+    for (int g = 0; g <= groups; ++g)
+      if (i0 + g * threads < kChannels / 4) store(j, i0 + g * threads, y[j][g], inv);
+    __syncthreads();
+  }
+}
+__global__ void PrefillMixNorm(MixParams p, const void* norm_weight, void* norm_out,
+                               const void* block, const void* hidden, const float* weights,
+                               int gate_stride) {
+  __shared__ float sums[128];
+  const int t = blockIdx.x, i0 = threadIdx.x;
+
+  auto mix4 = [&](int idx) -> float4 {
+    const float4 xv = reinterpret_cast<const float4*>(p.x)[idx];
+    float4 mv;
+    {
+      float4 a = LoadB4(block, idx), b = LoadB4(hidden, idx);
+      float wa = weights[2 * t], wb = weights[2 * t + 1];
+      mv = {fmaf(wb, b.x, fmaf(wa, a.x, 0.f)), fmaf(wb, b.y, fmaf(wa, a.y, 0.f)),
+            fmaf(wb, b.z, fmaf(wa, a.z, 0.f)), fmaf(wb, b.w, fmaf(wa, a.w, 0.f))};
+    }
+    int gate_idx = idx + t * ((gate_stride - kChannels) / 4);
+    const float4 fv = reinterpret_cast<const float4*>(p.forget)[gate_idx],
+                 gv = reinterpret_cast<const float4*>(p.gain)[gate_idx];
+    return {
+        __fadd_rn(__fmul_rn(1.f - tanhf(fv.x), xv.x), __fmul_rn(tanhf(gv.x), mv.x)),
+        __fadd_rn(__fmul_rn(1.f - tanhf(fv.y), xv.y), __fmul_rn(tanhf(gv.y), mv.y)),
+        __fadd_rn(__fmul_rn(1.f - tanhf(fv.z), xv.z), __fmul_rn(tanhf(gv.z), mv.z)),
+        __fadd_rn(__fmul_rn(1.f - tanhf(fv.w), xv.w), __fmul_rn(tanhf(gv.w), mv.w)),
+    };
+  };
+  constexpr int threads = 128, groups = 512 / threads;
+  int row = t * kChannels / 4;
+  float4 mix[groups + 1];
+#pragma unroll
+  for (int g = 0; g <= groups; ++g)
+    if (i0 + g * threads < kChannels / 4) mix[g] = mix4(row + i0 + g * threads);
+  float inv = PrefillInvRms<threads>(mix, sums);
+  auto store = [&](int i, float4 y) {
+    const float4 w = LoadB4(norm_weight, i);
+    auto* out = static_cast<__nv_bfloat162*>(norm_out) + 2 * (row + i);
+    out[0] = __floats2bfloat162_rn(y.x * inv * w.x, y.y * inv * w.y);
+    out[1] = __floats2bfloat162_rn(y.z * inv * w.z, y.w * inv * w.w);
+  };
+#pragma unroll
+  for (int g = 0; g <= groups; ++g)
+    if (i0 + g * threads < kChannels / 4) store(i0 + g * threads, mix[g]);
+}
+
 __device__ float SplitInvRms(const volatile float* partial_ss) {
   float ss = partial_ss[threadIdx.x % 32];
   for (int d = 16; d; d /= 2) ss += __shfl_down_sync(0xffffffff, ss, d);
@@ -657,6 +851,26 @@ __global__ void BlockResidualNorm(const __grid_constant__ FastResidualParams p,
   if (!blockIdx.x && !threadIdx.x && p.inv_rms_out) p.inv_rms_out[row] = inv;
   StoreNormalized(p, q, row, i, mixed[dst], inv);
 }
+template <bool Emit>
+int LaunchResidualRows(FastResidualParams p, GatePrepOutput gate, cudaStream_t s) {
+  switch (p.base.queries) {
+    case 1:
+      ResidualRows<1, Emit><<<p.base.tokens, 256, 0, s>>>(p, gate);
+      break;
+    case 2:
+      ResidualRows<2, Emit><<<p.base.tokens, 256, 0, s>>>(p, gate);
+      break;
+    case 3:
+      ResidualRows<3, Emit><<<p.base.tokens, 256, 0, s>>>(p, gate);
+      break;
+    case 4:
+      ResidualRows<4, Emit><<<p.base.tokens, 256, 0, s>>>(p, gate);
+      break;
+    default:
+      return cudaErrorInvalidValue;
+  }
+  return cudaGetLastError();
+}
 }  // namespace
 int flint_message_gate_mix_norm(MixParams p, const void* norm_weight, void* norm_out, int tokens,
                                 int width, void* s) {
@@ -687,6 +901,7 @@ int flint_block_residual_fast(FastResidualParams p, void* scratch, void* s) {
     return cudaErrorInvalidValue;
   auto stream = static_cast<cudaStream_t>(s);
   if (r.tokens > 16) {
+    if (r.tokens > 32) return LaunchResidualRows<false>(p, {}, stream);
     switch (r.queries) {
       case 1:
         BlockResidualPrefill<1><<<r.tokens, 512, 0, stream>>>(p);
@@ -728,5 +943,29 @@ int flint_block_residual_fast(FastResidualParams p, void* scratch, void* s) {
       }
     }
   }
+  return cudaGetLastError();
+}
+
+int flint_residual_gate_prefill(FastResidualParams p, GatePrepOutput gate, void* stream) {
+  const auto& r = p.base;
+  if (!gate.rows || r.tokens <= 32 || r.width != kChannels || r.block_type != FLINT_BF16 ||
+      !r.partial || r.num_blocks < 0 || r.num_blocks >= kStates || (r.num_blocks && !r.blocks) ||
+      (r.partial_type != FLINT_F32 && r.partial_type != FLINT_BF16))
+    return cudaErrorInvalidValue;
+  if (gate.weights) {
+    if (r.queries != 4 || r.num_blocks != 1 || r.partial_type != FLINT_BF16 || gate.copies != 1 ||
+        !p.qm || !p.kv || p.cross_pass_layer < 0 || p.cross_pass_layer >= 12)
+      return cudaErrorInvalidValue;
+  } else if (!r.y || !r.query || (r.queries != 1 && r.queries != 3) ||
+             (gate.copies != 1 && !(gate.copies == 3 && r.queries == 1)))
+    return cudaErrorInvalidValue;
+  return LaunchResidualRows<true>(p, gate, static_cast<cudaStream_t>(stream));
+}
+
+int flint_prefill_mix_norm(MixParams p, const void* norm, void* out, int tokens, const void* block,
+                           const void* hidden, const float* weights, int gate_stride,
+                           void* stream) {
+  PrefillMixNorm<<<tokens, 128, 0, static_cast<cudaStream_t>(stream)>>>(p, norm, out, block, hidden,
+                                                                        weights, gate_stride);
   return cudaGetLastError();
 }

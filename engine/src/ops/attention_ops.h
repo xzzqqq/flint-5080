@@ -80,6 +80,9 @@ typedef struct {
   void* y;
   int count;
 } GateMulParams;
+int flint_prefill_relative(AttentionParams p, const void* table, const void* scale, void* stream);
+int flint_nvfp4_prefill_relative(Nvfp4AttentionParams p, const void* table, const void* scale,
+                                 void* stream);
 int flint_q_norm_clip(ClipParams p, void* cuda_stream);
 int flint_k_l2_clip(ClipParams p, void* cuda_stream);
 int flint_rel_norm_clip(ClipParams p, void* cuda_stream);

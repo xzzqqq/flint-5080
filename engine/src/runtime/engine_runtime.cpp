@@ -251,10 +251,13 @@ int32_t ModelExecutor::Forward(RequestParams& params, std::span<const int32_t> i
                             .d_next_token = next_,
                             .d_taps_out = capture_taps ? taps_ : nullptr};
   const ForwardOptions opts{
-      .use_cuda_graph = decode && config_.use_cuda_graph,
+      .use_cuda_graph =
+          config_.use_cuda_graph &&
+          (decode || (input.size() > 32 && input.size() == config_.prefill_chunk_size)),
       .return_logits = head && (stochastic || (!decode && cache_.has_snapshots()))};
   if (async_prefill && !head) {
     runner_.RunAsync(spec, opts);
+    if (opts.use_cuda_graph) PublishGraphs();
     return -1;
   }
   const auto out = runner_.Run(spec, opts);

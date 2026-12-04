@@ -55,8 +55,12 @@ uint64_t VisitBytes(const ModelConfig& c, const LayerWeightsView& l, VisitPlanEn
     pair += model::MatrixBytes(l.gate_up_proj[e]) + model::MatrixBytes(l.down_proj[e]);
   return bytes + pair * c.num_experts_per_tok / 2;
 }
+cudaMemsetParams PositionNodeParams(int32_t* address, uint32_t position) {
+  return {
+      .dst = address, .value = position, .elementSize = sizeof(*address), .width = 1, .height = 1};
+}
 struct GraphKey {
-  // Decode position and KV reset are applied on the stream outside the graph.
+  // Position and KV reset vary independently of the captured forward shape.
   uint32_t begin_visit, end_visit, seq_len, num_block_in;
   uint8_t run_embed, run_lm_head, is_decode;
   const int32_t* input_ids;
@@ -97,11 +101,16 @@ struct InklingRunner::Impl {
     cudaGraph_t source_graph{};
     GraphKey key{};
     ForwardRunResult output{};
+    cudaGraphNode_t position_node{};
+    uint32_t last_position{};
     ~GraphSlot() {
       if (graph) cudaGraphExecDestroy(graph);
       if (source_graph) cudaGraphDestroy(source_graph);
     }
   } decode_graph, verify_graph;
+  // Production alternates two resident device ID buffers for asynchronous prefill.
+  std::array<GraphSlot, 2> prefill_graphs{};
+  unsigned next_prefill_slot{};
   ForwardGraphStats stats{};
   Impl(const ModelWeightsView& w, const KvStateArenaView& k)
       : weights(w), kv(k), plan(BuildVisitPlan(w.config)) {}
@@ -222,7 +231,16 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
   auto* tmp = ws.Take<uint16_t>(n);
   // Each gate pairs an attention (or MLP) row with a cross-pass message row.
   auto* attn_inv = fast ? ws.Take<float>(3 * t) : nullptr;
-  auto* message_inv = fast ? ws.Take<float>(4 * t) : nullptr;
+  const bool gate_prefill = fast && t > 32;
+  auto* message_inv = fast && !gate_prefill ? ws.Take<float>(4 * t) : nullptr;
+  // Four FP32 message planes have room for four [token, 2, hidden] BF16 gate inputs.
+  // Keep the two mixture weights so MixNorm can reconstruct the unrounded message.
+  auto* prepared = reinterpret_cast<uint16_t*>(messages);
+  auto* coeff = gate_prefill ? ws.Take<float>(8 * t) : nullptr;
+  auto prefill_message = [&](int gate) -> PrefillMessage {
+    return {prepared + size_t(gate) * 2 * n, block(7), block(6),
+            coeff ? coeff + size_t(gate) * 2 * t : nullptr};
+  };
   auto residual_ws = ws;
   auto* residual_scratch =
       fast ? residual_ws.Take<char>(flint_block_residual_scratch_bytes(t)) : nullptr;
@@ -231,7 +249,7 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
   auto aggregate = [&](const uint16_t* blocks, int nb, const void* x, FlintType type,
                        const float* query, int q, float* dst, float* inv = nullptr,
                        uint16_t* output = nullptr, std::array<const void*, 3> norms = {},
-                       int cross_layer = -1, bool fork_message = false) {
+                       int cross_layer = -1, bool fork_message = false, GatePrepOutput gate = {}) {
     if (fast) {
       FastResidualParams p{{blocks, x, query, dst, nb, t, h, q, FLINT_BF16, type},
                            w.cross_pass_queries,
@@ -240,6 +258,11 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
                            {norms[0], norms[1], norms[2]},
                            output,
                            inv};
+      if (gate.rows) {
+        p.inv_rms_out = nullptr;
+        CheckCuda(flint_residual_gate_prefill(p, gate, stream));
+        return;
+      }
       CheckCuda(flint_block_residual_fast(p, fork_message ? message_scratch : residual_scratch,
                                           fork_message ? dual.aux() : stream));
       return;
@@ -268,15 +291,19 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
     const bool overlap = message_scratch && visit.has_messages && visit.physical_layer;
     DualStream::Branch branch(overlap ? &dual : nullptr, stream);
     if (visit.physical_layer)
-      aggregate(carry, count, hidden, FLINT_BF16, l.attn_query, nq, fused_norm ? nullptr : attn,
-                visit.has_messages ? attn_inv : nullptr, fused_norm ? normalized : nullptr, norms);
+      aggregate(
+          carry, count, hidden, FLINT_BF16, l.attn_query, nq, fused_norm ? nullptr : attn,
+          visit.has_messages ? attn_inv : nullptr, fused_norm ? normalized : nullptr, norms, -1,
+          false,
+          {gate_prefill && visit.has_messages ? prepared : nullptr, nullptr, nq == 1 ? 3 : 1});
     if (visit.has_messages) {
       int cross_layer = visit.physical_layer - w.config.loop_core_start;
       if (!fast)
         CheckCuda(flint_merge_cross_pass_queries(
             {w.cross_pass_queries, w.cross_pass_kv_queries, queries, cross_layer, h}, stream));
       aggregate(block(7), 1, block(6), FLINT_BF16, fast ? nullptr : queries, 4, messages,
-                message_inv, nullptr, {}, cross_layer, overlap);
+                message_inv, nullptr, {}, cross_layer, overlap,
+                {gate_prefill ? prepared : nullptr, coeff, 1});
     }
     const bool small_gates = fast && visit.has_messages && t <= 16;
     auto run_gates = [&](int first, int gates) {
@@ -304,10 +331,11 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
         const void* nw = nq == 1 ? l.attn_norm : norms[j];
         if (visit.has_messages) {
           const bool fuse_mn = fast && t > 16 && visit.physical_layer;
+          auto message = prefill_message(j);
           RunMessageGate(g, ws.rest, l.controllers[j], src, messages + j * n, partial, t,
                          fast ? attn_inv + (nq == 1 ? 0 : j * t) : nullptr,
-                         fast ? message_inv + j * t : nullptr, fuse_mn ? nw : nullptr,
-                         fuse_mn ? normalized + j * n : nullptr);
+                         message_inv ? message_inv + j * t : nullptr, fuse_mn ? nw : nullptr,
+                         fuse_mn ? normalized + j * n : nullptr, gate_prefill ? &message : nullptr);
           if (fuse_mn) continue;
           src = partial;
         }
@@ -363,15 +391,19 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
       aggregate(carry, count, partial, FLINT_F32, l.mlp_query, 1, nullptr, nullptr, normalized,
                 {l.mlp_norm});
     else {
-      aggregate(carry, count, partial, FLINT_F32, l.mlp_query, 1, attn, attn_inv);
+      aggregate(
+          carry, count, partial, FLINT_F32, l.mlp_query, 1, attn, attn_inv, nullptr, {}, -1, false,
+          {gate_prefill && visit.has_messages ? prepared + 6 * size_t(n) : nullptr, nullptr, 1});
       if (small_gates)
         run_gates(3, 1);
       else {
         const bool fuse_mn = fast && t > 16 && visit.has_messages;
+        auto message = prefill_message(3);
         if (visit.has_messages)
           RunMessageGate(g, ws.rest, l.controllers[3], attn, messages + 3 * n, attn, t, attn_inv,
-                         fast ? message_inv + 3 * t : nullptr, fuse_mn ? l.mlp_norm : nullptr,
-                         fuse_mn ? normalized : nullptr);
+                         message_inv ? message_inv + 3 * t : nullptr,
+                         fuse_mn ? l.mlp_norm : nullptr, fuse_mn ? normalized : nullptr,
+                         gate_prefill ? &message : nullptr);
         if (!fuse_mn) norm(attn, FLINT_F32, l.mlp_norm, normalized);
       }
     }
@@ -434,7 +466,8 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
 
 void InklingRunner::Impl::PrepareGraph(GraphSlot& slot, const ForwardRunSpec& batch,
                                        const ForwardOptions& opts) {
-  // Position is uploaded before each launch. KV reset also runs outside capture.
+  // Capture topology is independent of the live KV position. Reset stays outside the graph.
+  const bool prefill = batch.seq_len > 32;
   auto captured = batch;
   captured.pos_offset = 0;
   captured.reset_kv = 0;
@@ -461,8 +494,8 @@ void InklingRunner::Impl::PrepareGraph(GraphSlot& slot, const ForwardRunSpec& ba
       .use_speculative = opts.use_speculative,
       .return_logits = opts.return_logits,
       .enable_profiling = opts.enable_profiling,
-      .profiler_range = opts.profiler_range};
-  auto& [graph, source_graph, key, graph_output] = slot;
+      .profiler_range = prefill ? uint8_t{0} : opts.profiler_range};
+  auto& [graph, source_graph, key, graph_output, position_node, last_position] = slot;
   if (graph && key == requested) return;
   if (graph) {
     CheckCuda(cudaGraphExecDestroy(graph));
@@ -473,14 +506,27 @@ void InklingRunner::Impl::PrepareGraph(GraphSlot& slot, const ForwardRunSpec& ba
     source_graph = nullptr;
   }
   graph_output = {};
+  position_node = nullptr;
+  last_position = 0;
   CheckCuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
   try {
-    RunInkling(captured, opts, graph_output, nullptr);
+    // The first prefill node sets position on the execution stream. Replaying it
+    // needs no transfer from pageable host memory while an earlier chunk is in flight.
+    if (prefill) CheckCuda(cudaMemsetAsync(d_decode_pos, 0, sizeof(*d_decode_pos), stream));
+    RunInkling(captured, opts, graph_output, nullptr, prefill ? d_decode_pos : nullptr);
   } catch (...) {
     cudaStreamEndCapture(stream, &source_graph);
     throw;
   }
   CheckCuda(cudaStreamEndCapture(stream, &source_graph));
+  if (prefill) {
+    size_t roots = 1;
+    CheckCuda(cudaGraphGetRootNodes(source_graph, &position_node, &roots));
+    if (roots != 1 || !position_node)
+      throw std::runtime_error("missing prefill graph position node");
+    auto pos = PositionNodeParams(d_decode_pos, 0);
+    CheckCuda(cudaGraphMemsetNodeSetParams(position_node, &pos));
+  }
   CheckCuda(cudaGraphInstantiate(&graph, source_graph, 0));
   key = requested;
   ++stats.captures;
@@ -509,13 +555,22 @@ ForwardRunResult InklingRunner::Enqueue(const ForwardRunSpec& batch, const Forwa
     throw std::invalid_argument("missing all-row token output");
   if (s.run_lm_head && !s.d_next_token) s.d_next_token = c.d_next_token;
   bool decode = s.is_decode && s.seq_len == 1;
-  bool graph = o.use_cuda_graph && (decode || (c.recording && s.seq_len <= 8)) && !capture &&
-               !o.enable_profiling;
-  auto& slot = c.recording ? c.verify_graph : c.decode_graph;
+  bool prefill = s.seq_len > 32 && !c.recording && !c.gemm->match_batched_reductions();
+  bool graph = o.use_cuda_graph && (prefill || decode || (c.recording && s.seq_len <= 8)) &&
+               !capture && !o.enable_profiling;
+  auto* slot = c.recording ? &c.verify_graph : &c.decode_graph;
+  if (graph && prefill) {
+    auto it = std::find_if(c.prefill_graphs.begin(), c.prefill_graphs.end(), [&](const auto& g) {
+      return g.graph && g.key.input_ids == s.d_input_ids;
+    });
+    slot = it != c.prefill_graphs.end()
+               ? &*it
+               : &c.prefill_graphs[c.next_prefill_slot++ % c.prefill_graphs.size()];
+  }
   ForwardRunResult r{};
   if (graph) {
-    c.PrepareGraph(slot, s, o);
-    r = slot.output;
+    c.PrepareGraph(*slot, s, o);
+    r = slot->output;
   }
   if (o.profiler_range) CheckCuda(cudaProfilerStart());
   try {
@@ -525,7 +580,12 @@ ForwardRunResult InklingRunner::Enqueue(const ForwardRunSpec& batch, const Forwa
                                 cudaMemcpyHostToDevice, c.stream));
     if (graph) {
       if (s.reset_kv) CheckCuda(cudaMemsetAsync(c.kv.arena_base, 0, c.kv.arena_bytes, c.stream));
-      CheckCuda(cudaGraphLaunch(slot.graph, c.stream));
+      if (slot->position_node && slot->last_position != s.pos_offset) {
+        auto pos = PositionNodeParams(c.d_decode_pos, s.pos_offset);
+        CheckCuda(cudaGraphExecMemsetNodeSetParams(slot->graph, slot->position_node, &pos));
+        slot->last_position = s.pos_offset;
+      }
+      CheckCuda(cudaGraphLaunch(slot->graph, c.stream));
       ++c.stats.launches;
     } else
       c.RunInkling(s, o, r, capture);
