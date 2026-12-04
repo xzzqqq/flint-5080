@@ -69,9 +69,11 @@ Forge uses the same weights arena (`12.60 GB` FP8 / `13.42 GB` BF16) plus 450 Mi
 | Visible KV (target + drafter) | 0.008 | 0.008 | `(48 + 5) × (27 + 8) × 4096 B` |
 | **Total logical traffic** | **8.463 GB** | **7.180 GB** | |
 | **960 GB/s logical floor** | **8.815 ms** | **7.479 ms** | |
-| **Measured Forge merged graph (`short_math`)** | **12.444 ms (70.8% SOL)** | **10.992 ms (68.0% SOL)** | 40-iter median, 5 emitted tokens ([FP8 unembed](findings/2026-12-03-fp8-unembed.md)) |
+| **FP8-unembed study, merged `short_math`** | **12.444 ms (70.8% SOL)** | **10.992 ms (68.0% SOL)** | 40-iter median, 5 emitted tokens ([FP8 unembed](findings/2026-12-03-fp8-unembed.md)) |
 
-Actual DRAM traffic also includes caches, activations, writes, and rollback; other prompts route different unique expert counts. At long context, drafter SWA reads up to 2,055 ring positions (`2,056` capacity), target SWA reads up to `1,024`, and target Full attention scales with context length (`+0.019 ms / 1K tokens` measured on `agent48`).
+The accepted Track A build measured **10.087 ms** for the first merged `short_math` round (five tokens emitted) and **8.971 ms** for fixed verification including commit/store. Its fixed-proposal census selected 643 even and 638 odd expert-visits, totaling 4.163 GB of expert projections. At 4,096 positions the projections reached **88.7%** of their logical bandwidth floor and the complete MoE interval reached **82.0%**. Logical floors exclude scratch traffic, scheduling and rollback. [Track A measurements](findings/2026-12-04-track-a-decode-sol-optimization.md)
+
+At long context, drafter SWA reads up to 2,055 ring positions (2,056 capacity) and target SWA reads up to 1,024. Across the eight NVFP4 Full visits, the MMA kernel sum increased from 0.121 ms at 4,096 positions to 0.713 ms at 55,232, or 0.0116 ms per additional 1,000 tokens. The earlier 0.0188 ms per 1,000 tokens measures the whole HTTP agent round. [Track A attribution](findings/2026-12-04-track-a-decode-sol-optimization.md) · [Agent48 timing](findings/2026-12-03-agent48-full-benchmark.md)
 
 ### 3.2 Autoregressive (`T=1`, `--no-spec`) Reference
 
