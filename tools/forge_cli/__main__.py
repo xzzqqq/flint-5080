@@ -100,13 +100,13 @@ def build_parser():
             if name != "dump":
                 span.add_argument("--e2e", action="store_true")
                 p.add_argument("--no-graph", action="store_true")
-                p.add_argument(
-                    "--context-len",
-                    type=positive,
-                    help="Tile the prompt to N tokens. Step 0 prefills, step 1 (default) decodes. "
-                    "Later steps advance step - 1 tokens first.",
-                )
                 p.add_argument("--no-spec", action="store_true")
+            p.add_argument(
+                "--context-len",
+                type=positive,
+                help="Tile the prompt to N tokens. Step 0 prefills, step 1 (default) decodes. "
+                "Later steps advance step - 1 tokens first.",
+            )
             p.add_argument("--verify-len", type=int, choices=range(2, 9), default=8)
             p.add_argument(
                 "--fixed-proposal",

@@ -79,7 +79,8 @@ def test_compare_is_local(tmp_path):
         _nsys.compare_profiles(*paths)
 
 
-def test_moe_attribution_includes_gaps_and_uses_measured_routes(tmp_path):
+@pytest.mark.parametrize("finish", ["FinishAccum", "FinishConv"])
+def test_moe_attribution_includes_gaps_and_uses_measured_routes(tmp_path, finish):
     calls = [
         ("cutlass::Kernel2", 10, 12),
         ("cublasLt::splitKreduce", 13, 14),
@@ -88,7 +89,7 @@ def test_moe_attribution_includes_gaps_and_uses_measured_routes(tmp_path):
         ("flint::Norm()", 30, 35),
         ("flint::RouterDot()", 40, 45),
         ("flint::Route<true>(RouterParams)", 46, 49),
-        ("flint::FinishAccum()", 55, 57),
+        (f"flint::{finish}()", 55, 57),
     ]
 
     def export(cmd, **kwargs):

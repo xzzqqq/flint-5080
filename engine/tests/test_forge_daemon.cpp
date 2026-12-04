@@ -331,6 +331,7 @@ void TestSpecReplay(const char* host, const char* forward, const char* model, co
   auto fixed = f.Call(q);
   Require(fixed.at("spec_mode").as<std::string>() == "fixed_proposal" &&
               fixed.at("verify_ms").number<double>() > 0 &&
+              fixed.at("committed_sublayer_state_error").at("exact_match").as<bool>() &&
               fixed.at("vram_loss_bytes").number<int>() == 0 &&
               fixed.at("next_token_match").as<bool>() && Encode(fixed.at("emitted_ids")) == emitted,
           "fixed proposal A/B");
@@ -342,12 +343,47 @@ void TestSpecReplay(const char* host, const char* forward, const char* model, co
             "A/B emitted token accounting");
   }
   q["fixed_proposal"] = false;
+  auto pair = f.Call(q);
+  Require(pair.at("draft_candidate_ids_match").as<bool>() &&
+              pair.at("sampled_draft_ids_match").as<bool>() &&
+              pair.at("draft_probability_error").at("exact_match").as<bool>(),
+          "merged draft distribution A/B");
+  auto path = f.root / "verify.safetensors";
+  q["command"] = "dump";
+  q["with_state"] = true;
+  q["context_len"] = 17;
+  q["out"] = path.string();
+  f.Call(q);
+  auto dump = SafetensorsFile::Open(path);
+  Require(dump.Find("verify_input_ids") &&
+              std::ranges::any_of(dump.tensors(),
+                                  [](const auto& tensor) {
+                                    return tensor.name.starts_with("state_offset_") &&
+                                           tensor.dtype == TensorDType::kU8 && tensor.nbytes;
+                                  }),
+          "speculative dump with committed state");
+  q.erase("context_len");
   q["command"] = "profile";
   auto profile = f.Call(q);
   Require(profile.at("spec_mode").as<std::string>() == "fixed_proposal" &&
               profile.at("stages").as<Array>().size() == model::kNumLogicalVisits + 2 &&
               Encode(profile.at("emitted_ids")) == emitted,
           "standalone stage profile");
+  q["moe"] = true;
+  q["fixed_proposal"] = true;
+  q["profiler_range"] = true;
+  auto census = f.Call(q).at("moe_census");
+  const auto& bins = census.at("experts_by_hit_count").as<Array>();
+  Require(bins.size() == 5, "verify-width histogram shape");
+  size_t jobs = 0, experts = 0;
+  for (size_t n = 0; n < bins.size(); ++n) {
+    auto count = bins[n].number<size_t>();
+    jobs += n * count;
+    experts += count;
+  }
+  Require(jobs == model::kNumLogicalVisits * 4 * model::kTopKExperts &&
+              experts == model::kNumLogicalVisits * model::kNumExperts,
+          "MoE route histogram totals");
   f.Shutdown();
 }
 void Test(const char* host, const char* forward) {
