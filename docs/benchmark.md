@@ -27,7 +27,7 @@ temperature zero by default. For performance suites, `bench run` accepts
 `--temperature`, `--top-p`, `--top-k`, and `--seed` for warmup and measured requests.
 The run records the overrides and `bench compare` warns when they differ. The `agent` cases are a 4-request stratified subset extracted
 from `coding_agent_48` (`django__django-11099`, `pydata__xarray-4687`,
-`pallets__flask-5014`, `psf__requests-1142`) with `cache_control` hints stripped. With the Inkling template and round-1 nonce, the server receives 10,817 / 16,937 / 27,320 / 55,232 prompt tokens. Run all four cases (and `agent48`) with production defaults (NVFP4 Full KV, zero GPU snapshots, 512 MiB reserve; 181,596 tokens measured on RTX 5080) and confirm `max_context` on `/ready`.
+`pallets__flask-5014`, `psf__requests-1142`) with `cache_control` hints stripped. With the Inkling template and round-1 nonce, the server receives 10,817 / 16,937 / 27,320 / 55,232 prompt tokens. Run all four cases (and `agent48`) with production defaults (2,048-token chunks, NVFP4 Full KV, zero GPU snapshots and 512 MiB reserve). Record `max_context` from `/ready`; measured capacities by weight and KV format are in [model.md](model.md).
 The multi-city canary validates every call and records the actual count,
 accepting one or more valid calls.
 

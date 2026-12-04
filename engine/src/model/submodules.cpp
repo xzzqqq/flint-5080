@@ -93,26 +93,36 @@ constexpr int kCombinedWidth = 2 * (model::kQDim + model::kKvDim);
 DenseProjection Projection(const Exl3MatrixView& matrix, const void* input, void* output) {
   return {matrix.trellis, matrix.suh, matrix.svh, input, output};
 }
-void DenseScratch(DenseMmaParams& p, ScratchWorkspace ws, int matrices, int k, int n) {
-  p.fragments = ws.Take<uint16_t>(size_t(p.rows) * 2 * matrices * k);
-  p.partials = ws.Take<float>(size_t(p.rows) * flint_dense_mma_splits(p.rows, k) * n);
+void DenseScratch(DenseMmaParams& p, ScratchWorkspace ws, int matrices, int k, int n,
+                  bool finish_in_mma = false) {
+  p.fragments = ws.Take<uint16_t>(size_t(flint_dense_fragment_rows(p.rows)) * matrices * k);
+  if (!finish_in_mma)
+    p.partials = ws.Take<float>(size_t(p.rows) * flint_dense_mma_splits(p.rows, k) * n);
+}
+
+bool InlineRelative(const KvStateArenaView& cache, bool full, int rows, bool fast) {
+  return fast && rows > 32 && (!full || cache.full_kv_format == FLINT_KV_NVFP4);
 }
 
 // Live activations precede a tail shared by projections and attention partials.
-size_t AttentionWorkspaceBytes(int rows, int splits, bool dense_mma, bool fused_full,
-                               bool overlap) {
+size_t AttentionWorkspaceBytes(int rows, int splits, bool dense_mma, bool fused_full, bool overlap,
+                               bool inline_rel) {
   using namespace model;
   auto aligned = [](size_t bytes) { return (bytes + 255) & ~size_t(255); };
   auto bf = [&](int width) { return aligned(size_t(rows) * width * sizeof(uint16_t)); };
-  size_t live = 3 * bf(kQDim) + 2 * bf(kKvDim) + bf(kRelProjDim) + bf(kNumQHeads * kRelExtent) +
-                bf(kNumQHeads) + bf(kDynConvProjDim);
+  size_t live = 3 * bf(kQDim) + 2 * bf(kKvDim) + bf(kRelProjDim) +
+                (inline_rel ? 0 : bf(kNumQHeads * kRelExtent)) + bf(kNumQHeads) +
+                bf(kDynConvProjDim);
   if (fused_full) live += bf(kDynConvProjDim);
   // Canonical prefill uses one split, and Q and O have the largest (k+n).
   size_t projections = aligned(size_t(rows) * kHiddenSize * sizeof(float)) +
                        aligned(size_t(rows) * kQDim * sizeof(float));
   if (dense_mma) {
     auto dense_bytes = [&](int matrices, int k, int n) {
-      return size_t(rows) * sizeof(float) * (matrices * k + flint_dense_mma_splits(rows, k) * n);
+      return size_t(flint_dense_fragment_rows(rows)) * sizeof(uint16_t) * matrices * k +
+             (rows > 32 && matrices == 4
+                  ? 0
+                  : size_t(rows) * sizeof(float) * flint_dense_mma_splits(rows, k) * n);
     };
     projections =
         std::max(dense_bytes(4, kHiddenSize, kCombinedWidth), dense_bytes(1, kQDim, kHiddenSize));
@@ -133,8 +143,10 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
   auto q = ws.Take<uint16_t>(size_t(t) * model::kQDim),
        k = ws.Take<uint16_t>(size_t(t) * model::kKvDim),
        v = ws.Take<uint16_t>(size_t(t) * model::kKvDim);
+  const bool inline_rel = InlineRelative(cache, full, t, !g.match_batched_reductions());
   auto rel = small_bf16 ? nullptr : ws.Take<uint16_t>(size_t(t) * model::kRelProjDim),
-       bias = ws.Take<uint16_t>(size_t(t) * model::kNumQHeads * model::kRelExtent),
+       bias =
+           inline_rel ? rel : ws.Take<uint16_t>(size_t(t) * model::kNumQHeads * model::kRelExtent),
        sink = ws.Take<uint16_t>(size_t(t) * model::kNumQHeads);
   auto gated = ws.Take<uint16_t>(size_t(t) * model::kQDim),
        gate = ws.Take<uint16_t>(size_t(t) * model::kQDim);
@@ -180,11 +192,20 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
                    Projection(l.v_proj, b.v, projected_v), Projection(l.o_gate_proj, b.q, gate)},
         .output_trellis = l.o_proj.trellis,
         .rows = t};
-    DenseScratch(p, projection_ws, 4, model::kHiddenSize, kCombinedWidth);
+    DenseScratch(p, projection_ws, 4, model::kHiddenSize, kCombinedWidth, t > 32 && prep);
     CheckCuda(flint_dense_qkvg(p, s, prep));
   };
   if (dense_mma) {
-    if (!finish_qkv) project_dense(nullptr);
+    if (t > 32) {
+      FusedQkvPrepParams query{.q = q,
+                               .q_scale = l.q_l2_clip_scale,
+                               .position = b.position,
+                               .pos_offset = chunk_offset,
+                               .full = full,
+                               .d_pos = b.d_pos};
+      project_dense(&query);
+    } else if (!finish_qkv)
+      project_dense(nullptr);
   } else {
     RunExl3Linear(g, ws.rest, l.q_proj, b.q, q, t);
   }
@@ -227,7 +248,8 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
     if (finish_qkv)
       project_dense(&prep);
     else
-      CheckCuda(flint_fused_qkv_prep(prep, s));
+      CheckCuda(t > 32 && dense_mma ? flint_kv_prep_prefill(prep, s)
+                                    : flint_fused_qkv_prep(prep, s));
   } else {
     CheckCuda(flint_q_norm_clip(
         {q, l.q_l2_clip_scale, q, t, b.position, full, b.d_pos, chunk_offset}, s));
@@ -264,15 +286,17 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
              overlap ? overlap->aux() : s);
   } else {
     project(b.q, l.wr_du, rel, t, model::kRelProjDim, model::kHiddenSize, true);
-    CheckCuda(flint_rel_norm_clip(
-        {rel, l.rel_l2_clip_scale, rel, t, b.position, full, b.d_pos, chunk_offset}, s));
-    // All (token, head) rows in this visit share the same 16 x 1024 weight.
-    const int rel_rows = t * model::kNumQHeads;
-    if (g.match_batched_reductions())
-      project(rel, l.rel_logits_proj, bias, rel_rows, model::kRelExtent, model::kRelDim, false);
-    else
-      g.Multiply(rel, l.rel_logits_proj, bias, rel_rows, model::kRelExtent, model::kRelDim,
-                 FLINT_BF16, FLINT_BF16, false);
+    if (!inline_rel) {
+      CheckCuda(flint_rel_norm_clip(
+          {rel, l.rel_l2_clip_scale, rel, t, b.position, full, b.d_pos, chunk_offset}, s));
+      // All (token, head) rows in this visit share the same 16 x 1024 weight.
+      const int rel_rows = t * model::kNumQHeads;
+      if (g.match_batched_reductions())
+        project(rel, l.rel_logits_proj, bias, rel_rows, model::kRelExtent, model::kRelDim, false);
+      else
+        g.Multiply(rel, l.rel_logits_proj, bias, rel_rows, model::kRelExtent, model::kRelDim,
+                   FLINT_BF16, FLINT_BF16, false);
+    }
     project(b.q, l.attn_sink_proj, sink, t, model::kNumQHeads, model::kHiddenSize, true);
   }
   branch.Join();
@@ -304,7 +328,9 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
         bias,       sink, gated,   partials,     t,
         b.position, cap,  b.d_pos, chunk_offset, g.match_batched_reductions()};
     CheckCuda(dense_input.fragments ? flint_attention_verify_nvfp4_prepared(params, dense_input, s)
-                                    : flint_attention_forward_nvfp4(params, s));
+              : inline_rel
+                  ? flint_nvfp4_prefill_relative(params, l.rel_logits_proj, l.rel_l2_clip_scale, s)
+                  : flint_attention_forward_nvfp4(params, s));
   } else {
     auto [ck, cv, cap] = VisitKvCache(cache, b.visit);
     AttentionParams params{
@@ -317,7 +343,9 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
       CheckCuda(flint_kv_cache_write(write, b.dual->aux()));
       CheckCuda(flint_swa_verify_combine(params, splits, dense_input, s));
     } else {
-      CheckCuda(flint_attention_forward(params, s));
+      CheckCuda(inline_rel
+                    ? flint_prefill_relative(params, l.rel_logits_proj, l.rel_l2_clip_scale, s)
+                    : flint_attention_forward(params, s));
       CheckCuda(flint_kv_cache_write(write, s));
     }
   }
@@ -347,7 +375,7 @@ void Attention(const Gemm& g, ScratchArenaView scratch, const LayerWeightsView& 
       b.visit.kv_slot_idx >= (full ? cache.num_full_visits : cache.num_swa_visits))
     throw std::invalid_argument("invalid attention batch or visit");
   // Match the verify GEMM shapes and attention reduction throughout diagnostic prefill.
-  const int chunk_limit = g.match_batched_reductions() ? 8 : 1024;
+  const int chunk_limit = g.match_batched_reductions() ? 8 : t;
   const bool fast = !g.match_batched_reductions();
   const bool dense_mma = fast && l.q_proj.trellis_segmented;
   const bool small_bf16 = fast && t <= 16;
@@ -356,7 +384,8 @@ void Attention(const Gemm& g, ScratchArenaView scratch, const LayerWeightsView& 
     while (count > 8 &&
            AttentionWorkspaceBytes(
                count, AttentionSplits(cache, full, count, b.d_pos ? -1 : b.position + row, !fast),
-               dense_mma, fast && full, b.dual && dense_mma && small_bf16) > scratch.bytes)
+               dense_mma, fast && full, b.dual && dense_mma && small_bf16,
+               InlineRelative(cache, full, count, fast)) > scratch.bytes)
       count = (count - 1) / 8 * 8;
     size_t offset = size_t(row) * model::kHiddenSize;
     AttentionChunk(
@@ -389,8 +418,11 @@ void GroupedMoe(cudaStream_t stream, ScratchWorkspace ws, const ExpertProjection
   static_assert(kGateUpSize == kHiddenSize && kIntermediateSize <= kHiddenSize);
   size_t elements = size_t(rows) * kHiddenSize;
   if (use_mma) {
-    auto rotated = ws.Take<uint16_t>(2 * elements);
-    auto parts = ws.Take<float>(elements);
+    // Narrow batches keep compensated FP16 inputs and FP32 partials. Wide
+    // prefill pads each expert's input and writes its finished BF16 panels.
+    auto rotated = ws.Take<uint16_t>(size_t(flint_moe_fragment_rows(rows, kNumExperts, tile_rows)) *
+                                     kHiddenSize);
+    auto parts = ws.Take<float>(t > 32 ? elements / 2 : elements);
     CheckCuda(flint_moe_mma_layout(
         {experts, group.tile_expert, group.tile_begin, group.tile_end, group.num_tiles,
          group.grouped_source, x, y, kHiddenSize, kHiddenSize, parts},
@@ -452,24 +484,45 @@ void RunBlockResidual(const Gemm& g, ScratchArenaView, ResidualParams p) {
 }
 void RunMessageGate(const Gemm& g, ScratchArenaView w, const ControllerWeightsView& ctl,
                     const float* x, const float* msg, float* y, int t, const float* x_inv,
-                    const float* msg_inv, const void* norm_weight, void* norm_out) {
+                    const float* msg_inv, const void* norm_weight, void* norm_out,
+                    const PrefillMessage* prefill) {
   ScratchWorkspace ws(w);
-  auto prep = ws.Take<uint16_t>(size_t(t) * model::kMessageGateInDim),
+  auto prep = prefill ? nullptr : ws.Take<uint16_t>(size_t(t) * model::kMessageGateInDim),
        z = ws.Take<uint16_t>(t * model::kLoopGateRank);
-  auto forget = ws.Take<float>(size_t(t) * model::kHiddenSize),
-       gain = ws.Take<float>(size_t(t) * model::kHiddenSize);
+  const size_t gate_elements = size_t(t) * model::kHiddenSize;
+  auto* forget = ws.Take<float>(2 * gate_elements);
+  auto* gain = forget + gate_elements;
   const PrepParams inputs{x, msg, prep, t, model::kHiddenSize};
   if (t > 16 && !g.match_batched_reductions()) {
-    if (x_inv && msg_inv)
-      CheckCuda(flint_message_gate_prep_with_inv(inputs, x_inv, msg_inv, g.stream()));
-    else
-      CheckCuda(flint_message_gate_prep(inputs, g.stream()));
-    g.Multiply(prep, ctl.down_weight, z, t, model::kLoopGateRank, model::kMessageGateInDim,
-               FLINT_BF16, FLINT_BF16, true);
-    g.Multiply(z, ctl.forget_weight, forget, t, model::kHiddenSize, model::kLoopGateRank,
-               FLINT_BF16, FLINT_F32, true);
-    g.Multiply(z, ctl.gain_weight, gain, t, model::kHiddenSize, model::kLoopGateRank, FLINT_BF16,
-               FLINT_F32, true);
+    if (!prefill) {
+      if (x_inv && msg_inv)
+        CheckCuda(flint_message_gate_prep_with_inv(inputs, x_inv, msg_inv, g.stream()));
+      else
+        CheckCuda(flint_message_gate_prep(inputs, g.stream()));
+    }
+    g.Multiply(prefill ? prefill->prepared : prep, ctl.down_weight, z, t, model::kLoopGateRank,
+               model::kMessageGateInDim, FLINT_BF16, FLINT_BF16, true);
+    // Adjacent [hidden, rank] matrices can share one projection and output row.
+    const bool joined = prefill && static_cast<const uint16_t*>(ctl.forget_weight) +
+                                           model::kHiddenSize * model::kLoopGateRank ==
+                                       ctl.gain_weight;
+    if (joined) {
+      g.Multiply(z, ctl.forget_weight, forget, t, 2 * model::kHiddenSize, model::kLoopGateRank,
+                 FLINT_BF16, FLINT_F32, true);
+    } else {
+      g.Multiply(z, ctl.forget_weight, forget, t, model::kHiddenSize, model::kLoopGateRank,
+                 FLINT_BF16, FLINT_F32, true);
+      g.Multiply(z, ctl.gain_weight, gain, t, model::kHiddenSize, model::kLoopGateRank, FLINT_BF16,
+                 FLINT_F32, true);
+    }
+    if (prefill) {
+      CheckCuda(flint_prefill_mix_norm(
+          {x, nullptr, forget, joined ? forget + model::kHiddenSize : gain, y,
+           t * model::kHiddenSize},
+          norm_weight, norm_out, t, prefill->block, prefill->hidden, prefill->weights,
+          joined ? 2 * model::kHiddenSize : model::kHiddenSize, g.stream()));
+      return;
+    }
     if (norm_weight && norm_out) {
       CheckCuda(flint_message_gate_mix_norm({x, msg, forget, gain, y, t * model::kHiddenSize},
                                             norm_weight, norm_out, t, model::kHiddenSize,
@@ -549,14 +602,24 @@ bool RunSparseMoeBlock(const Gemm& g, ScratchArenaView w, const LayerWeightsView
   constexpr size_t mma_row_bytes = model::kHiddenSize * (2 * sizeof(uint16_t) + sizeof(float));
   constexpr size_t simt_row_bytes = model::kHiddenSize * (2 * sizeof(float) + sizeof(uint16_t)) +
                                     model::kIntermediateSize * sizeof(uint16_t);
-  const size_t bytes_per_token =
-      model::kTopKExperts * ((use_grouped_mma ? mma_row_bytes : simt_row_bytes) + 6 * sizeof(int));
-  constexpr size_t overhead = 11 * 256;
-  size_t capacity = ws.rest.bytes > overhead ? (ws.rest.bytes - overhead) / bytes_per_token : 0;
+  auto capacity_for = [&](size_t row_bytes, size_t padding = 0) -> size_t {
+    const size_t overhead = 11 * 256 + padding;
+    const size_t per_token = model::kTopKExperts * (row_bytes + 6 * sizeof(int));
+    return ws.rest.bytes > overhead ? (ws.rest.bytes - overhead) / per_token : 0;
+  };
+  const auto narrow = capacity_for(use_grouped_mma ? mma_row_bytes : simt_row_bytes);
+  size_t capacity = narrow;
+  if (use_grouped_mma && t > 32) {
+    constexpr size_t padding = size_t(model::kNumExperts) * kMoePrefillFragmentRows *
+                               model::kHiddenSize * sizeof(uint16_t);
+    const auto wide = capacity_for(mma_row_bytes / 2, padding);
+    capacity = wide > 32 ? wide : std::min<size_t>(32, narrow);
+  }
   if (!capacity) throw std::length_error("insufficient grouped MoE scratch");
   if (t != 8 || !use_grouped_mma || capacity < 8) conv = nullptr;
   for (int row = 0; row < t;) {
     int count = std::min<size_t>(t - row, capacity);
+    if (use_grouped_mma && count <= 32) count = std::min<size_t>(count, narrow);
     size_t offset = size_t(row) * model::kHiddenSize;
     GroupedMoe(g.stream(), ws, experts, static_cast<const uint16_t*>(x) + offset,
                static_cast<uint16_t*>(y) + offset, ids + size_t(row) * model::kTopKExperts,

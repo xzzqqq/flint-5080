@@ -19,7 +19,7 @@ typedef struct {
 typedef struct {
   const int* ids;       /* [tokens * 8], token-major */
   int* grouped_expert;  /* expert ID per grouped row */
-  int* grouped_source;  /* StoreSlot selects slot index; otherwise token index */
+  int* grouped_source;  /* Padded fragment row in wide MMA, routing slot or token elsewhere */
   int* slot_to_grouped; /* inverse permutation of token-major slots */
   int *tile_expert, *tile_begin, *tile_end; /* half-open grouped row ranges */
   int* num_tiles;

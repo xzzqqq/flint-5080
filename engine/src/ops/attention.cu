@@ -132,6 +132,7 @@ __global__ void DequantNvfp4(const void* cache, const void* scales, B* out) {
 // The CTA stages eight keys of one KV head for all its query warps.
 constexpr int kMaxSplits = 32;
 constexpr int kKeyTile = 8, kQueryTile = 8;
+constexpr int kMaxExactPrefillTokens = 32;
 struct alignas(8) Channels {
   B x[4];
 };
@@ -798,18 +799,106 @@ __global__ __maxnreg__(112) void Nvfp4DecodeMma(Nvfp4AttentionParams p) {
   }
 }
 
+__device__ void MmaBf16(FragC& c, FragA a, FragB b) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+      : "+f"(c.x[0]), "+f"(c.x[1]), "+f"(c.x[2]), "+f"(c.x[3])
+      : "r"(a.x[0]), "r"(a.x[1]), "r"(a.x[2]), "r"(a.x[3]), "r"(b.x[0]), "r"(b.x[1]));
+}
+
+// Each quad owns four pairs of a 16-channel relative query. Reduce the squared
+// norm in the same 8, 4, 2, 1 channel order as the standalone clip.
+template <bool Full>
+__device__ FragA RelativeQuery(const void* rel, const void* scale, int row, int tokens, int base) {
+  FragA q{};
+  int pair = threadIdx.x % 4;
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    int qr = row + 8 * r, query = QueryIndex(qr);
+    if (qr >= tokens * 3) continue;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      int k = pair * 2 + j % 2 + j / 2 * 8;
+      v[j] = Get(rel, query * 16 + k) * Get(scale, (query % 24) * 16 + k);
+    }
+    float a = __fadd_rn(__fmul_rn(v[0], v[0]), __fmul_rn(v[2], v[2]));
+    float b = __fadd_rn(__fmul_rn(v[1], v[1]), __fmul_rn(v[3], v[3]));
+    unsigned mask = 0xfu << ((threadIdx.x % 32) - pair);
+#pragma unroll
+    for (int d = 2; d; d /= 2) {
+      a += __shfl_down_sync(mask, a, d, 4);
+      b += __shfl_down_sync(mask, b, d, 4);
+    }
+    float norm = sqrtf(__shfl_sync(mask, a + b, 0, 4));
+    float clip = fminf(1.f, 8.f * __frcp_rn(norm + 1e-6f));
+    float logscale = Full ? 1.f + 0.1f * logf(fmaxf(1.f, (base + qr / 3 + 1) / 8192.f)) : 1.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = Round(v[j] * clip) * logscale;
+    q.x[r] = __bfloat16_as_ushort(__float2bfloat16_rn(v[0])) |
+             (unsigned(__bfloat16_as_ushort(__float2bfloat16_rn(v[1]))) << 16);
+    q.x[2 + r] = __bfloat16_as_ushort(__float2bfloat16_rn(v[2])) |
+                 (unsigned(__bfloat16_as_ushort(__float2bfloat16_rn(v[3]))) << 16);
+  }
+  return q;
+}
+template <int Keys>
+__device__ B* WarpBias() {
+  __shared__ B tile[4][16][Keys + 8];
+  return &tile[threadIdx.x / 32][0][0];
+}
+
+// Sixteen consecutive GQA rows span at most six query positions. The extra
+// eight distances let each row select its own causal diagonal from the MMA.
+template <int Keys>
+__device__ void RelativeTile(FragA q, const void* weights, int max_dist, B* tile) {
+  int lane = threadIdx.x % 32, group = lane / 4, pair = lane % 4;
+#pragma unroll
+  for (int n = 0; n < Keys / 8 + 1; ++n) {
+    int dist = max_dist - n * 8 - group;
+    FragB b{};
+    if (unsigned(dist) < 1024) {
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        auto p = static_cast<const B*>(weights) + (pair * 2 + i * 8) * 1024 + dist;
+        b.x[i] = __bfloat16_as_ushort(p[0]) | (unsigned(__bfloat16_as_ushort(p[1024])) << 16);
+      }
+    }
+    FragC c{};
+    MmaBf16(c, q, b);
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+      *reinterpret_cast<__nv_bfloat162*>(tile + (group + 8 * r) * (Keys + 8) + n * 8 + pair * 2) =
+          __floats2bfloat162_rn(c.x[2 * r], c.x[2 * r + 1]);
+  }
+  __syncwarp();
+}
 // One warp owns sixteen GQA rows for the entire reduction. The CTA double-buffers packed
 // K/V. Each lane owns four FP32 output channels per eight-channel panel.
-__global__ __maxnreg__(144) void Nvfp4PrefillMma(Nvfp4AttentionParams p) {
+template <bool Project, bool HalfAccum>
+__global__ __maxnreg__(208) void Nvfp4PrefillMma(Nvfp4AttentionParams p,
+                                                 const void* table = nullptr,
+                                                 const void* rel_scale = nullptr) {
   __shared__ PackedTile tiles[2];
   int base = Position(p.position, p.d_pos, p.pos_offset);
   int splits = LiveSplits(p, base, gridDim.z), split = blockIdx.z;
   if (split >= splits) return;
-  int first = blockIdx.y * 64, lane = threadIdx.x % 32, group = lane / 4, pair = lane % 4;
+  int first = (gridDim.y - 1 - blockIdx.y) * 64, lane = threadIdx.x % 32, group = lane / 4,
+      pair = lane % 4;
   int row = first + (threadIdx.x / 32) * 16 + group;
   int end = base + min(p.tokens, (first + 63) / 3 + 1);
   __shared__ uint4 queries[8][128];
-  StageQueries(queries, p, row, pair, threadIdx.x);
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    FragA q = MakeQueryFragment(p, row, pair, k);
+    if constexpr (HalfAccum) {
+      // Scale Q by 1/8 before half accumulation. K retains its dequantized FP16 value.
+#pragma unroll
+      for (auto& x : q.x) asm("mul.rn.f16x2 %0,%0,%1;" : "+r"(x) : "r"(0x30003000u));
+    }
+    queries[k][threadIdx.x] = make_uint4(q.x[0], q.x[1], q.x[2], q.x[3]);
+  }
   int query[2];
   // Keep the persistent peak and denominator per query row in shared memory.
   // Only the four lanes of that row use them; reductions stay within their warp.
@@ -825,19 +914,28 @@ __global__ __maxnreg__(144) void Nvfp4PrefillMma(Nvfp4AttentionParams p) {
     if (!pair) denom[8 * r] = sink ? 1.f : 0.f;
   }
   __syncwarp();
+  constexpr int tile_keys = 64;
+  B* bias_tile = nullptr;
+  if constexpr (Project) bias_tile = WarpBias<tile_keys>();
+  FragA rq{};
+  if constexpr (Project) rq = RelativeQuery<true>(p.rel, rel_scale, row, p.tokens, base);
+  const int last_pos = base + (first + threadIdx.x / 32 * 16 + 15) / 3;
   FragC acc[16]{};
   int start = 64 * split, stride = 64 * splits, stage = 0;
   if (start < end) StageTile<128>(tiles[0], p, start, end);
-  auto attend = [&](auto near, int stop) {
+  enum class Bias { None, Interior, Boundary };
+  auto attend = [&]<Bias bias>(int stop) {
     for (; start < stop; start += stride, stage ^= 1) {
-      if (start + stride < end)
-        StageTile<128>(tiles[stage ^ 1], p, start + stride, end);
-      else
-        asm volatile("cp.async.commit_group;" ::: "memory");
-      asm volatile("cp.async.wait_group 1;" ::: "memory");
+      asm volatile("cp.async.wait_group 0;" ::: "memory");
       __syncthreads();
+      if (start + stride < end) StageTile<128>(tiles[stage ^ 1], p, start + stride, end);
       const auto& t = tiles[stage];
-      FragC scores[8]{};
+      unsigned dots[8][2]{};
+      FragC scores[8];
+      if constexpr (!HalfAccum) {
+#pragma unroll
+        for (auto& score : scores) score = {};
+      }
 #pragma unroll 1
       for (int k = 0; k < 8; ++k) {
         FragA q = QueryFragment(queries[k][threadIdx.x]);
@@ -845,9 +943,24 @@ __global__ __maxnreg__(144) void Nvfp4PrefillMma(Nvfp4AttentionParams p) {
         for (int n = 0; n < 8; ++n) {
           int key = n * 8 + group;
           FragB b = KeyFragment(t, key, k, pair);
-          Mma(scores[n], q, b);
+          if constexpr (HalfAccum)
+            MmaHalf(dots[n], q, b);
+          else
+            Mma(scores[n], q, b);
         }
       }
+      if constexpr (HalfAccum) {
+#pragma unroll
+        for (int n = 0; n < 8; ++n)
+#pragma unroll
+          for (int r = 0; r < 2; ++r) {
+            auto v = UnpackHalf(dots[n][r]);
+            scores[n].x[2 * r] = v.x;
+            scores[n].x[2 * r + 1] = v.y;
+          }
+      }
+      if constexpr (Project && bias != Bias::None)
+        RelativeTile<tile_keys>(rq, table, last_pos - start, bias_tile);
       FragA prob[4];
       float old[2];
 #pragma unroll
@@ -858,13 +971,22 @@ __global__ __maxnreg__(144) void Nvfp4PrefillMma(Nvfp4AttentionParams p) {
 #pragma unroll
           for (int j = 0; j < 2; ++j) {
             float& s = scores[n].x[2 * r + j];
-            s *= kDotScale;
-            if constexpr (decltype(near)::value) {
+            s *= HalfAccum ? 8.f * kDotScale : kDotScale;
+            if constexpr (bias == Bias::Interior) {
+              int dist = base + (row + 8 * r) / 3 - (start + n * 8 + pair * 2 + j);
+              s += (Project ? float(bias_tile[(lane / 4 + 8 * r) * (tile_keys + 8) + last_pos -
+                                              start - dist])
+                            : Get(p.rel, query[r] * 1024 + dist)) *
+                   kLog2e;
+            } else if constexpr (bias == Bias::Boundary) {
               int dist = base + (row + 8 * r) / 3 - (start + n * 8 + pair * 2 + j);
               if (dist < 0 || query[r] < 0)
                 s = -CUDART_INF_F;
               else if (dist < 1024)
-                s += Get(p.rel, query[r] * 1024 + dist) * kLog2e;
+                s += (Project ? float(bias_tile[(lane / 4 + 8 * r) * (tile_keys + 8) + last_pos -
+                                                start - dist])
+                              : Get(p.rel, query[r] * 1024 + dist)) *
+                     kLog2e;
             }
             next = fmaxf(next, s);
           }
@@ -889,11 +1011,15 @@ __global__ __maxnreg__(144) void Nvfp4PrefillMma(Nvfp4AttentionParams p) {
         if (!pair) denom[8 * r] = fmaf(denom[8 * r], old[r], sum);
       }
       AccumulatePV(acc, prob, t, 0, pair, group, old);
-      __syncthreads();
     }
   };
-  attend(std::false_type{}, base + first / 3 - 1023 - 63);
-  attend(std::true_type{}, end);
+  // Distant keys have no relative bias. Only edge tiles need per-score bounds checks.
+  attend.template operator()<Bias::None>(base + first / 3 - 1023 - 63);
+  attend.template operator()<Bias::Boundary>(
+      min(end, base + min(p.tokens - 1, (first + 63) / 3) - 1023));
+  if (first + 63 < p.tokens * 3)
+    attend.template operator()<Bias::Interior>(base + first / 3 - 63 + 1);
+  attend.template operator()<Bias::Boundary>(end);
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     if (query[r] < 0) continue;
@@ -902,14 +1028,6 @@ __global__ __maxnreg__(144) void Nvfp4PrefillMma(Nvfp4AttentionParams p) {
       StorePair(p, splits, query[r], n * 8 + pair * 2, peak[8 * r], denom[8 * r],
                 make_float2(acc[n].x[2 * r], acc[n].x[2 * r + 1]));
   }
-}
-
-__device__ void MmaBf16(FragC& c, FragA a, FragB b) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-      : "+f"(c.x[0]), "+f"(c.x[1]), "+f"(c.x[2]), "+f"(c.x[3])
-      : "r"(a.x[0]), "r"(a.x[1]), "r"(a.x[2]), "r"(a.x[3]), "r"(b.x[0]), "r"(b.x[1]));
 }
 
 template <int Keys>
@@ -1098,9 +1216,61 @@ __device__ unsigned Bf16Pair(float a, float b) {
          (unsigned(__bfloat16_as_ushort(__float2bfloat16_rn(b))) << 16);
 }
 
-__global__ void SwaPrefillMma(AttentionParams p) {
-  __shared__ SwaTile<32> tiles[2];
-  int lane = threadIdx.x % 32, pair = lane % 4, first = blockIdx.y * 64;
+__device__ unsigned SwaHalfPair(unsigned packed) {
+  __nv_bfloat162_raw bits{uint16_t(packed), uint16_t(packed >> 16)};
+  float2 x = __bfloat1622float2(__nv_bfloat162(bits));
+  return HalfPair(x.x, x.y);
+}
+
+// XOR the vector column with the low row bits for conflict-free warp matrix loads.
+template <int Keys>
+struct alignas(16) PrefillKvTile {
+  uint4 keys[Keys][16], values[Keys][16];
+  __device__ static int Column(int r, int v) { return v ^ (r % 8); }
+};
+
+template <int Keys>
+__device__ void LoadPrefillTile(PrefillKvTile<Keys>& tile, AttentionParams p, int start, int base,
+                                int end) {
+  auto copy = [&](int i, int slot, bool fresh, bool valid) {
+    int r = i / 16, col = i % 16, dst = tile.Column(r, col);
+    size_t ix = (size_t(slot) * 8 + blockIdx.x) * 16 + col;
+    auto k = static_cast<const uint4*>(fresh ? p.k_new : p.cache_k);
+    auto v = static_cast<const uint4*>(fresh ? p.v_new : p.cache_v);
+    CopyAsync(&tile.keys[r][dst], k + ix, valid ? 16 : 0);
+    CopyAsync(&tile.values[r][dst], v + ix, valid ? 16 : 0);
+  };
+  bool fresh = start >= base;
+  int slot = fresh ? start - base : start % p.capacity;
+  if (start + Keys <= end && (fresh || (start + Keys <= base && slot + Keys <= p.capacity))) {
+#pragma unroll
+    for (int i = threadIdx.x; i < Keys * 16; i += 128) copy(i, slot + i / 16, fresh, true);
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    return;
+  }
+
+#pragma unroll
+  for (int i = threadIdx.x; i < Keys * 16; i += 128) {
+    int key = min(start + i / 16, end - 1);
+    bool from_chunk = key >= base;
+    copy(i, from_chunk ? key - base : key % p.capacity, from_chunk, start + i / 16 < end);
+  }
+  asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+__device__ float PrefillExp2(float x) {
+  float y;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+
+template <bool Project, bool HalfAccum>
+__global__ void SwaPrefillMma(AttentionParams p, const void* table = nullptr,
+                              const void* rel_scale = nullptr) {
+  constexpr int Keys = 32;
+  __shared__ PrefillKvTile<Keys> tiles[2];
+  // The latest query tiles have the most causal work at the start of a prompt.
+  int lane = threadIdx.x % 32, pair = lane % 4, first = (gridDim.y - 1 - blockIdx.y) * 64;
   int row = first + threadIdx.x / 32 * 16 + lane / 4;
   int base = Position(p.position, p.d_pos, p.pos_offset);
   int begin = max(0, base + first / 3 + 1 - p.capacity);
@@ -1113,7 +1283,10 @@ __global__ void SwaPrefillMma(AttentionParams p) {
     int qr = row + 8 * r;
     query[r] = qr < p.tokens * 3 ? QueryIndex(qr) : -1;
     pos[r] = base + qr / 3;
-    peak[r] = query[r] >= 0 ? Get(p.sink, query[r]) : 0.f;
+    if constexpr (HalfAccum)
+      peak[r] = query[r] >= 0 ? Get(p.sink, query[r]) * kLog2e : 0.f;
+    else
+      peak[r] = query[r] >= 0 ? Get(p.sink, query[r]) : 0.f;
     if (query[r] >= 0) {
       auto* input = static_cast<const unsigned*>(p.q) + query[r] * 64 + pair;
 #pragma unroll
@@ -1123,23 +1296,28 @@ __global__ void SwaPrefillMma(AttentionParams p) {
       }
     }
   }
+  constexpr int tile_keys = 32;
+  B* bias_tile = nullptr;
+  if constexpr (Project) bias_tile = WarpBias<tile_keys>();
+  FragA rq{};
+  if constexpr (Project) rq = RelativeQuery<false>(p.rel, rel_scale, row, p.tokens, base);
+  const int last_pos = base + (first + threadIdx.x / 32 * 16 + 15) / 3;
   FragC acc[16]{};
-  StageSwaTile(tiles[0], p, begin, base, end);
-  for (int start = begin, stage = 0; start < end; start += 32, stage ^= 1) {
-    if (start + 32 < end)
-      StageSwaTile(tiles[stage ^ 1], p, start + 32, base, end);
-    else
-      asm volatile("cp.async.commit_group;" ::: "memory");
-    asm volatile("cp.async.wait_group 1;" ::: "memory");
+  LoadPrefillTile(tiles[0], p, begin, base, end);
+  for (int start = begin, stage = 0; start < end; start += Keys, stage ^= 1) {
+    // Finish the previous reads before recycling the other buffer for the next tile.
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
+    if (start + Keys < end) LoadPrefillTile(tiles[stage ^ 1], p, start + Keys, base, end);
     const auto& tile = tiles[stage];
-    FragC scores[4]{};
+    FragC scores[Keys / 8]{};
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
 #pragma unroll
-      for (int n = 0; n < 4; ++n) {
+      for (int n = 0; n < Keys / 8; ++n) {
         FragB key;
-        auto* ptr = &tile.k[n * 8 + lane % 8][k * 16 + (lane / 8 % 2) * 8];
+        int key_row = n * 8 + lane % 8;
+        auto* ptr = &tile.keys[key_row][tile.Column(key_row, k * 2 + lane / 8 % 2)];
         asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
                      : "=r"(key.x[0]), "=r"(key.x[1])
                      : "r"(uint32_t(__cvta_generic_to_shared(ptr)))
@@ -1147,69 +1325,117 @@ __global__ void SwaPrefillMma(AttentionParams p) {
         MmaBf16(scores[n], q[k], key);
       }
     }
-    // A second BF16 term retains the low bits of the FP32 softmax weight for PV.
-    FragA prob[2], residual[2];
+    if constexpr (Project) RelativeTile<tile_keys>(rq, table, last_pos - start, bias_tile);
+    FragA prob[Keys / 16], residual[Keys / 16];
     float old[2];
+    // Wide scores use base-two units; exact scores keep the BF16 rounding points
+    // and natural-exponential softmax of the reference.
+    auto exponential = [](float x) {
+      if constexpr (HalfAccum)
+        return PrefillExp2(x);
+      else
+        return expf(x);
+    };
+    auto softmax = [&]<bool Interior>() {
 #pragma unroll
-    for (int r = 0; r < 2; ++r) {
-      float next = peak[r];
+      for (int r = 0; r < 2; ++r) {
+        float next = peak[r];
 #pragma unroll
-      for (int n = 0; n < 4; ++n) {
+        for (int n = 0; n < Keys / 8; ++n) {
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-          int dist = pos[r] - (start + n * 8 + pair * 2 + j);
-          auto& score = scores[n].x[r * 2 + j];
-          if (query[r] < 0 || dist < 0 || dist >= p.capacity)
-            score = -CUDART_INF_F;
-          else
-            score = Round(Round(Round(score) * 0.08838834764831845f) +
-                          (dist < 1024 ? Get(p.rel, query[r] * 1024 + dist) : 0.f));
-          next = fmaxf(next, score);
+          for (int j = 0; j < 2; ++j) {
+            int dist = pos[r] - (start + n * 8 + pair * 2 + j);
+            auto& score = scores[n].x[r * 2 + j];
+            if (!Interior && (query[r] < 0 || dist < 0 || dist >= p.capacity))
+              score = -CUDART_INF_F;
+            else if constexpr (HalfAccum)
+              score = score * (0.08838834764831845f * kLog2e) +
+                      ((Interior || dist < 1024)
+                           ? (Project ? float(bias_tile[(lane / 4 + 8 * r) * (tile_keys + 8) +
+                                                        last_pos - start - dist])
+                                      : Get(p.rel, query[r] * 1024 + dist))
+                           : 0.f) *
+                          kLog2e;
+            else {
+              float bias = (Interior || dist < 1024) ? Get(p.rel, query[r] * 1024 + dist) : 0.f;
+              score = Round(Round(Round(score) * 0.08838834764831845f) + bias);
+            }
+            next = fmaxf(next, score);
+          }
         }
-      }
-      next = fmaxf(next, __shfl_xor_sync(~0u, next, 1));
-      next = fmaxf(next, __shfl_xor_sync(~0u, next, 2));
-      float safe = next == -CUDART_INF_F ? 0.f : next;
-      old[r] = expf(peak[r] - safe);
-      peak[r] = next;
-      float sum = 0.f;
+        next = fmaxf(next, __shfl_xor_sync(~0u, next, 1));
+        next = fmaxf(next, __shfl_xor_sync(~0u, next, 2));
+        float safe = next == -CUDART_INF_F ? 0.f : next;
+        old[r] = exponential(peak[r] - safe);
+        peak[r] = next;
+        float sum = 0.f;
 #pragma unroll
-      for (int n = 0; n < 4; ++n) {
-        float a = expf(scores[n].x[r * 2] - safe), b = expf(scores[n].x[r * 2 + 1] - safe);
-        sum += a + b;
-        prob[n / 2].x[(n % 2) * 2 + r] = Bf16Pair(a, b);
-        residual[n / 2].x[(n % 2) * 2 + r] = Bf16Pair(a - Round(a), b - Round(b));
+        for (int n = 0; n < Keys / 8; ++n) {
+          float a = exponential(scores[n].x[r * 2] - safe),
+                b = exponential(scores[n].x[r * 2 + 1] - safe);
+          sum += a + b;
+          int index = (n % 2) * 2 + r;
+          if constexpr (HalfAccum) {
+            prob[n / 2].x[index] = HalfPair(0.25f * a, 0.25f * b);
+          } else {
+            prob[n / 2].x[index] = Bf16Pair(a, b);
+            residual[n / 2].x[index] = Bf16Pair(a - Round(a), b - Round(b));
+          }
+        }
+        sum += __shfl_xor_sync(~0u, sum, 1);
+        sum += __shfl_xor_sync(~0u, sum, 2);
+        denom[r] = fmaf(denom[r], old[r], sum);
       }
-      sum += __shfl_xor_sync(~0u, sum, 1);
-      sum += __shfl_xor_sync(~0u, sum, 2);
-      denom[r] = fmaf(denom[r], old[r], sum);
-    }
+    };
+    if (first + 63 < p.tokens * 3 && start >= base + (first + 63) / 3 + 1 - min(1024, p.capacity) &&
+        start + Keys - 1 <= base + first / 3)
+      softmax.template operator()<true>();
+    else
+      softmax.template operator()<false>();
 #pragma unroll
     for (int c = 0; c < 16; ++c) {
-      FragC panel{};
+      std::conditional_t<HalfAccum, unsigned[2], FragC> panel{};
 #pragma unroll
-      for (int k = 0; k < 2; ++k) {
+      for (int k = 0; k < Keys / 16; ++k) {
         FragB value;
-        auto* ptr = &tile.v[k * 16 + lane % 16][c * 8];
+        int value_row = k * 16 + lane % 16;
+        auto* ptr = &tile.values[value_row][tile.Column(value_row, c)];
         asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
                      : "=r"(value.x[0]), "=r"(value.x[1])
                      : "r"(uint32_t(__cvta_generic_to_shared(ptr)))
                      : "memory");
-        MmaBf16(panel, residual[k], value);
-        MmaBf16(panel, prob[k], value);
+        if constexpr (HalfAccum) {
+          value = {{SwaHalfPair(value.x[0]), SwaHalfPair(value.x[1])}};
+          MmaHalf(panel, prob[k], value);
+        } else {
+          MmaBf16(panel, residual[k], value);
+          MmaBf16(panel, prob[k], value);
+        }
       }
 #pragma unroll
-      for (int j = 0; j < 4; ++j) acc[c].x[j] = fmaf(acc[c].x[j], old[j / 2], panel.x[j]);
+      for (int r = 0; r < 2; ++r) {
+        float2 x;
+        if constexpr (HalfAccum)
+          x = UnpackHalf(panel[r]);
+        else
+          x = make_float2(panel.x[2 * r], panel.x[2 * r + 1]);
+        acc[c].x[r * 2] = fmaf(acc[c].x[r * 2], old[r], x.x);
+        acc[c].x[r * 2 + 1] = fmaf(acc[c].x[r * 2 + 1], old[r], x.y);
+      }
     }
-    __syncthreads();
   }
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     if (query[r] < 0) continue;
+    const float output_scale = 4.f / denom[r];
     auto* out = static_cast<unsigned*>(p.y) + query[r] * 64 + pair;
 #pragma unroll
-    for (int c = 0; c < 16; ++c)
-      out[4 * c] = Bf16Pair(acc[c].x[2 * r] / denom[r], acc[c].x[2 * r + 1] / denom[r]);
+    for (int c = 0; c < 16; ++c) {
+      if constexpr (HalfAccum)
+        out[4 * c] = Bf16Pair(acc[c].x[2 * r] * output_scale, acc[c].x[2 * r + 1] * output_scale);
+      else
+        out[4 * c] = Bf16Pair(acc[c].x[2 * r] / denom[r], acc[c].x[2 * r + 1] / denom[r]);
+    }
   }
 }
 
@@ -1223,7 +1449,11 @@ int LaunchFlash(Params p, int first, int splits, void* stream) {
   auto s = static_cast<cudaStream_t>(stream);
   if constexpr (mode == Mode::Target) {
     if (UseSwaPrefillMma(p.tokens, p.sliding, p.match_batched_reductions)) {
-      SwaPrefillMma<<<dim3(8, (3 * p.tokens + 63) / 64), 128, 0, s>>>(p);
+      dim3 grid(8, (3 * p.tokens + 63) / 64);
+      if (p.tokens > kMaxExactPrefillTokens)
+        SwaPrefillMma<false, true><<<grid, 128, 0, s>>>(p);
+      else
+        SwaPrefillMma<false, false><<<grid, 128, 0, s>>>(p);
       return cudaGetLastError();
     }
   }
@@ -1324,7 +1554,8 @@ int flint_attention_nvfp4_splits(int tokens, int capacity) {
                           : std::max(kPrefillSplits, std::min(8, (11 + qtiles - 1) / qtiles));
   return std::min(tiles, PrefillLimit(capacity - tokens, limit));
 }
-static int ForwardNvfp4(Nvfp4AttentionParams p, DenseAttentionInput dst, void* s) {
+static int ForwardNvfp4(Nvfp4AttentionParams p, DenseAttentionInput dst, void* s,
+                        const void* table = nullptr, const void* rel_scale = nullptr) {
   if (!p.q || !p.cache_k || !p.cache_v || !p.scale_k || !p.scale_v || !p.rel || !p.sink || !p.y ||
       p.tokens < 1 || p.capacity < 1 || p.position < 0 || p.position > p.capacity - p.tokens)
     return cudaErrorInvalidValue;
@@ -1332,8 +1563,13 @@ static int ForwardNvfp4(Nvfp4AttentionParams p, DenseAttentionInput dst, void* s
   int splits = flint_attention_nvfp4_splits(p.tokens, bound);
   if (splits > 1 && !p.scores) return cudaErrorInvalidValue;
   auto stream = static_cast<cudaStream_t>(s);
-  if (p.tokens > 8)
-    Nvfp4PrefillMma<<<dim3(8, (3 * p.tokens + 63) / 64, splits), 128, 0, stream>>>(p);
+  if (table)
+    Nvfp4PrefillMma<true, true>
+        <<<dim3(8, (3 * p.tokens + 63) / 64, splits), 128, 0, stream>>>(p, table, rel_scale);
+  else if (p.tokens > kMaxExactPrefillTokens)
+    Nvfp4PrefillMma<false, true><<<dim3(8, (3 * p.tokens + 63) / 64, splits), 128, 0, stream>>>(p);
+  else if (p.tokens > 8)
+    Nvfp4PrefillMma<false, false><<<dim3(8, (3 * p.tokens + 63) / 64, splits), 128, 0, stream>>>(p);
   else if (p.tokens == 1 && !p.match_batched_reductions)
     Nvfp4DecodeT1<<<dim3(8, 1, splits), 256, 0, stream>>>(p);
   else
@@ -1354,4 +1590,20 @@ int flint_attention_verify_nvfp4_prepared(Nvfp4AttentionParams p, DenseAttention
   if (p.tokens != 8 || !p.scores || !dst.fragments || !dst.suh || !dst.gate)
     return cudaErrorInvalidValue;
   return ForwardNvfp4(p, dst, stream);
+}
+
+int flint_prefill_relative(AttentionParams p, const void* table, const void* rel_scale,
+                           void* stream) {
+  if (p.tokens <= kMaxExactPrefillTokens || !p.sliding || !p.rel || !table || !rel_scale ||
+      !p.k_new || !p.v_new)
+    return cudaErrorInvalidValue;
+  SwaPrefillMma<true, true>
+      <<<dim3(8, (3 * p.tokens + 63) / 64), 128, 0, static_cast<cudaStream_t>(stream)>>>(p, table,
+                                                                                         rel_scale);
+  return cudaGetLastError();
+}
+int flint_nvfp4_prefill_relative(Nvfp4AttentionParams p, const void* table, const void* rel_scale,
+                                 void* stream) {
+  if (p.tokens <= kMaxExactPrefillTokens || !table || !rel_scale) return cudaErrorInvalidValue;
+  return ForwardNvfp4(p, {}, stream, table, rel_scale);
 }

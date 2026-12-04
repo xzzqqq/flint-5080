@@ -2,40 +2,40 @@
 
 A from-scratch `sm_120a` inference engine for **Inkling 2 Mini** on a single **RTX 5080 16 GB**, built for decode-first, low-concurrency 128K+ coding agents and personal chat via **per-model infrastructure**, **whole-graph hot-reload**, and an **agent-native engineering loop**.
 
-On a 48-case SWE-bench coding-agent suite (3.4K–77.9K context), Flint-5080 sustains **436 tok/s median** (**482 tok/s** pooled, peaking at **648 tok/s**) decode—the fastest open-source single-RTX 5080 decode for Inkling 2 Mini as of Dec 2026—while sustaining **5,354 tok/s** cold prefill.
+On the 48-case SWE-bench coding-agent suite (3.4K–77.9K context, 24.9K median), Flint-5080 sustains **430 tok/s median** decode (up to **645 tok/s**, **11.46 ms/round**, **423 tok/s** pooled across 48/48 `tool_calls`) and **9.4K tok/s median** cold prefill (**8,839 tok/s** pooled, up to **11.2K tok/s** at `2K`, `150.0 s` for 1.33M tokens) on a single RTX 5080 16 GB ([prefill SOL](docs/findings/2026-12-05-prefill-sol-optimization.md) · [decode SOL](docs/findings/2026-12-04-track-a-decode-sol-optimization.md)).
 
 ---
 
 ## Model Setup & Tradeoffs
 
 - **Constraint**: Keep Inkling 2 Mini, its speculative drafter, and 128K+ KV cache completely inside 16 GiB VRAM with zero CPU RAM offload.
-- **Choice**: `3.3 bpw` EXL3 target (`Maxrio/Inkling-2-Mini-exl3`, segmented MMA repack) + DFlash 2 drafter (`incoai/Inkling-2-Mini-DFlash2`), block-128 FP8 for the drafter and shared unembed, and NVFP4 Full KV with BF16 SWA/drafter KV—leaving **268,032 tokens** of context capacity in 16 GiB VRAM ([model & VRAM budget](docs/model.md)).
-- **Tradeoffs**: Decode latency is the primary optimization target (weight layout and `3.3 bpw` EXL3 prioritize decode DRAM bandwidth over native FP4 prefill peak, and prefill optimizations enforce zero decode regression); `3.3 bpw` EXL3 introduces a small distance from the ~20 GB official checkpoint (`0.0121` teacher-forced KL; block-128 FP8 drafter/unembed adds `5.1e-5` agent KL, and prefill-only `T > 32` 1-pass FP16 MMA adds `0.0011` agent KL with `99.63%` top-1 agreement while `T <= 32` decode stays bit-exact); scope is Linux single-RTX 5080, low concurrency (C1 first, C2 when feasible), text-only.
+- **Choice**: `3.3 bpw` EXL3 target (`Maxrio/Inkling-2-Mini-exl3`, segmented MMA repack) + DFlash 2 drafter (`incoai/Inkling-2-Mini-DFlash2`), block-128 FP8 for the drafter and shared unembed, and NVFP4 Full KV with BF16 SWA/drafter KV—leaving **265,536 tokens** of context capacity with the default 2,048-token prefill chunk in 16 GiB VRAM ([model & VRAM budget](docs/model.md)).
+- **Tradeoffs**: Decode latency is the primary optimization target (weight layout and `3.3 bpw` EXL3 prioritize decode DRAM bandwidth over native FP4 prefill peak, and prefill optimizations enforce zero decode regression); `3.3 bpw` EXL3 introduces a small distance from the ~20 GB official checkpoint (`0.0121` teacher-forced KL; block-128 FP8 drafter/unembed adds `5.1e-5` agent KL, and wide `T > 32` prefill adds `0.0017` agent continuation KL with `99.82%` top-1 agreement over the previous prefill baseline while `T <= 32` decode and short prefill remain bit-exact); scope is Linux single-RTX 5080, low concurrency (C1 first, C2 when feasible), text-only.
 
 ---
 
 ## Benchmarks
 
-Single **RTX 5080 16 GB** (`sm_120a`, 960 GB/s), C1 greedy, zero CPU offload ([protocol](docs/benchmark.md) · [decode SOL](docs/findings/2026-12-04-track-a-decode-sol-optimization.md) · [comparison](docs/findings/2026-12-04-external-agent48-comparison.md) · [prefill](docs/findings/2026-12-04-prefill-optimization.md) · [agent48](docs/findings/2026-12-03-agent48-full-benchmark.md)).
+Single **RTX 5080 16 GB** (`sm_120a`, 960 GB/s), C1 greedy, zero CPU offload ([protocol](docs/benchmark.md) · [prefill SOL](docs/findings/2026-12-05-prefill-sol-optimization.md) · [decode SOL](docs/findings/2026-12-04-track-a-decode-sol-optimization.md) · [comparison](docs/findings/2026-12-04-external-agent48-comparison.md) · [agent48](docs/findings/2026-12-03-agent48-full-benchmark.md)).
 
 ### Same-GPU Comparison (`agent48`, client-side)
 
 | Engine | Weights / KV / Spec | Max Context | Prefill (tok/s) | Decode (tok/s) | Q4 Decode (38K–78K) | Wall Time |
 |---|---|---:|---:|---:|---:|---:|
-| **Flint-5080** | EXL3 3.3bpw + FP8 (12.6 GB) · NVFP4 KV · **DFlash 2** | **268K** | **5,297** | **502.3** | **469.4** | **288 s** |
-| **Strata** (`v0.2.25`) | SQ-10 (11.0 GB) · FP8 KV · **DFlash 2** | 92K | 3,333 *(1.59×)* | 245.7 *(2.04×)* | 207.0 *(2.27×)* | 485 s *(1.68×)* |
-| **`llama.cpp`** (`dd6b0fad`) | `UD-Q3_K_XL` (13.6 GB) · Q8_0 KV · AR | 92K | 2,123 *(2.50×)* | 102.9 *(4.88×)* | 97.3 *(4.82×)* | 836 s *(2.90×)* |
+| **Flint-5080** | EXL3 3.3bpw + FP8 (12.6 GB) · NVFP4 KV · **DFlash 2** | **266K** | **8,675** | **448.6** | **455.6** | **183 s** |
+| **Strata** (`v0.2.25`) | SQ-10 (11.0 GB) · FP8 KV · **DFlash 2** | 92K | 3,333 *(2.60×)* | 245.7 *(1.83×)* | 207.0 *(2.20×)* | 485 s *(2.65×)* |
+| **`llama.cpp`** (`dd6b0fad`) | `UD-Q3_K_XL` (13.6 GB) · Q8_0 KV · AR | 92K | 2,123 *(4.09×)* | 102.9 *(4.36×)* | 97.3 *(4.68×)* | 836 s *(4.57×)* |
 
-### Flint-5080 Breakdown (server telemetry)
+### Server Telemetry Breakdown (`agent48` + `short`)
 
 | Workload | Context | Decode tok/s | ms/round | tok/round | Prefill tok/s |
 |---|---:|---:|---:|---:|---:|
-| **`agent48` (48 SWE-bench cases)** | **3.4K–77.9K** (mean 27.6K) | **436.0** median / **481.8** pooled\* (peak **647.9**) | **11.48** med / **11.62** pooled | **4.94** med / **5.60** pooled | **5,354** pooled / **5,580** median |
-| `agent48` Q4 (longest quartile) | 37.7K–77.9K | **441.5** pooled (peak **578.2** @ 77.9K) | 11.90 | 5.26 | **5,089** pooled |
-| `short` (`chat` / `debug` / `review`) | 63–1,091 | **294.5–503.5** | 10.46–10.87 | 3.15–5.25 | **2,019–5,569** |
+| **`agent48` (48 SWE-bench cases)** | **3.4K–77.9K** (mean 27.6K) | **430.0** median / **423.0** pooled\* (peak **644.6**) | **11.48** med / **11.46** pooled | **4.86** med / **4.85** pooled | **8,839** pooled / **9,353** median |
+| `agent48` Q4 (longest quartile) | 37.7K–77.9K | **427.8** pooled (peak **579.2** @ 77.9K) | **11.77** | 5.04 | **8,231** pooled |
+| `short` (`chat` / `debug` / `review`) | 63–1,091 | **368.9–547.1** | **10.47–10.72** | 3.94–5.73 | **2,161–9,922** |
 | AR `--no-spec` (`short_math`, Forge) | 27 | **144.5** | 6.92 ms/tok | 1.00 | — |
 
-*\*47/48 finish with `tool_calls` (**443.5 tok/s** pooled); 1 hits `max_tokens = 8192`. Context scaling: **`11.18 + 0.013 ms / 1K`**; isolated `T=1024` prefill: **6,482 tok/s** in Forge.*
+*\*All 48/48 cases finish cleanly with `tool_calls` (the earlier Track A pooled rate of 481.8 tok/s included one 8,192-token length-capped trajectory; round TPOT improved from 11.62 → **11.46 ms/round**). Isolated Forge prefill: **11,240 tok/s** (`T=1024`) / **11,209 tok/s** (`T=2048`).*
 
 ---
 
