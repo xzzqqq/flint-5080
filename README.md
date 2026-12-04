@@ -16,7 +16,17 @@ On a 48-case SWE-bench coding-agent suite (3.4K–77.9K context), Flint-5080 sus
 
 ## Benchmarks
 
-Single **RTX 5080 16 GB** (`sm_120a`, 960 GB/s, CUDA 13.0), C1 greedy, NVFP4 Full KV, DFlash 2 width 8, block-128 FP8 drafter and shared unembed (`prefill_chunk_size = 1024`, `max_context = 268,032`). See [Benchmark Protocol](docs/benchmark.md), the [prefill optimization report](docs/findings/2026-12-04-prefill-optimization.md), and the [48-case baseline report](docs/findings/2026-12-03-agent48-full-benchmark.md).
+Single **RTX 5080 16 GB** (`sm_120a`, 960 GB/s), C1 greedy, zero CPU offload ([protocol](docs/benchmark.md) · [comparison](docs/findings/2026-12-04-external-agent48-comparison.md) · [prefill](docs/findings/2026-12-04-prefill-optimization.md) · [agent48](docs/findings/2026-12-03-agent48-full-benchmark.md)).
+
+### Same-GPU Comparison (`agent48`, client-side)
+
+| Engine | Weights / KV / Spec | Max Context | Prefill (tok/s) | Decode (tok/s) | Q4 Decode (38K–78K) | Wall Time |
+|---|---|---:|---:|---:|---:|---:|
+| **Flint-5080** | EXL3 3.3bpw + FP8 (12.6 GB) · NVFP4 KV · **DFlash 2** | **268K** | **5,315** | **478.7** | **446.8** | **289 s** |
+| **Strata** (`v0.2.25`) | SQ-10 (11.0 GB) · FP8 KV · **DFlash 2** | 92K | 3,333 *(1.59×)* | 245.7 *(1.95×)* | 207.0 *(2.16×)* | 485 s *(1.68×)* |
+| **`llama.cpp`** (`dd6b0fad`) | `UD-Q3_K_XL` (13.6 GB) · Q8_0 KV · AR | 92K | 2,123 *(2.50×)* | 102.9 *(4.65×)* | 97.3 *(4.59×)* | 836 s *(2.89×)* |
+
+### Flint-5080 Breakdown (server telemetry)
 
 | Workload | Context | Decode tok/s | ms/round | tok/round | Prefill tok/s |
 |---|---:|---:|---:|---:|---:|
@@ -25,9 +35,7 @@ Single **RTX 5080 16 GB** (`sm_120a`, 960 GB/s, CUDA 13.0), C1 greedy, NVFP4 Ful
 | `short` (`chat` / `debug` / `review`) | 63–1,091 | **278.6–483.7** | 10.91–11.44 | 3.15–5.25 | **2,019–5,591** |
 | AR `--no-spec` (`short_math`, Forge) | 27 | **144.5** | 6.92 ms/tok | 1.00 | — |
 
-*\*47/48 cases finish cleanly with `tool_calls` (**422.4 tok/s** pooled across those 47); 1 case hits `max_tokens = 8192` under greedy decoding.*
-
-Context scaling is nearly flat at **`11.71 + 0.015 ms / 1K tokens`** (**550.8 tok/s** decode and **4,749 tok/s** prefill at 77.9K context); isolated `T=1024` prefill reaches **6,594 tok/s** in Forge.
+*\*47/48 finish with `tool_calls` (**422.4 tok/s** pooled); 1 hits `max_tokens = 8192`. Context scaling: **`11.71 + 0.015 ms / 1K`**; isolated `T=1024` prefill: **6,594 tok/s** in Forge.*
 
 ---
 
