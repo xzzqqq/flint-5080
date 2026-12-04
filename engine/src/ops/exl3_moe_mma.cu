@@ -1,9 +1,11 @@
+#include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 #include "exl3_fragment.cuh"
 #include "exl3_moe_ops.h"
 #include "moe_group.cuh"
+#include "sconv_math.cuh"
 
 namespace {
 using B = __nv_bfloat16;
@@ -355,9 +357,9 @@ __global__ void ActivatePrepare(MoeMmaParams p, const ExpertProjection* down, co
   for (int j = 0; j < 4; ++j)
     StoreCompensated(rotated, row, k, panel * kHadamardWidth + j * 32 + lane, g[j]);
 }
-__global__ void FinishAccum(MoeMmaParams p, const int* ids, const int* map, const float* weights) {
-  const size_t token = blockIdx.x / kHiddenPanels;
-  int panel = blockIdx.x % kHiddenPanels, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+__device__ B AccumulatePanel(MoeMmaParams p, const int* ids, const int* map, const float* weights,
+                             int token, int panel) {
+  int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const size_t slot = token * 8 + warp;
   int e = ids[slot], row = map[slot];
   float v[4];
@@ -373,9 +375,46 @@ __global__ void FinishAccum(MoeMmaParams p, const int* ids, const int* map, cons
     float sum = 0;
 #pragma unroll
     for (int i = 0; i < 8; ++i) sum = __fadd_rn(sum, values[i][threadIdx.x]);
-    static_cast<B*>(p.output)[token * p.n + panel * kHadamardWidth + threadIdx.x] =
-        __float2bfloat16_rn(sum);
+    return __float2bfloat16_rn(sum);
   }
+  return __float2bfloat16_rn(0.f);
+}
+__global__ void FinishAccum(MoeMmaParams p, const int* ids, const int* map, const float* weights) {
+  int token = blockIdx.x / kHiddenPanels, panel = blockIdx.x % kHiddenPanels;
+  B result = AccumulatePanel(p, ids, map, weights, token, panel);
+  if (threadIdx.x < kHadamardWidth)
+    static_cast<B*>(p.output)[token * p.n + panel * kHadamardWidth + threadIdx.x] = result;
+}
+__global__ void __cluster_dims__(8, 1, 1) FinishConv(MoeMmaParams p, const int* ids, const int* map,
+                                                     const float* weights, MoeConvParams conv) {
+  auto cluster = cooperative_groups::this_cluster();
+  int token = cluster.block_rank(), panel = blockIdx.x / 8, lane = threadIdx.x;
+  int channel = panel * kHadamardWidth + lane;
+  __shared__ B sample[kHadamardWidth];
+  B result = AccumulatePanel(p, ids, map, weights, token, panel);
+  if (lane < kHadamardWidth) sample[lane] = result;
+  cluster.sync();
+  if (lane < kHadamardWidth) {
+    // One CTA per token. All eight rounded samples remain live across the cluster.
+    float history[3], w[4];
+#pragma unroll
+    for (int tap = 0; tap < 3; ++tap) {
+      int row = token - 3 + tap;
+      history[tap] = row < 0 ? conv.state[(3 + row) * p.n + channel]
+                             : float(cluster.map_shared_rank(sample, row)[lane]);
+    }
+#pragma unroll
+    for (int tap = 0; tap < 4; ++tap)
+      w[tap] = float(static_cast<const B*>(conv.weight)[channel * 4 + tap]);
+    if (token < 3) conv.trace[token * p.n + channel] = conv.state[token * p.n + channel];
+    float x = float(result);
+    conv.trace[(3 + token) * p.n + channel] = x;
+    float y = float(flint::sconv::Convolve({history[0], history[1], history[2]}, x, w, false));
+    int i = token * p.n + channel;
+    static_cast<B*>(conv.hidden)[i] = __float2bfloat16_rn(conv.partial[i] + y);
+  }
+  // Complete every remote read before any CTA releases its shared memory.
+  cluster.sync();
 }
 
 // Four adjacent elements per lane keep WHT input, scale and output vectorized.
@@ -422,14 +461,14 @@ __device__ void FinishPrefillPanel(MoeMmaParams p, int row, int col, const Quad<
     v[j] = __bfloat162float(__float2bfloat16_rn(v[j] * __half2float(svh.v[j])));
 }
 
-template <int K>
-__global__ void PreparePrefill(MoeMmaParams p, MoeGroupParams group, const ExpertProjection* down,
-                               __half* rotated) {
+template <int K, bool Compensated = false>
+__global__ void PrepareFragments(MoeMmaParams p, MoeGroupParams group, const ExpertProjection* down,
+                                 __half* rotated) {
   constexpr int panels = K / kHadamardWidth;
   int block = blockIdx.x;
   if constexpr (K == kHiddenWidth) {
     if (block == 0) {
-      flint::BuildMoeGroups<true>(group);
+      flint::BuildMoeGroups<true, Compensated>(group);
       return;
     }
     --block;
@@ -462,18 +501,31 @@ __global__ void PreparePrefill(MoeMmaParams p, MoeGroupParams group, const Exper
   PanelWht(v);
 #pragma unroll
   for (int j = 0; j < 4; j += 2) {
-    int pair = (col + j) % 16 / 2;
-    // Place the two K half2s for each lane next to each other.
-    auto* dst = reinterpret_cast<__half2*>(rotated);
-    dst[size_t(row) * (K / 2) + col / 16 * 8 + pair % 4 * 2 + pair / 4] =
-        flint::exl3::PackPrefillHalf(v[j], v[j + 1]);
+    if constexpr (Compensated) {
+      __half2 hi = __floats2half2_rn(v[j], v[j + 1]);
+      float2 rounded = __half22float2(hi);
+      __half2 lo = __floats2half2_rn((v[j] - rounded.x) * kResidualScale,
+                                     (v[j + 1] - rounded.y) * kResidualScale);
+      *reinterpret_cast<__half2*>(rotated + FragmentOffset(row, K, col + j, 0)) = hi;
+      *reinterpret_cast<__half2*>(rotated + FragmentOffset(row, K, col + j, 1)) = lo;
+    } else {
+      int pair = (col + j) % 16 / 2;
+      // Place the two K half2s for each lane next to each other.
+      auto* dst = reinterpret_cast<__half2*>(rotated);
+      dst[size_t(row) * (K / 2) + col / 16 * 8 + pair % 4 * 2 + pair / 4] =
+          flint::exl3::PackPrefillHalf(v[j], v[j + 1]);
+    }
   }
 }
 }  // namespace
 int flint_moe_mma_layout(MoeMmaParams p, const ExpertProjection* down, const float* weights,
-                         void* rotated, MoeGroupParams group, void* stream) {
+                         void* rotated, MoeGroupParams group, void* stream,
+                         const MoeConvParams* conv) {
   if (p.k != kHiddenWidth || p.n != kHiddenWidth || group.tokens < 1 ||
       (group.tile_rows != 4 && group.tile_rows != kMoeMmaPrefillRows))
+    return cudaErrorInvalidValue;
+  if (conv && (group.tokens != 8 || !conv->trace || !conv->weight || !conv->state ||
+               !conv->partial || !conv->hidden))
     return cudaErrorInvalidValue;
   const int rows = group.tokens * 8;
   auto s = static_cast<cudaStream_t>(stream);
@@ -482,7 +534,10 @@ int flint_moe_mma_layout(MoeMmaParams p, const ExpertProjection* down, const flo
   };
   auto* fragments = static_cast<__half*>(rotated);
   if (group.tile_rows == kMoeMmaPrefillRows)
-    PreparePrefill<kHiddenWidth>
+    PrepareFragments<kHiddenWidth>
+        <<<1 + blocks(kHiddenPanels), kBlockThreads, 0, s>>>(p, group, down, fragments);
+  else if (group.tokens == 8)
+    PrepareFragments<kHiddenWidth, true>
         <<<1 + blocks(kHiddenPanels), kBlockThreads, 0, s>>>(p, group, down, fragments);
   else
     PrepareMoeInput<<<1 + blocks(kHiddenPanels), kBlockThreads, 0, s>>>(p, fragments, rows, group);
@@ -491,7 +546,10 @@ int flint_moe_mma_layout(MoeMmaParams p, const ExpertProjection* down, const flo
   LaunchProjection<kHiddenWidth>(p, group, s);
   if (auto error = cudaGetLastError(); error != cudaSuccess) return error;
   if (group.tile_rows == kMoeMmaPrefillRows)
-    PreparePrefill<kIntermediateWidth>
+    PrepareFragments<kIntermediateWidth>
+        <<<blocks(kIntermediatePanels), kBlockThreads, 0, s>>>(p, group, down, fragments);
+  else if (group.tokens == 8)
+    PrepareFragments<kIntermediateWidth, true>
         <<<blocks(kIntermediatePanels), kBlockThreads, 0, s>>>(p, group, down, fragments);
   else
     ActivatePrepare<<<blocks(kIntermediatePanels), kBlockThreads, 0, s>>>(
@@ -501,6 +559,11 @@ int flint_moe_mma_layout(MoeMmaParams p, const ExpertProjection* down, const flo
   p.table = down;
   LaunchProjection<kIntermediateWidth>(p, group, s);
   if (auto error = cudaGetLastError(); error != cudaSuccess) return error;
+  if (conv) {
+    FinishConv<<<8 * kHiddenPanels, 256, 0, s>>>(p, group.ids, group.slot_to_grouped, weights,
+                                                 *conv);
+    return cudaGetLastError();
+  }
   FinishAccum<<<size_t(group.tokens) * kHiddenPanels, 256, 0, s>>>(p, group.ids,
                                                                    group.slot_to_grouped, weights);
   return cudaGetLastError();

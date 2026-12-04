@@ -328,6 +328,15 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
                          d_pos,
                          recording ? kv_trace + 2 * v * model::kKvDim * (3 + t) : nullptr,
                          &dual};
+    FusedSublayerSconvParams output_conv{};
+    if (fast && recording && t == 8 && l.q_proj.trellis_segmented) {
+      output_conv.conv = {tmp, l.attn_sconv, nullptr,    VisitSublayerConvState(kv, v),  tmp, t,
+                          h,   FLINT_BF16,   FLINT_BF16, sub_trace + 2 * v * h * (3 + t)};
+      output_conv.hidden = hidden;
+      output_conv.partial = partial;
+      output_conv.saved_block = visit.is_block_boundary ? block(count++) : nullptr;
+      batch.output_conv = &output_conv;
+    }
     (visit.is_full_attention ? RunFullAttention : RunSlidingAttention)(g, ws.rest, l, kv, batch);
     auto conv = [&](const void* weight, float* state, int sublayer) {
       ConvParams params{
@@ -342,7 +351,7 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
       } else
         CheckCuda(flint_static_sconv(params, stream));
     };
-    conv(l.attn_sconv, VisitSublayerConvState(kv, v), 0);
+    if (!batch.output_conv) conv(l.attn_sconv, VisitSublayerConvState(kv, v), 0);
     if (!fast) {
       CheckCuda(flint_cast({tmp, partial, n, FLINT_BF16, FLINT_F32}, stream));
       if (visit.is_block_boundary)
@@ -367,12 +376,16 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
       }
     }
     const auto* experts = w.expert_table + visit.physical_layer * 2 * model::kNumExperts;
-    RunSparseMoeBlock(g, ws.rest, l, normalized, tmp, t,
-                      reinterpret_cast<const ExpertProjection*>(experts), nullptr, nullptr, nullptr,
-                      recording && moe_capture && s.seq_len == moe_capture_width
-                          ? moe_capture + size_t(v) * t * model::kTopKExperts
-                          : nullptr);
-    conv(l.mlp_sconv, VisitSublayerConvState(kv, v, 1), 1);
+    MoeConvParams mlp_conv{l.mlp_sconv, VisitSublayerConvState(kv, v, 1), partial,
+                           recording ? sub_trace + (2 * v + 1) * h * (3 + t) : nullptr, hidden};
+    bool convolved = RunSparseMoeBlock(g, ws.rest, l, normalized, tmp, t,
+                                       reinterpret_cast<const ExpertProjection*>(experts), nullptr,
+                                       nullptr, nullptr,
+                                       recording && moe_capture && s.seq_len == moe_capture_width
+                                           ? moe_capture + size_t(v) * t * model::kTopKExperts
+                                           : nullptr,
+                                       recording && t == 8 ? &mlp_conv : nullptr);
+    if (!convolved) conv(l.mlp_sconv, VisitSublayerConvState(kv, v, 1), 1);
     if (!fast) CheckCuda(flint_add_residual(partial, tmp, hidden, n, FLINT_BF16, stream));
     if (visit.is_prologue_end) {
       copy(block(4), hidden, plane);

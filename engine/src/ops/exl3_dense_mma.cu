@@ -1,7 +1,9 @@
 #include <cuda_bf16.h>
 
+#include "dense_prepare.cuh"
 #include "exl3_dense_ops.h"
 #include "exl3_fragment.cuh"
+#include "sconv_math.cuh"
 
 namespace {
 using B = __nv_bfloat16;
@@ -24,37 +26,9 @@ struct Shape {
   }
 };
 
-// Four adjacent elements per lane keep WHT input, scale and output vectorized.
-__device__ void PanelWht(float (&v)[4]) {
-  // Round normalization before the first butterfly, as in canonical WHT.
-#pragma unroll
-  for (float& x : v) x = __fmul_rn(x, 0.0883883461356163f);
-#pragma unroll
-  for (int stride = 1; stride <= 2; stride *= 2) {
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      if (j & stride) continue;
-      float a = v[j], b = v[j + stride];
-      v[j] = a + b;
-      v[j + stride] = a - b;
-    }
-  }
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-#pragma unroll
-    for (int d = 1; d < 32; d *= 2) {
-      float peer = __shfl_xor_sync(0xffffffff, v[j], d);
-      v[j] = threadIdx.x & d ? peer - v[j] : v[j] + peer;
-    }
-  }
-}
-
-struct alignas(8) BfQuad {
-  B v[4];
-};
-struct alignas(8) HalfQuad {
-  __half v[4];
-};
+using flint::dense::BfQuad;
+using flint::dense::HalfQuad;
+using flint::dense::PanelWht;
 
 constexpr int kPrefetchChunk = 32 * 1024;
 __device__ void Prefetch(const short* weights, int bytes, int task, int tasks) {
@@ -83,9 +57,7 @@ __global__ void DensePrepare(DenseMmaParams p) {
     if (p.gate) {
       auto gate = static_cast<const BfQuad*>(p.gate)[index];
 #pragma unroll
-      for (int j = 0; j < 4; ++j)
-        x.v[j] = __float2bfloat16_rn(__bfloat162float(x.v[j]) *
-                                     (1.f / (1.f + expf(-__bfloat162float(gate.v[j])))));
+      for (int j = 0; j < 4; ++j) x.v[j] = flint::dense::Gate(x.v[j], gate.v[j]);
     }
   }
   float v[4];
@@ -101,12 +73,8 @@ __global__ void DensePrepare(DenseMmaParams p) {
       *reinterpret_cast<__half2*>(fragments + fragment_row * K + offset) =
           flint::exl3::PackPrefillHalf(v[j], v[j + 1]);
     } else {
-      __half2 hi = __floats2half2_rn(v[j], v[j + 1]);
-      float2 rounded = __half22float2(hi);
-      __half2 lo = __floats2half2_rn((v[j] - rounded.x) * 4096.f, (v[j + 1] - rounded.y) * 4096.f);
       auto* dst = fragments + flint::exl3::FragmentOffset(fragment_row, K, first + j, 0);
-      *reinterpret_cast<__half2*>(dst) = hi;
-      *reinterpret_cast<__half2*>(dst + K) = lo;
+      flint::dense::StoreCompensated(dst, K, v[j], v[j + 1]);
     }
   }
 }
@@ -289,17 +257,15 @@ __global__ void DenseMmaPrefill(DenseMmaParams p) {
 }
 
 template <int K, int Splits>
-__global__ void DenseFinish(DenseMmaParams p) {
+__device__ BfQuad FinishPanel(DenseMmaParams p, int row, int panel) {
   using S = Shape<K>;
-  int task = blockIdx.x * kWarps + threadIdx.x / 32;
-  int row = task / (S::columns / 128);
-  if (row >= p.rows) return;
+  int task = row * (S::columns / 128) + panel;
   if constexpr (K == 2304) {
     // Attention runs between this writeback and the gated output projection.
     if (p.rows <= 32 && threadIdx.x % 32 == 0 && p.output_trellis)
       Prefetch(p.output_trellis, 3072 * 2304 * 3 / 4, task, p.rows * (S::columns / 128));
   }
-  int first = task % (S::columns / 128) * 128 + threadIdx.x % 32 * 4;
+  int first = panel * 128 + threadIdx.x % 32 * 4;
   int m = S::Matrix(first), col = first - S::Offset(m);
   const auto& mat = p.matrix[m];
   auto scale = static_cast<const HalfQuad*>(mat.svh)[col / 4];
@@ -317,22 +283,127 @@ __global__ void DenseFinish(DenseMmaParams p) {
   BfQuad result;
 #pragma unroll
   for (int j = 0; j < 4; ++j) result.v[j] = __float2bfloat16_rn(v[j] * __half2float(scale.v[j]));
-  static_cast<BfQuad*>(mat.output)[(size_t(row) * S::Width(m) + col) / 4] = result;
+  return result;
 }
 
+template <int K, int Splits>
+__global__ void DenseFinish(DenseMmaParams p) {
+  using S = Shape<K>;
+  int task = blockIdx.x * kWarps + threadIdx.x / 32;
+  int row = task / (S::columns / 128), panel = task % (S::columns / 128);
+  if (row >= p.rows) return;
+  int first = panel * 128 + threadIdx.x % 32 * 4;
+  int m = S::Matrix(first), col = first - S::Offset(m);
+  static_cast<BfQuad*>(p.matrix[m].output)[(size_t(row) * S::Width(m) + col) / 4] =
+      FinishPanel<K, Splits>(p, row, panel);
+}
+
+__global__ void DenseFinishConv(DenseMmaParams p, FusedSublayerSconvParams conv) {
+  constexpr int width = Shape<3072>::columns;
+  int row = threadIdx.x / 32, lane = threadIdx.x % 32, panel = blockIdx.x;
+  int col = panel * 128 + lane * 4;
+  __shared__ BfQuad samples[8][32];
+  auto raw = FinishPanel<3072, 12>(p, row, panel);
+  samples[row][lane] = raw;
+  __syncthreads();
+  int i = row * width + col;
+  auto previous = [&](int t, int j) {
+    return t < 0 ? conv.conv.state[(3 + t) * width + col + j] : float(samples[t][lane].v[j]);
+  };
+  BfQuad hidden = static_cast<const BfQuad*>(conv.hidden)[i / 4];
+  if (conv.saved_block) static_cast<BfQuad*>(conv.saved_block)[i / 4] = hidden;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    float w[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+      w[k] = float(static_cast<const B*>(conv.conv.weight)[4 * (col + j) + k]);
+    float x = float(raw.v[j]);
+    float y = float(flint::sconv::Convolve(
+        {previous(row - 3, j), previous(row - 2, j), previous(row - 1, j)}, x, w, false));
+    conv.partial[i + j] = conv.saved_block ? y : y + float(hidden.v[j]);
+    conv.conv.trace[(3 + row) * width + col + j] = x;
+    if (row < 3) conv.conv.trace[i + j] = conv.conv.state[i + j];
+  }
+}
+
+// Each warp finishes one token. K and V share the eight time rows inside the CTA.
+__global__ void DenseFinishQkv(DenseMmaParams p, FusedQkvPrepParams prep) {
+  int panel = blockIdx.x, t = threadIdx.x / 32, lane = threadIdx.x % 32;
+  int first = panel * 128 + lane * 4, m = Shape<2304>::Matrix(first);
+  int col = first - Shape<2304>::Offset(m);
+  BfQuad a = FinishPanel<2304, 3>(p, t, panel);
+  if (m == 3) {
+    static_cast<BfQuad*>(p.matrix[m].output)[(t * 3072 + col) / 4] = a;
+    return;
+  }
+  float x[4];
+  if (m == 0) {
+    auto w = static_cast<const BfQuad*>(prep.q_scale)[col / 4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) x[j] = float(a.v[j]) * float(w.v[j]);
+    float clip = flint::sconv::ClipScale(flint::sconv::SumSquares(x));
+    float scale = 1.f;
+    if (prep.full) {
+      int pos = prep.d_pos ? *prep.d_pos + prep.pos_offset : prep.position;
+      scale += 0.1f * logf(fmaxf(1.f, (pos + t + 1) / 8192.f));
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      a.v[j] = __float2bfloat16_rn(float(__float2bfloat16_rn(x[j] * clip)) * scale);
+    static_cast<BfQuad*>(prep.q)[(t * 3072 + col) / 4] = a;
+    return;
+  }
+  int kv = m - 1;
+  const auto& conv = prep.kv[kv];
+  __shared__ BfQuad history[8][32];
+  history[t][lane] = a;
+  __syncthreads();
+  auto sample = [&](int row, int j) {
+    return row < 0 ? conv.state[(3 + row) * 1024 + col + j] : float(history[row][lane].v[j]);
+  };
+  float delta[4]{};
+  if (prep.full) {
+#pragma unroll
+    for (int tap = 0; tap < 4; ++tap) delta[tap] = flint::sconv::Delta(prep, kv, t, col / 128, tap);
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    float w[4];
+#pragma unroll
+    for (int tap = 0; tap < 4; ++tap) {
+      auto weights = static_cast<const B*>(conv.weight);
+      w[tap] = prep.full ? float(weights[tap * 1024 + col + j]) + delta[tap]
+                         : float(weights[4 * (col + j) + tap]);
+    }
+    float raw = float(a.v[j]);
+    if (t < 3) conv.trace[t * 1024 + col + j] = conv.state[t * 1024 + col + j];
+    conv.trace[(3 + t) * 1024 + col + j] = raw;
+    x[j] = float(flint::sconv::Convolve({sample(t - 3, j), sample(t - 2, j), sample(t - 1, j)}, raw,
+                                        w, prep.full));
+  }
+  float ss = flint::sconv::SumSquares(x);
+  float scale = kv ? rsqrtf(__fadd_rn(ss * (1.f / 128.f), 1e-6f)) : flint::sconv::ClipScale(ss);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) a.v[j] = __float2bfloat16_rn(x[j] * scale);
+  static_cast<BfQuad*>(conv.y)[(t * 1024 + col) / 4] = a;
+}
 template <int K>
-int Project(DenseMmaParams p, cudaStream_t s) {
+int Project(DenseMmaParams p, cudaStream_t s, const FusedSublayerSconvParams* conv = nullptr,
+            const FusedQkvPrepParams* prep = nullptr, bool prepared = false) {
   using S = Shape<K>;
   if (p.rows <= 0) return cudaErrorInvalidValue;
   constexpr int threads = kWarps * 32;
   int splits = flint_dense_mma_splits(p.rows, K);
   auto blocks = [&](int width) { return (p.rows * (width / 128) + kWarps - 1) / kWarps; };
   dim3 prepare(blocks(K), S::count);
-  if (p.rows > 32)
-    DensePrepare<K, true><<<prepare, threads, 0, s>>>(p);
-  else
-    DensePrepare<K><<<prepare, threads, 0, s>>>(p);
-  if (auto err = cudaGetLastError(); err != cudaSuccess) return err;
+  if (!prepared) {
+    if (p.rows > 32)
+      DensePrepare<K, true><<<prepare, threads, 0, s>>>(p);
+    else
+      DensePrepare<K><<<prepare, threads, 0, s>>>(p);
+    if (auto err = cudaGetLastError(); err != cudaSuccess) return err;
+  }
   dim3 grid(S::columns / (16 * kWarps), splits, (p.rows + 15) / 16);
   if (p.rows > 32) {
     dim3 prefill = K == 2304 ? dim3(grid.z, grid.x) : dim3(grid.x, grid.z);
@@ -344,6 +415,18 @@ int Project(DenseMmaParams p, cudaStream_t s) {
   else
     DenseMma<K, 4><<<grid, threads, 0, s>>>(p);
   if (auto err = cudaGetLastError(); err != cudaSuccess) return err;
+  if constexpr (K == 2304) {
+    if (prep) {
+      DenseFinishQkv<<<64, 256, 0, s>>>(p, *prep);
+      return cudaGetLastError();
+    }
+  }
+  if constexpr (K == 3072) {
+    if (conv) {
+      DenseFinishConv<<<S::columns / 128, 256, 0, s>>>(p, *conv);
+      return cudaGetLastError();
+    }
+  }
   if (splits == 1)
     DenseFinish<K, 1><<<blocks(S::columns), threads, 0, s>>>(p);
   else
@@ -352,9 +435,13 @@ int Project(DenseMmaParams p, cudaStream_t s) {
 }
 }  // namespace
 
-int flint_dense_qkvg(DenseMmaParams p, void* stream) {
-  return Project<2304>(p, static_cast<cudaStream_t>(stream));
+int flint_dense_qkvg(DenseMmaParams p, void* stream, const FusedQkvPrepParams* prep) {
+  if (prep && (p.rows != 8 || !prep->kv[0].trace || !prep->kv[1].trace))
+    return cudaErrorInvalidValue;
+  return Project<2304>(p, static_cast<cudaStream_t>(stream), nullptr, prep);
 }
-int flint_dense_output(DenseMmaParams p, void* stream) {
-  return Project<3072>(p, static_cast<cudaStream_t>(stream));
+int flint_dense_output(DenseMmaParams p, void* stream, const FusedSublayerSconvParams* conv,
+                       bool prepared) {
+  if ((prepared || conv) && p.rows != 8) return cudaErrorInvalidValue;
+  return Project<3072>(p, static_cast<cudaStream_t>(stream), conv, nullptr, prepared);
 }

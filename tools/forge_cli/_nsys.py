@@ -55,7 +55,7 @@ def _moe_windows(kernels):
             raise ValueError("Unrecognized MoE router projection in Nsight timeline")
         for j in range(i + 1, len(kernels)):
             following = kernels[j][0]
-            if "::FinishAccum(" in following or "::Accum(" in following:
+            if any(tag in following for tag in ("::FinishConv(", "::FinishAccum(", "::Accum(")):
                 windows.append((kernels[first][1], kernels[j][2]))
                 previous_end = j
                 break

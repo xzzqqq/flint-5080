@@ -1,6 +1,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include "sconv_math.cuh"
 #include "sconv_ops.h"
 
 namespace {
@@ -71,6 +72,8 @@ int flint_dynamic_sconv(ConvParams p, void* s) {
 }
 
 namespace {
+using flint::sconv::Convolve;
+using flint::sconv::History;
 using B = __nv_bfloat16;
 struct alignas(8) B4 {
   B x[4];
@@ -78,16 +81,6 @@ struct alignas(8) B4 {
 constexpr int kTimeTile = 8;
 constexpr int kSublayerTimeTile = 4;
 
-// A row reads its three preceding samples from persistent state and/or the immutable input.
-template <typename V>
-struct History {
-  V a, b, d;
-  __device__ void Advance(V x) {
-    a = b;
-    b = d;
-    d = x;
-  }
-};
 __device__ float Expand(B x) { return float(x); }
 __device__ float4 Expand(B4 x) {
   return make_float4(float(x.x[0]), float(x.x[1]), float(x.x[2]), float(x.x[3]));
@@ -122,32 +115,9 @@ __device__ void FinishHistory(const Input* x, V* state, int stride, int c, int t
   state[stride + c] = h.b;
   state[2 * stride + c] = h.d;
 }
-__device__ B Convolve(History<float> h, float x, const float (&w)[4], bool dynamic) {
-  float window[] = {h.a, h.b, h.d, x};
-  float sum = 0;
-#pragma unroll
-  for (int j = 0; j < 4; ++j) sum = __fadd_rn(sum, __fmul_rn(w[j], window[dynamic ? 3 - j : j]));
-  return __float2bfloat16_rn((sum + x) * (dynamic ? 1.f / 3.f : 1.f / 2.2360679775f));
-}
-__device__ float SumSquares(const float (&x)[4]) {
-  float sum = 0;
-#pragma unroll
-  for (float v : x) sum = __fadd_rn(sum, __fmul_rn(v, v));
-  for (int d = 16; d; d /= 2) sum += __shfl_down_sync(0xffffffff, sum, d);
-  return __shfl_sync(0xffffffff, sum, 0);
-}
-__device__ float ClipScale(float ss) {
-  return fminf(1.f, 22.627416997969522f * __frcp_rn(sqrtf(ss) + 1e-6f));
-}
-__device__ float Delta(const FusedQkvPrepParams& p, int kv, int t, int head, int j) {
-  int idx = (t * 8 + head) * 4 + j;
-  if (!p.delta_parts) return float(static_cast<const B*>(p.kv[kv].delta)[idx]);
-  float sum = 0;
-  int stride = p.kv[kv].tokens * 32;
-  for (int split = 0; split < p.delta_splits; ++split)
-    sum += p.delta_parts[(kv * p.delta_splits + split) * stride + idx];
-  return float(__float2bfloat16_rn(sum));
-}
+using flint::sconv::ClipScale;
+using flint::sconv::Delta;
+using flint::sconv::SumSquares;
 __global__ void FusedQkvPrep(FusedQkvPrepParams p) {
   int tokens = p.kv[0].tokens, tiles = (tokens + kTimeTile - 1) / kTimeTile;
   int lane = threadIdx.x % 32;

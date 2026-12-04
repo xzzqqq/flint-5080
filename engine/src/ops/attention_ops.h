@@ -6,6 +6,10 @@ extern "C" {
 #endif
 
 typedef struct {
+  const void *gate, *suh;
+  void* fragments;
+} DenseAttentionInput;
+typedef struct {
   const void *x, *scale;
   void* y;
   int tokens, position, log_scale;
@@ -50,6 +54,8 @@ int flint_kv_cache_dequant_nvfp4(const void* cache, const void* scale, void* out
                                  void* cuda_stream);
 /* Use capacity for a device-supplied position, or position+tokens for fixed prefill. */
 int flint_attention_nvfp4_splits(int tokens, int capacity);
+int flint_attention_verify_nvfp4_prepared(Nvfp4AttentionParams p, DenseAttentionInput dst,
+                                          void* stream);
 int flint_attention_forward_nvfp4(Nvfp4AttentionParams p, void* cuda_stream);
 
 /* Split scratch: splits * tokens * 24 * FLINT_ATTENTION_PARTIAL floats.
@@ -82,6 +88,8 @@ int flint_attention_splits(int capacity);
 int flint_target_attention_splits(int capacity, int tokens, int sliding,
                                   int match_batched_reductions);
 int flint_bidirectional_attention(AttentionParams p, int first, int splits, void* cuda_stream);
+int flint_swa_verify_partials(AttentionParams p, int splits, void* stream);
+int flint_swa_verify_combine(AttentionParams p, int splits, DenseAttentionInput dst, void* stream);
 int flint_attention_forward(AttentionParams p, void* cuda_stream);
 int flint_gated_mul_sigmoid(GateMulParams p, void* cuda_stream);
 

@@ -875,8 +875,29 @@ Object Replay::MeasureSpeculative(const Json& q, const std::string& cmd, const M
       round(module);
       return Read(logits_, size_t(m.verify_len) * vocab_);
     };
+    auto committed_sublayer_state = [&] {
+      auto sizes = ComputeKvArenaSizes(model_config_, true, config_.full_kv_format);
+      return Read(kv_->view().sublayer_conv_state, sizes.sublayer_conv / sizeof(float));
+    };
     auto reference = read_logits(*a);
+    auto reference_state = committed_sublayer_state();
     reply["logits_error"] = ComputeDiff(reference, read_logits(*b));
+    reply["committed_sublayer_state_error"] =
+        ComputeDiff(reference_state, committed_sublayer_state());
+  }
+  if (b && !fixed) {
+    // A frozen proposal bypasses both drafters. Compare their entire candidate
+    // lists and sampled proposal distributions after the merged timing range.
+    auto draft_result = [&](ForwardModule& module) {
+      for (auto& [ptr, bytes] : prefix.mutable_state) Upload(stream_, ptr, bytes);
+      return module.Draft({prefix.generated.back(), int(prefix.position), 1.f, 0, 1});
+    };
+    auto reference = draft_result(*a);
+    auto candidate = draft_result(*b);
+    reply["draft_candidate_ids_match"] =
+        std::ranges::equal(reference.candidate_ids, candidate.candidate_ids);
+    reply["sampled_draft_ids_match"] = std::ranges::equal(reference.draft_ids, candidate.draft_ids);
+    reply["draft_probability_error"] = ComputeDiff(reference.q_probs, candidate.q_probs);
   }
   if (route_buffer) {
     // Replay the same proposal on the same DSO after cudaProfilerStop.
@@ -889,11 +910,12 @@ Object Replay::MeasureSpeculative(const Json& q, const std::string& cmd, const M
       throw std::runtime_error("MoE route capture changed verify output");
     auto ids = Read(routes, route_count);
     const size_t stride = m.verify_len * model::kTopKExperts;
+    std::vector<unsigned> multiplicities(m.verify_len + 1);
     uint64_t even = 0, odd = 0;
     uint64_t bytes = plan_.size() * uint64_t(model::kNumExperts) * width_ * sizeof(uint16_t);
     for (size_t visit = 0; visit < plan_.size(); ++visit) {
       const auto& layer = weights_->view().layers[plan_[visit].physical_layer];
-      std::array<bool, model::kNumExperts> seen{};
+      std::array<unsigned, model::kNumExperts> hits{};
       auto visit_ids = std::span(ids).subspan(visit * stride, stride);
       for (size_t slot = 0; slot < visit_ids.size(); ++slot) {
         int id = visit_ids[slot];
@@ -903,8 +925,7 @@ Object Replay::MeasureSpeculative(const Json& q, const std::string& cmd, const M
             visit_ids.subspan(slot - slot % model::kTopKExperts, slot % model::kTopKExperts);
         if (std::find(earlier.begin(), earlier.end(), id) != earlier.end())
           throw std::runtime_error("duplicate expert in a token's top-k route");
-        if (seen[id]) continue;
-        seen[id] = true;
+        if (++hits[id] > 1) continue;
         if (id % 2)
           ++odd;
         else
@@ -912,12 +933,13 @@ Object Replay::MeasureSpeculative(const Json& q, const std::string& cmd, const M
         bytes +=
             model::MatrixBytes(layer.gate_up_proj[id]) + model::MatrixBytes(layer.down_proj[id]);
       }
+      for (auto count : hits) ++multiplicities[count];
     }
-    reply["moe_census"] = Object{{"visits", plan_.size()},
-                                 {"unique_even", even},
-                                 {"unique_odd", odd},
-                                 {"logical_bytes", bytes},
-                                 {"peak_bandwidth_gbs", kRtx5080PeakBandwidthGbs}};
+    Array histogram(multiplicities.begin(), multiplicities.end());
+    reply["moe_census"] =
+        Object{{"visits", plan_.size()}, {"experts_by_hit_count", std::move(histogram)},
+               {"unique_even", even},    {"unique_odd", odd},
+               {"logical_bytes", bytes}, {"peak_bandwidth_gbs", kRtx5080PeakBandwidthGbs}};
   }
   const auto& emitted = last_a.emitted;
   reply["spec_accepted"] = emitted.size() - 1;
@@ -948,11 +970,36 @@ Object Replay::MeasureSpeculative(const Json& q, const std::string& cmd, const M
     }
   }
   if (cmd == "dump") {
-    auto dump =
-        WriteDump(q.at("out").as<std::string>(),
-                  {{"verify_input_ids", "I32", {m.verify_len}, std::as_bytes(std::span(block))},
-                   {"target_ids", "I32", {m.verify_len}, std::as_bytes(std::span(last_a.verified))},
-                   {"emitted_ids", "I32", {emitted.size()}, std::as_bytes(std::span(emitted))}});
+    std::vector<DumpTensor> tensors{
+        {"verify_input_ids", "I32", {m.verify_len}, std::as_bytes(std::span(block))},
+        {"target_ids", "I32", {m.verify_len}, std::as_bytes(std::span(last_a.verified))},
+        {"emitted_ids", "I32", {emitted.size()}, std::as_bytes(std::span(emitted))}};
+    std::vector<std::vector<std::byte>> storage;
+    if (q.get("with_state", false)) {
+      const auto& kv = kv_->view();
+      const auto* arena = static_cast<const std::byte*>(kv.arena_base);
+      for (const auto& visit : plan_) {
+        // Include rejected slots and both sides of a wrapping SWA write.
+        const unsigned capacity = visit.is_full_attention ? kv.max_full_seq_len : kv.swa_window;
+        unsigned first = prefix.position % capacity, remaining = m.verify_len;
+        do {
+          unsigned count = std::min(remaining, capacity - first);
+          for (auto range : VisitSnapshotRanges(kv, visit, count, first)) {
+            const bool conv =
+                range.kind == KvSliceKind::kKvConv || range.kind == KvSliceKind::kSublayerConv;
+            if (remaining != m.verify_len && conv) continue;
+            storage.push_back(Read(arena + range.offset, range.bytes));
+            tensors.push_back({"state_offset_" + std::to_string(range.offset),
+                               "U8",
+                               {range.bytes},
+                               storage.back()});
+          }
+          remaining -= count;
+          first = 0;
+        } while (remaining);
+      }
+    }
+    auto dump = WriteDump(q.at("out").as<std::string>(), tensors);
     reply.merge(dump);
   }
   return reply;

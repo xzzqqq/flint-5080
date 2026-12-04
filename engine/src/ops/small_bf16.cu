@@ -1,5 +1,7 @@
 #include <cuda_bf16.h>
 
+#include <type_traits>
+
 #include "row_reduction.cuh"
 #include "small_bf16_ops.h"
 
@@ -48,6 +50,17 @@ struct alignas(16) Panel {
     }
     __syncwarp();
   }
+  __device__ void Stage(const B* weight, int stride, int lane, int rows) {
+#pragma unroll
+    for (int r = lane / 4; r < 16; r += 8) {
+      int valid = r < rows ? 16 : 0;
+      auto src = weight + (r < rows ? r : 0) * stride + 8 * (lane % 4);
+      auto dst = uint32_t(__cvta_generic_to_shared(&row[r][8 * (lane % 4)]));
+      asm volatile("cp.async.cg.shared.global [%0],[%1],16,%2;" ::"r"(dst), "l"(src), "r"(valid)
+                   : "memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+  }
   __device__ Fragment Get(int lane, int step) const {
     const int r = lane % 16, k = step + 8 * (lane / 16);
     const auto address = static_cast<unsigned>(__cvta_generic_to_shared(row[r] + k));
@@ -87,8 +100,8 @@ struct GateRows {
 
 // Four warps cover disjoint K slices. The output layout is shared by all
 // three projections: [split, token, channel]. The last sink tile has eight rows.
-template <int K, int Splits, class Rows>
-__device__ void Project(Rows rows, const void* weights, float* parts, int tokens, int width,
+template <int K, int Splits, bool Pipeline = false, class Rows, class Out>
+__device__ void Project(Rows rows, const void* weights, Out* parts, int tokens, int width,
                         int out) {
   // The BF16-output GEMV accumulates every 32nd channel before the warp tree.
   if (tokens == 1) {
@@ -102,19 +115,34 @@ __device__ void Project(Rows rows, const void* weights, float* parts, int tokens
   }
   constexpr int panels_per_split = (K / 32 + Splits - 1) / Splits;
   static_assert(K % 32 == 0);
-  __shared__ Panel panels[4];
+  __shared__ Panel panels[Pipeline ? 8 : 4];
   __shared__ float partials[4][16][16];
   int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   int count = min(16, width - out);
   Acc lo{}, hi{};
   int first = blockIdx.y * panels_per_split;
   int count_k = min(panels_per_split, K / 32 - first);
-  for (int panel = warp * count_k / 4; panel < (warp + 1) * count_k / 4; ++panel) {
+  int begin = warp * count_k / 4, end = (warp + 1) * count_k / 4;
+  auto tile_ptr = [&](int panel) {
+    return static_cast<const B*>(weights) + out * K + (first + panel) * 32;
+  };
+  if constexpr (Pipeline) {
+    if (begin < end) panels[warp].Stage(tile_ptr(begin), K, lane, count);
+  }
+  for (int panel = begin, stage = 0; panel < end; ++panel, stage ^= 1) {
+    auto& current = panels[warp + (Pipeline ? stage * 4 : 0)];
     int k = (first + panel) * 32;
-    panels[warp].Load(static_cast<const B*>(weights) + out * K + k, K, lane, count);
+    if constexpr (Pipeline) {
+      asm volatile("cp.async.wait_group 0;" ::: "memory");
+      __syncwarp();
+      if (panel + 1 < end)
+        panels[warp + 4 * (stage ^ 1)].Stage(tile_ptr(panel + 1), K, lane, count);
+    } else {
+      current.Load(tile_ptr(panel), K, lane, count);
+    }
 #pragma unroll
     for (int step = 0; step < 32; step += 16) {
-      Fragment w = panels[warp].Get(lane, step);
+      Fragment w = current.Get(lane, step);
       int c = k + step + 2 * (lane % 4);
       Mma(lo, w, rows.Get(min(lane / 4, tokens - 1), c));
       if (tokens > 8) Mma(hi, w, rows.Get(min(8 + lane / 4, tokens - 1), c));
@@ -133,11 +161,21 @@ __device__ void Project(Rows rows, const void* weights, float* parts, int tokens
     float sum = 0;
 #pragma unroll
     for (int w = 0; w < 4; ++w) sum += partials[w][t][c];
-    parts[(blockIdx.y * tokens + t) * width + out + c] = sum;
+    auto index = (blockIdx.y * tokens + t) * width + out + c;
+    if constexpr (std::is_same_v<Out, B>)
+      parts[index] = __float2bfloat16_rn(sum);
+    else
+      parts[index] = sum;
   }
 }
 __global__ void MsgGateDownSplit(MessageGateFusedParams p, float* z) {
   int g = blockIdx.z;
+  if (p.tokens == 8) {
+    Project<2 * Hidden, BatchedDownSplits, true>(
+        GateRows{p.gates[g]}, p.gates[g].down_weight,
+        reinterpret_cast<B*>(z) + g * BatchedDownSplits * 8 * Rank, 8, Rank, 16 * blockIdx.x);
+    return;
+  }
   Project<2 * Hidden, BatchedDownSplits>(GateRows{p.gates[g]}, p.gates[g].down_weight,
                                          z + g * DownSplits(p.tokens) * p.tokens * Rank, p.tokens,
                                          Rank, (p.tokens == 1 ? 4 : 16) * blockIdx.x);
@@ -164,17 +202,30 @@ __global__ void MsgGateUpMix(MessageGateFusedParams p, const float* parts, float
   __shared__ float projection[2][16][GateTile];
   int g = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32, tokens = p.tokens;
   const auto& gate = p.gates[g];
-  for (int i = threadIdx.x; i < tokens * Rank; i += blockDim.x) {
-    float sum = 0;
-    // Match the BF16 cuBLAS split epilogue for batched down projections.
-    // RunParityRowMatmul dispatches a terminal singleton as a separate GEMV.
-    bool singleton = (tokens % 8 == 1 && i / Rank == tokens - 1);
-    for (int s = 0; s < DownSplits(tokens); ++s) {
-      float part = parts[(g * DownSplits(tokens) + s) * tokens * Rank + i];
-      sum += singleton ? part : float(__float2bfloat16_rn(part));
+  if (tokens == 8) {
+    for (int i = threadIdx.x; i < 8 * Rank / 2; i += blockDim.x) {
+      float2 sum{};
+#pragma unroll
+      for (int split = 0; split < BatchedDownSplits; ++split) {
+        auto val = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(
+            parts)[(g * BatchedDownSplits + split) * 8 * Rank / 2 + i]);
+        sum.x += val.x;
+        sum.y += val.y;
+      }
+      reinterpret_cast<__nv_bfloat162*>(z)[i] = __floats2bfloat162_rn(sum.x, sum.y);
     }
-    z[i / Rank][i % Rank] = __float2bfloat16_rn(sum);
-  }
+  } else
+    for (int i = threadIdx.x; i < tokens * Rank; i += blockDim.x) {
+      float sum = 0;
+      // Match the BF16 cuBLAS split epilogue for batched down projections.
+      // RunParityRowMatmul dispatches a terminal singleton as a separate GEMV.
+      bool singleton = (tokens % 8 == 1 && i / Rank == tokens - 1);
+      for (int s = 0; s < DownSplits(tokens); ++s) {
+        float part = parts[(g * DownSplits(tokens) + s) * tokens * Rank + i];
+        sum += singleton ? part : float(__float2bfloat16_rn(part));
+      }
+      z[i / Rank][i % Rank] = __float2bfloat16_rn(sum);
+    }
   __syncthreads();
   // The two warp groups share z and compute forget and gain concurrently.
   if (tokens == 1) {

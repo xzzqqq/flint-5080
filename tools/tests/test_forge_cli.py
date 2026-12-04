@@ -155,12 +155,15 @@ class ForgeCLI(unittest.TestCase):
                 for args in [
                     ["ab", "baseline", "trial"],
                     ["profile", "--no-build"],
-                    ["dump", "--candidate", "x"],
+                    ["dump", "--candidate", "x", "--context-len", "1021", "--with-state"],
                 ]:
                     ex.reset_mock()
                     execute(args)
                     ex.sync.assert_not_called()
                     ex.run.assert_called_once()
+                dump = json.loads(ex.run.call_args.kwargs["input_text"])
+                self.assertEqual((dump["context_len"], dump["step"]), (1021, 1))
+                self.assertTrue(dump["with_state"])
                 execute(["ab", "current", "baseline"])
                 ex.sync.assert_called_once()
 

@@ -1,6 +1,7 @@
 #include "model/submodules.h"
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 
 #include "common/cuda_check.h"
@@ -167,14 +168,23 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
   auto* rel_scratch =
       overlap ? projection_ws.Take<char>(flint_attn_rel_sink_scratch_bytes(t)) : nullptr;
   DualStream::Branch branch(overlap, s);
-  if (dense_mma) {
+  const size_t dense_bytes =
+      size_t(t) * (4 * model::kHiddenSize + 3 * kCombinedWidth) * sizeof(float);
+  const size_t delta_bytes =
+      full ? 2 * flint_kv_weight_splits(t) * t * model::kDynConvProjDim * sizeof(float) : 0;
+  const bool finish_qkv =
+      dense_mma && t == 8 && b.kv_trace && projection_ws.rest.bytes >= dense_bytes + delta_bytes;
+  auto project_dense = [&](const FusedQkvPrepParams* prep) {
     DenseMmaParams p{
         .matrix = {Projection(l.q_proj, b.q, q), Projection(l.k_proj, b.k, projected_k),
                    Projection(l.v_proj, b.v, projected_v), Projection(l.o_gate_proj, b.q, gate)},
         .output_trellis = l.o_proj.trellis,
         .rows = t};
     DenseScratch(p, projection_ws, 4, model::kHiddenSize, kCombinedWidth);
-    CheckCuda(flint_dense_qkvg(p, s));
+    CheckCuda(flint_dense_qkvg(p, s, prep));
+  };
+  if (dense_mma) {
+    if (!finish_qkv) project_dense(nullptr);
   } else {
     RunExl3Linear(g, ws.rest, l.q_proj, b.q, q, t);
   }
@@ -210,10 +220,14 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
       auto parts = kv_ws.Take<float>(2 * splits * t * model::kDynConvProjDim);
       CheckCuda(flint_kv_weight_proj_fused(
           {{b.k, b.v}, {l.k_weight_proj, l.v_weight_proj}, parts, t}, s));
+      if (finish_qkv) projection_ws = kv_ws;
       prep.delta_parts = parts;
       prep.delta_splits = splits;
     }
-    CheckCuda(flint_fused_qkv_prep(prep, s));
+    if (finish_qkv)
+      project_dense(&prep);
+    else
+      CheckCuda(flint_fused_qkv_prep(prep, s));
   } else {
     CheckCuda(flint_q_norm_clip(
         {q, l.q_l2_clip_scale, q, t, b.position, full, b.d_pos, chunk_offset}, s));
@@ -264,34 +278,60 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
   branch.Join();
   int splits =
       AttentionSplits(cache, full, t, b.d_pos ? -1 : b.position, g.match_batched_reductions());
-  // Partials are dead before the output projections reuse this workspace.
+  // Fused attention keeps its fragments live while DenseMma reuses the scores workspace.
   ScratchWorkspace attention_ws(ws.rest);
+  DenseAttentionInput dense_input{};
+  size_t fragment_bytes = size_t(t) * 2 * model::kQDim * sizeof(uint16_t);
+  size_t scores_bytes =
+      size_t(splits) * t * model::kNumQHeads * FLINT_ATTENTION_PARTIAL * sizeof(float);
+  const bool combine_into_dense = full ? cache.full_kv_format == FLINT_KV_NVFP4 : b.dual != nullptr;
+  if (t == 8 && b.kv_trace && dense_mma && splits > 1 && combine_into_dense &&
+      attention_ws.rest.bytes >= fragment_bytes + scores_bytes) {
+    dense_input = {gate, l.o_proj.suh, attention_ws.Take<uint16_t>(2 * t * model::kQDim)};
+  }
+  auto output_ws = attention_ws;
   float* partials = splits == 1 ? nullptr
                                 : attention_ws.Take<float>(size_t(splits) * t * model::kNumQHeads *
                                                            FLINT_ATTENTION_PARTIAL);
+  std::optional<DualStream::Branch> cache_branch;
   if (full && cache.full_kv_format == FLINT_KV_NVFP4) {
     auto [ck, cv, sk, sv, cap] =
         VisitFullKvNvfp4(cache.full_kv, cache.max_full_seq_len, b.visit.kv_slot_idx);
     CheckCuda(flint_kv_cache_write_nvfp4(
         {k, v, ck, cv, sk, sv, t, b.position, cap, b.d_pos, chunk_offset}, s));
-    CheckCuda(flint_attention_forward_nvfp4(
-        {q, ck, cv, sk, sv, bias, sink, gated, partials, t, b.position, cap, b.d_pos, chunk_offset,
-         g.match_batched_reductions()},
-        s));
+    Nvfp4AttentionParams params{
+        q,          ck,   cv,      sk,           sv,
+        bias,       sink, gated,   partials,     t,
+        b.position, cap,  b.d_pos, chunk_offset, g.match_batched_reductions()};
+    CheckCuda(dense_input.fragments ? flint_attention_verify_nvfp4_prepared(params, dense_input, s)
+                                    : flint_attention_forward_nvfp4(params, s));
   } else {
     auto [ck, cv, cap] = VisitKvCache(cache, b.visit);
-    CheckCuda(
-        flint_attention_forward({q, ck, cv, bias, sink, gated, partials, t, b.position, cap, !full,
-                                 b.d_pos, k, v, chunk_offset, g.match_batched_reductions()},
-                                s));
-    // Commit only after every query has consumed the old SWA window.
-    CheckCuda(
-        flint_kv_cache_write({k, v, ck, cv, t, b.position, cap, !full, b.d_pos, chunk_offset}, s));
+    AttentionParams params{
+        q,          ck,  cv,    bias,    sink, gated, partials,     t,
+        b.position, cap, !full, b.d_pos, k,    v,     chunk_offset, g.match_batched_reductions()};
+    CacheParams write{k, v, ck, cv, t, b.position, cap, !full, b.d_pos, chunk_offset};
+    if (!full && dense_mma && t == 8 && b.kv_trace && b.dual && splits > 1) {
+      CheckCuda(flint_swa_verify_partials(params, splits, s));
+      cache_branch.emplace(b.dual, s);
+      CheckCuda(flint_kv_cache_write(write, b.dual->aux()));
+      CheckCuda(flint_swa_verify_combine(params, splits, dense_input, s));
+    } else {
+      CheckCuda(flint_attention_forward(params, s));
+      CheckCuda(flint_kv_cache_write(write, s));
+    }
   }
   if (dense_mma) {
     DenseMmaParams p{.matrix = {Projection(l.o_proj, gated, b.y)}, .gate = gate, .rows = t};
-    DenseScratch(p, ws, 1, model::kQDim, model::kHiddenSize);
-    CheckCuda(flint_dense_output(p, s));
+    if (dense_input.fragments) {
+      p.fragments = dense_input.fragments;
+      p.partials = output_ws.Take<float>(size_t(t) * flint_dense_mma_splits(t, model::kQDim) *
+                                         model::kHiddenSize);
+    } else {
+      DenseScratch(p, ws, 1, model::kQDim, model::kHiddenSize);
+    }
+    CheckCuda(flint_dense_output(p, s, b.output_conv, dense_input.fragments != nullptr));
+    if (cache_branch) cache_branch->Join();
     return;
   }
   RunExl3Linear(g, ws.rest, l.o_gate_proj, b.q, gate, t);
@@ -323,14 +363,14 @@ void Attention(const Gemm& g, ScratchArenaView scratch, const LayerWeightsView& 
         g, scratch, l, cache,
         {static_cast<const uint16_t*>(b.q) + offset, static_cast<const uint16_t*>(b.k) + offset,
          static_cast<const uint16_t*>(b.v) + offset, static_cast<uint16_t*>(b.y) + offset, count,
-         b.position + row, b.visit, b.d_pos, b.kv_trace, b.dual},
+         b.position + row, b.visit, b.d_pos, b.kv_trace, b.dual, b.output_conv},
         full, row, small_bf16);
     row += count;
   }
 }
 void GroupedMoe(cudaStream_t stream, ScratchWorkspace ws, const ExpertProjection* experts,
                 const void* x, void* y, const int* ids, const float* weights, int t, bool use_mma,
-                bool packed) {
+                bool packed, const MoeConvParams* conv) {
   using namespace model;
   const int rows = t * kTopKExperts;
   const int tile_rows = use_mma ? flint_moe_mma_tile_rows(t) : flint_exl3_grouped_gemm_tile_rows();
@@ -354,7 +394,7 @@ void GroupedMoe(cudaStream_t stream, ScratchWorkspace ws, const ExpertProjection
     CheckCuda(flint_moe_mma_layout(
         {experts, group.tile_expert, group.tile_begin, group.tile_end, group.num_tiles,
          group.grouped_source, x, y, kHiddenSize, kHiddenSize, parts},
-        experts + kNumExperts, weights, rotated, group, stream));
+        experts + kNumExperts, weights, rotated, group, stream, conv));
     return;
   }
   CheckCuda(flint_moe_group_tokens(group, stream));
@@ -447,9 +487,9 @@ void RunMessageGate(const Gemm& g, ScratchArenaView w, const ControllerWeightsVi
   }
   CheckCuda(flint_message_gate_mix({x, msg, forget, gain, y, t * model::kHiddenSize}, g.stream()));
 }
-void RunSparseMoeBlock(const Gemm& g, ScratchArenaView w, const LayerWeightsView& l, const void* x,
+bool RunSparseMoeBlock(const Gemm& g, ScratchArenaView w, const LayerWeightsView& l, const void* x,
                        void* y, int t, const ExpertProjection* experts, float* logits, int* ids,
-                       float* weights, int* capture_ids) {
+                       float* weights, int* capture_ids, const MoeConvParams* conv) {
   if (!experts) throw std::invalid_argument("missing expert projection table");
   ScratchWorkspace ws(w);
   // Matched reductions must use the same accumulation path at every batch width.
@@ -502,7 +542,7 @@ void RunSparseMoeBlock(const Gemm& g, ScratchArenaView w, const LayerWeightsView
     linear({experts + model::kNumExperts, ids}, act, outputs, model::kIntermediateSize, false);
     CheckCuda(flint_moe_weighted_accum({outputs, weights, y, t, model::kHiddenSize, ids, nullptr},
                                        g.stream()));
-    return;
+    return false;
   }
   // Large configured chunks or smaller scratch arenas may need multiple groups.
   // Budget at most one tile per slot and one alignment gap per scratch allocation.
@@ -514,14 +554,16 @@ void RunSparseMoeBlock(const Gemm& g, ScratchArenaView w, const LayerWeightsView
   constexpr size_t overhead = 11 * 256;
   size_t capacity = ws.rest.bytes > overhead ? (ws.rest.bytes - overhead) / bytes_per_token : 0;
   if (!capacity) throw std::length_error("insufficient grouped MoE scratch");
+  if (t != 8 || !use_grouped_mma || capacity < 8) conv = nullptr;
   for (int row = 0; row < t;) {
     int count = std::min<size_t>(t - row, capacity);
     size_t offset = size_t(row) * model::kHiddenSize;
     GroupedMoe(g.stream(), ws, experts, static_cast<const uint16_t*>(x) + offset,
                static_cast<uint16_t*>(y) + offset, ids + size_t(row) * model::kTopKExperts,
                weights + size_t(row) * model::kTopKExperts, count, use_grouped_mma,
-               l.gate_up_proj[0].trellis_segmented);
+               l.gate_up_proj[0].trellis_segmented, conv);
     row += count;
   }
+  return conv != nullptr;
 }
 }  // namespace flint

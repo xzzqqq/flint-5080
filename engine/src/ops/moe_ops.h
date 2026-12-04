@@ -33,6 +33,13 @@ typedef struct {
   const int* ids;     /* Optional. Accumulate in ascending expert order when provided. */
   const int* row_map; /* Optional token-major slot -> expert_outputs row. */
 } AccumParams;
+/* Recorded T=8 MLP convolution. State stays committed until speculative acceptance. */
+typedef struct {
+  const void* weight;
+  const float *state, *partial;
+  float* trace;
+  void* hidden;
+} MoeConvParams;
 int flint_moe_group_tokens(MoeGroupParams p, void* cuda_stream);
 int flint_moe_small_router(const void* x, const void* w, float* parts, RouterParams p,
                            float* output_logits, void* s);

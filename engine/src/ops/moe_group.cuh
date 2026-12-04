@@ -4,11 +4,14 @@
 
 namespace flint {
 // One block of 128 threads, one per expert. Partition token-major slots into expert tiles.
-template <bool StoreSlot>
+template <bool StoreSlot, bool OrderByCost = false>
 __device__ void BuildMoeGroups(MoeGroupParams p) {
   constexpr int experts = 128, warps = experts / 32;
   __shared__ int counts[experts], cursor[experts];
   int e = threadIdx.x, slots = p.tokens * 8;
+  __shared__ int bucket_size[4];
+  if constexpr (OrderByCost)
+    if (e < 4) bucket_size[e] = 0;
   counts[e] = 0;
   __syncthreads();
   for (int s = e; s < slots; s += experts) atomicAdd(&counts[p.ids[s]], 1);
@@ -41,6 +44,14 @@ __device__ void BuildMoeGroups(MoeGroupParams p) {
   cursor[e] = begin;
   if (e == experts - 1) *p.num_tiles = tiles;
   int tile = tiles - tile_count;
+  if constexpr (OrderByCost) {
+    // Schedule double-tile experts first, with the wider bit rate first in each band.
+    int bucket = 2 * (counts[e] <= 4) + !(e & 1);
+    int rank = tile_count ? atomicAdd(&bucket_size[bucket], tile_count) : 0;
+    __syncthreads();
+    tile = rank;
+    for (int i = 0; i < bucket; ++i) tile += bucket_size[i];
+  }
   for (int row = begin; row < rows; row += p.tile_rows, ++tile) {
     p.tile_expert[tile] = e;
     p.tile_begin[tile] = row;
