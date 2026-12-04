@@ -2,7 +2,7 @@
 
 A from-scratch `sm_120a` inference engine for **Inkling 2 Mini** on a single **RTX 5080 16 GB**, built for decode-first, low-concurrency 128K+ coding agents and personal chat via **per-model infrastructure**, **whole-graph hot-reload**, and an **agent-native engineering loop**.
 
-On the 48-case SWE-bench coding-agent suite (3.4K–77.9K context), Flint-5080 sustains **8,839 tok/s** pooled cold prefill (`150.0 s` for 1.33M tokens, 2,048-token default chunks) and **11.47 ms/round** speculative decode (**422.8 tok/s** pooled across 48/48 `tool_calls`, **482 tok/s** on the archived Track A trajectory) on a single RTX 5080 16 GB ([prefill SOL report](docs/findings/2026-12-05-prefill-sol-optimization.md)).
+On the 48-case SWE-bench coding-agent suite (3.4K–77.9K context), Flint-5080 sustains **8,839 tok/s** pooled cold prefill (`150.0 s` for 1.33M tokens, 2,048-token default chunks) and **430 tok/s median** (**423 tok/s** pooled across 48/48 `tool_calls`, peaking at **645 tok/s**, **11.46 ms/round**) decode on a single RTX 5080 16 GB ([prefill SOL](docs/findings/2026-12-05-prefill-sol-optimization.md) · [decode SOL](docs/findings/2026-12-04-track-a-decode-sol-optimization.md)).
 
 ---
 
@@ -18,24 +18,24 @@ On the 48-case SWE-bench coding-agent suite (3.4K–77.9K context), Flint-5080 s
 
 Single **RTX 5080 16 GB** (`sm_120a`, 960 GB/s), C1 greedy, zero CPU offload ([protocol](docs/benchmark.md) · [prefill SOL](docs/findings/2026-12-05-prefill-sol-optimization.md) · [decode SOL](docs/findings/2026-12-04-track-a-decode-sol-optimization.md) · [comparison](docs/findings/2026-12-04-external-agent48-comparison.md) · [agent48](docs/findings/2026-12-03-agent48-full-benchmark.md)).
 
-### Archived same-GPU comparison (`agent48`, client-side)
+### Same-GPU Comparison (`agent48`, client-side)
 
 | Engine | Weights / KV / Spec | Max Context | Prefill (tok/s) | Decode (tok/s) | Q4 Decode (38K–78K) | Wall Time |
 |---|---|---:|---:|---:|---:|---:|
-| **Flint-5080** | EXL3 3.3bpw + FP8 (12.6 GB) · NVFP4 KV · **DFlash 2** | **268K** | **5,297** | **502.3** | **469.4** | **288 s** |
-| **Strata** (`v0.2.25`) | SQ-10 (11.0 GB) · FP8 KV · **DFlash 2** | 92K | 3,333 *(1.59×)* | 245.7 *(2.04×)* | 207.0 *(2.27×)* | 485 s *(1.68×)* |
-| **`llama.cpp`** (`dd6b0fad`) | `UD-Q3_K_XL` (13.6 GB) · Q8_0 KV · AR | 92K | 2,123 *(2.50×)* | 102.9 *(4.88×)* | 97.3 *(4.82×)* | 836 s *(2.90×)* |
+| **Flint-5080** | EXL3 3.3bpw + FP8 (12.6 GB) · NVFP4 KV · **DFlash 2** | **266K** | **8,675** | **448.6** | **455.6** | **183 s** |
+| **Strata** (`v0.2.25`) | SQ-10 (11.0 GB) · FP8 KV · **DFlash 2** | 92K | 3,333 *(2.60×)* | 245.7 *(1.83×)* | 207.0 *(2.20×)* | 485 s *(2.65×)* |
+| **`llama.cpp`** (`dd6b0fad`) | `UD-Q3_K_XL` (13.6 GB) · Q8_0 KV · AR | 92K | 2,123 *(4.09×)* | 102.9 *(4.36×)* | 97.3 *(4.68×)* | 836 s *(4.57×)* |
 
-### Track A decode benchmark (archived server telemetry)
+### Server Telemetry Breakdown (`agent48` + `short`)
 
 | Workload | Context | Decode tok/s | ms/round | tok/round | Prefill tok/s |
 |---|---:|---:|---:|---:|---:|
-| **`agent48` (48 SWE-bench cases)** | **3.4K–77.9K** (mean 27.6K) | **436.0** median / **481.8** pooled\* (peak **647.9**) | **11.48** med / **11.62** pooled | **4.94** med / **5.60** pooled | **5,354** pooled / **5,580** median |
-| `agent48` Q4 (longest quartile) | 37.7K–77.9K | **441.5** pooled (peak **578.2** @ 77.9K) | 11.90 | 5.26 | **5,089** pooled |
-| `short` (`chat` / `debug` / `review`) | 63–1,091 | **294.5–503.5** | 10.46–10.87 | 3.15–5.25 | **2,019–5,569** |
+| **`agent48` (48 SWE-bench cases)** | **3.4K–77.9K** (mean 27.6K) | **430.0** median / **423.0** pooled\* (peak **644.6**) | **11.48** med / **11.46** pooled | **4.86** med / **4.85** pooled | **8,839** pooled / **9,353** median |
+| `agent48` Q4 (longest quartile) | 37.7K–77.9K | **427.8** pooled (peak **579.2** @ 77.9K) | **11.77** | 5.04 | **8,231** pooled |
+| `short` (`chat` / `debug` / `review`) | 63–1,091 | **368.9–547.1** | **10.47–10.72** | 3.94–5.73 | **2,161–9,922** |
 | AR `--no-spec` (`short_math`, Forge) | 27 | **144.5** | 6.92 ms/tok | 1.00 | — |
 
-*\*47/48 finish with `tool_calls` (**443.5 tok/s** pooled); 1 hits `max_tokens = 8192`. Context scaling: **`11.18 + 0.013 ms / 1K`**; isolated `T=1024` prefill: **6,482 tok/s** in Forge.*
+*\*All 48/48 cases finish cleanly with `tool_calls` (the earlier Track A pooled rate of 481.8 tok/s included one 8,192-token length-capped trajectory; round TPOT improved from 11.62 → **11.46 ms/round**). Isolated Forge prefill: **11,240 tok/s** (`T=1024`) / **11,209 tok/s** (`T=2048`).*
 
 ---
 
