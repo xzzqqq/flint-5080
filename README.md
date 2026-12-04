@@ -2,23 +2,23 @@
 
 A from-scratch `sm_120a` inference engine for **Inkling 2 Mini** on a single **RTX 5080 16 GB**, built for decode-first, low-concurrency 128K+ coding agents and personal chat via **per-model infrastructure**, **whole-graph hot-reload**, and an **agent-native engineering loop**.
 
-On a 48-case SWE-bench coding-agent suite (3.4K–77.9K context), Flint-5080 sustains **436 tok/s median** (**482 tok/s** pooled, peaking at **648 tok/s**) decode—the fastest open-source single-RTX 5080 decode for Inkling 2 Mini as of Dec 2026—while sustaining **5,354 tok/s** cold prefill.
+On the 48-case SWE-bench coding-agent suite (3.4K–77.9K context), Flint-5080 sustains **8,839 tok/s** pooled cold prefill (`150.0 s` for 1.33M tokens, 2,048-token default chunks) and **11.47 ms/round** speculative decode (**422.8 tok/s** pooled across 48/48 `tool_calls`, **482 tok/s** on the archived Track A trajectory) on a single RTX 5080 16 GB ([prefill SOL report](docs/findings/2026-12-05-prefill-sol-optimization.md)).
 
 ---
 
 ## Model Setup & Tradeoffs
 
 - **Constraint**: Keep Inkling 2 Mini, its speculative drafter, and 128K+ KV cache completely inside 16 GiB VRAM with zero CPU RAM offload.
-- **Choice**: `3.3 bpw` EXL3 target (`Maxrio/Inkling-2-Mini-exl3`, segmented MMA repack) + DFlash 2 drafter (`incoai/Inkling-2-Mini-DFlash2`), block-128 FP8 for the drafter and shared unembed, and NVFP4 Full KV with BF16 SWA/drafter KV—leaving **268,032 tokens** of context capacity in 16 GiB VRAM ([model & VRAM budget](docs/model.md)).
-- **Tradeoffs**: Decode latency is the primary optimization target (weight layout and `3.3 bpw` EXL3 prioritize decode DRAM bandwidth over native FP4 prefill peak, and prefill optimizations enforce zero decode regression); `3.3 bpw` EXL3 introduces a small distance from the ~20 GB official checkpoint (`0.0121` teacher-forced KL; block-128 FP8 drafter/unembed adds `5.1e-5` agent KL, and prefill-only `T > 32` 1-pass FP16 MMA adds `0.0011` agent KL with `99.63%` top-1 agreement while `T <= 32` decode stays bit-exact); scope is Linux single-RTX 5080, low concurrency (C1 first, C2 when feasible), text-only.
+- **Choice**: `3.3 bpw` EXL3 target (`Maxrio/Inkling-2-Mini-exl3`, segmented MMA repack) + DFlash 2 drafter (`incoai/Inkling-2-Mini-DFlash2`), block-128 FP8 for the drafter and shared unembed, and NVFP4 Full KV with BF16 SWA/drafter KV—leaving **265,536 tokens** of context capacity with the default 2,048-token prefill chunk in 16 GiB VRAM ([model & VRAM budget](docs/model.md)).
+- **Tradeoffs**: Decode latency is the primary optimization target (weight layout and `3.3 bpw` EXL3 prioritize decode DRAM bandwidth over native FP4 prefill peak, and prefill optimizations enforce zero decode regression); `3.3 bpw` EXL3 introduces a small distance from the ~20 GB official checkpoint (`0.0121` teacher-forced KL; block-128 FP8 drafter/unembed adds `5.1e-5` agent KL, and wide `T > 32` prefill adds `0.0017` agent continuation KL with `99.82%` top-1 agreement over the previous prefill baseline while `T <= 32` decode and short prefill remain bit-exact); scope is Linux single-RTX 5080, low concurrency (C1 first, C2 when feasible), text-only.
 
 ---
 
 ## Benchmarks
 
-Single **RTX 5080 16 GB** (`sm_120a`, 960 GB/s), C1 greedy, zero CPU offload ([protocol](docs/benchmark.md) · [decode SOL](docs/findings/2026-12-04-track-a-decode-sol-optimization.md) · [comparison](docs/findings/2026-12-04-external-agent48-comparison.md) · [prefill](docs/findings/2026-12-04-prefill-optimization.md) · [agent48](docs/findings/2026-12-03-agent48-full-benchmark.md)).
+Single **RTX 5080 16 GB** (`sm_120a`, 960 GB/s), C1 greedy, zero CPU offload ([protocol](docs/benchmark.md) · [prefill SOL](docs/findings/2026-12-05-prefill-sol-optimization.md) · [decode SOL](docs/findings/2026-12-04-track-a-decode-sol-optimization.md) · [comparison](docs/findings/2026-12-04-external-agent48-comparison.md) · [agent48](docs/findings/2026-12-03-agent48-full-benchmark.md)).
 
-### Same-GPU Comparison (`agent48`, client-side)
+### Archived same-GPU comparison (`agent48`, client-side)
 
 | Engine | Weights / KV / Spec | Max Context | Prefill (tok/s) | Decode (tok/s) | Q4 Decode (38K–78K) | Wall Time |
 |---|---|---:|---:|---:|---:|---:|
@@ -26,7 +26,7 @@ Single **RTX 5080 16 GB** (`sm_120a`, 960 GB/s), C1 greedy, zero CPU offload ([p
 | **Strata** (`v0.2.25`) | SQ-10 (11.0 GB) · FP8 KV · **DFlash 2** | 92K | 3,333 *(1.59×)* | 245.7 *(2.04×)* | 207.0 *(2.27×)* | 485 s *(1.68×)* |
 | **`llama.cpp`** (`dd6b0fad`) | `UD-Q3_K_XL` (13.6 GB) · Q8_0 KV · AR | 92K | 2,123 *(2.50×)* | 102.9 *(4.88×)* | 97.3 *(4.82×)* | 836 s *(2.90×)* |
 
-### Flint-5080 Breakdown (server telemetry)
+### Track A decode benchmark (archived server telemetry)
 
 | Workload | Context | Decode tok/s | ms/round | tok/round | Prefill tok/s |
 |---|---:|---:|---:|---:|---:|
