@@ -16,6 +16,9 @@ struct DFlash2StoreParams {
 int flint_dflash2_store_kv_fused(DFlash2StoreParams params, void* stream);
 int flint_dflash2_conv_pre(const void* h, const void* weight, const void* base, void* delta,
                            void* filtered, void* stream);
+int flint_dflash2_conv_pre_norm(const void* norm, const float* ss, const void* h,
+                                const void* weight, const void* base, void* delta, void* filtered,
+                                void* stream);
 int flint_dflash2_qkv(const void* h, const void* qw, const void* kw, const void* vw,
                       const void* qnorm, const void* knorm, void* q, void* k, DraftKv cache,
                       const int32_t* pos, void* stream);

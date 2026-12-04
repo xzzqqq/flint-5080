@@ -3,6 +3,8 @@
 #include "ops/exl3_ops.h"
 #include "ops/gemm_cublas.h"
 #include "ops/loop_res_ops.h"
+#include "ops/moe_ops.h"
+#include "ops/sconv_ops.h"
 namespace flint {
 // FP32 accumulation and output for C = A @ B^T.
 void RunFp32Linear(const Gemm&, ScratchArenaView, const void* x, FlintType input,
@@ -21,16 +23,18 @@ struct AttentionBatch {
   const int32_t* d_pos{};
   float* kv_trace{};
   DualStream* dual{};
+  const FusedSublayerSconvParams* output_conv{};
 };
 void RunSlidingAttention(const Gemm&, ScratchArenaView, const LayerWeightsView&,
                          const KvStateArenaView&, AttentionBatch);
 void RunFullAttention(const Gemm&, ScratchArenaView, const LayerWeightsView&,
                       const KvStateArenaView&, AttentionBatch);
+// Returns true when the recorded MLP convolution wrote the final hidden state.
 // Optional diagnostic outputs use the same token-major layout as the router.
-void RunSparseMoeBlock(const Gemm&, ScratchArenaView, const LayerWeightsView&, const void* x,
+bool RunSparseMoeBlock(const Gemm&, ScratchArenaView, const LayerWeightsView&, const void* x,
                        void* y, int tokens, const ExpertProjection* experts,
                        float* logits = nullptr, int* ids = nullptr, float* weights = nullptr,
-                       int* capture_ids = nullptr);
+                       int* capture_ids = nullptr, const MoeConvParams* conv = nullptr);
 void RunBlockResidual(const Gemm&, ScratchArenaView, ResidualParams);
 void RunMessageGate(const Gemm&, ScratchArenaView, const ControllerWeightsView&, const float* x,
                     const float* message, float* y, int tokens, const float* x_inv = nullptr,

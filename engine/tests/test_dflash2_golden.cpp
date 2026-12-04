@@ -310,6 +310,68 @@ size_t Free() {
   CheckCuda(cudaMemGetInfo(&f, &total));
   return f;
 }
+// Force equal signed-zero scores across tile and merge boundaries, including the last
+// partial tile. Vary the sole positive winner and leave all other logits negative.
+void SelectorTies() {
+  constexpr int vocab = 200058, rank = 256;
+  auto arena = ScratchArena::Allocate(108ul << 20);
+  ScratchWorkspace ws(arena.view());
+  std::vector<uint16_t> logits(kDraftTokens * vocab, Bf16(-1));
+  std::array<std::vector<int>, kDraftTokens> expected;
+  for (int t = 0; t < kDraftTokens; ++t) {
+    const int winner = vocab - 1 - t;
+    logits[t * vocab + winner] = Bf16(2);
+    expected[t].push_back(winner);
+    for (int i = 0; i < 32; ++i) {
+      int id = (i / 2) * 8192 + (i % 2 ? 1024 : 1023) + t;
+      logits[t * vocab + id] = i % 2 ? 0x8000 : 0;
+      if (i < 15) expected[t].push_back(id);
+    }
+  }
+  auto raw = Upload(ws, logits);
+  auto w = ws.Take<uint16_t>(vocab * rank), projected = ws.Take<uint16_t>(kDraftTokens * rank);
+  CheckCuda(cudaMemset(w, 0, size_t(vocab) * rank * 2));
+  CheckCuda(cudaMemset(projected, 0, kDraftTokens * rank * 2));
+  auto spec = Upload(ws, std::vector<ForwardDraftSpec>{{42, 27, 0, 0, 0}});
+  auto result = ws.Take<ForwardDraftResult>(1);
+  auto scratch = ws.Take<uint64_t>(flint_dflash2_topk_scratch_words());
+  auto unary = ws.Take<float>(kDraftTokens * kSelectorTopK),
+       scores = ws.Take<float>(kDraftTokens * kSelectorTopK * kSelectorTopK);
+  CheckCuda(
+      flint_dflash2_select(raw, projected, w, w, spec, result, scratch, unary, scores, nullptr));
+  auto output = Read<ForwardDraftResult>(result, 1).front();
+  for (int t = 0; t < kDraftTokens; ++t)
+    Require(std::ranges::equal(expected[t], std::span(output.candidate_ids).subspan(t * 16, 16)) &&
+                output.draft_ids[t] == expected[t][0],
+            "global top-16 BF16 tie order");
+}
+void FusedConvPreNorm() {
+  constexpr int h = 2304, groups = h / 16, rows = 8;
+  auto arena = ScratchArena::Allocate(5ul << 20);
+  ScratchWorkspace ws(arena.view());
+  auto data = [&](int count, int seed) {
+    std::vector<uint16_t> values(count);
+    for (int i = 0; i < count; ++i) values[i] = Bf16(((i * seed) % 37 - 18) * .039f);
+    return Upload(ws, values);
+  };
+  auto x = data(rows * h, 11), weight = data(4 * groups * h, 13), base = data(4 * h, 7),
+       norm = data(h, 17);
+  std::vector<float> sums(rows * groups);
+  for (size_t i = 0; i < sums.size(); ++i) sums[i] = 1 + (i % 37) * .31f;
+  auto ss = Upload(ws, sums);
+  auto normalized = ws.Take<uint16_t>(rows * h), out = ws.Take<uint16_t>(rows * h);
+  auto delta = ws.Take<uint16_t>(4 * rows * groups);
+  CheckCuda(flint_dflash2_apply_norm(x, norm, ss, normalized, nullptr));
+  CheckCuda(flint_dflash2_conv_pre(normalized, weight, base, delta, out, nullptr));
+  auto expected = Read<uint16_t>(out, rows * h),
+       expected_delta = Read<uint16_t>(delta, 4 * rows * groups);
+  CheckCuda(cudaMemset(out, 0xff, rows * h * 2));
+  CheckCuda(cudaMemset(delta, 0xff, 4 * rows * groups * 2));
+  CheckCuda(flint_dflash2_conv_pre_norm(norm, ss, x, weight, base, delta, out, nullptr));
+  Require(Read<uint16_t>(out, rows * h) == expected &&
+              Read<uint16_t>(delta, 4 * rows * groups) == expected_delta,
+          "drafter fused norm/conv rounded output and delta");
+}
 // Uniform attention has an analytical answer. Distinct values in the evicted
 // prefix and the draft block exercise ring wrap, both visibility bounds and GQA.
 void AttentionWindow() {
@@ -346,6 +408,15 @@ void AttentionWindow() {
         Require(attention[i] == bf16(mean), "draft block visibility or GQA");
       }
     }
+    constexpr int short_ctx = 27;
+    CheckCuda(flint_dflash2_kv_write(cache, data, data, short_ctx + 8, 0, nullptr));
+    CheckCuda(cudaMemset(ws.rest.device_ptr, 0xff, ws.rest.bytes));
+    CheckCuda(flint_dflash2_block_attention(cache, q, out, static_cast<float*>(ws.rest.device_ptr),
+                                            ws.rest.bytes, short_ctx, nullptr));
+    auto actual = Read<uint16_t>(out, 8 * 4096);
+    for (int i = 0; i < 8 * 4096; ++i)
+      Require(actual[i] == bf16((i % 4096) / 512 + 24 * 128.f / (short_ctx + 8)),
+              "short draft SWA with empty splits");
   }
 }
 // Compare the small-batch path with a nine-row cuBLAS prefill, then run a
@@ -665,7 +736,7 @@ bool Case(const std::filesystem::path& model, const std::filesystem::path& draft
     CheckCuda(cudaGraphInstantiate(&exec, graph, 0));
     CheckCuda(cudaGraphDestroy(graph));
     const size_t draft_bytes = ComputeKvArenaSizes(weights.view().config, true).draft_swa;
-    for (unsigned keep : {0u, 3u, 8u}) {
+    for (unsigned keep : {0u, 2u, 3u, 4u, 7u, 8u}) {
       seed();
       if (keep) {
         spec.seq_len = keep;
@@ -714,7 +785,7 @@ bool Case(const std::filesystem::path& model, const std::filesystem::path& draft
     }
     CheckCuda(cudaGraphExecDestroy(exec));
     std::cout << "device commit/store exact for 5->0, 5->3, 8->8 and verifier error" << std::endl;
-    std::cout << "wraparound SWA and SConv rollback exact for 0, 3, 8" << std::endl;
+    std::cout << "wraparound SWA and SConv rollback exact for 0, 2, 3, 4, 7, 8" << std::endl;
   }
   return ok;
 }
@@ -724,7 +795,15 @@ int main(int argc, char** argv) {
     if (argc == 1) {
       Fp8BlockScales();
       Fp8Projections();
-      AttentionWindow();
+      auto regressions = [] {
+        SelectorTies();
+        FusedConvPreNorm();
+        AttentionWindow();
+      };
+      regressions();
+      auto before = Free();
+      regressions();
+      Require(Free() == before, "warmed draft operator teardown");
       return 0;
     }
     if (argc != 4)

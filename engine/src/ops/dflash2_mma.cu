@@ -1,5 +1,7 @@
 #include <cuda_bf16.h>
 
+#include <cstring>
+
 #include "dflash2_mma_ops.h"
 
 namespace {
@@ -127,7 +129,9 @@ __device__ float Conv(float v, float prev, float d0, float d1, const B* base, in
   if (t) y += (float(base[H + c]) + d1) * prev;
   return Round(y);
 }
-__global__ void DFlash2ConvPre(const B* h, const B* weight, const B* base, B* delta, B* out) {
+template <bool Normalize = false>
+__global__ void DFlash2ConvPre(const B* h, const B* weight, const B* base, B* delta, B* out,
+                               const B* norm = nullptr, const float* ss = nullptr) {
   // Map four convolution groups from each of the four delta planes into one
   // 16-channel tile. The side-zero filter can consume the projected delta
   // immediately, while side one keeps its two planes for the post projection.
@@ -138,6 +142,21 @@ __global__ void DFlash2ConvPre(const B* h, const B* weight, const B* base, B* de
   int lane = threadIdx.x % 32, stripe = threadIdx.x / 32, group = blockIdx.x * 4;
   int row = lane / 4,
       k = (stripe / ConvWarpsPerSplit) * 256 + 32 * (stripe % ConvWarpsPerSplit) + 8 * (lane % 4);
+  __shared__ float inv[8];
+  if constexpr (Normalize) {
+    if (stripe < 8) {
+      float sum = 0;
+      for (int i = lane; i < Groups; i += 32) sum += ss[stripe * Groups + i];
+      for (int d = 16; d; d /= 2) sum += __shfl_down_sync(~0u, sum, d);
+      if (!lane) inv[stripe] = Inv(sum, H);
+    }
+    __syncthreads();
+  }
+  auto value = [&](int t, int c) {
+    B x = h[t * H + c];
+    if constexpr (Normalize) x = B(float(x) * inv[t] * float(norm[c]));
+    return float(x);
+  };
   auto w = weight + ((row / 4) * Groups + group + row % 4) * H;
   auto x = h + row * H;
   Acc acc{};
@@ -145,6 +164,17 @@ __global__ void DFlash2ConvPre(const B* h, const B* weight, const B* base, B* de
   for (int i = k; i < (stripe / ConvWarpsPerSplit + 1) * 256; i += 32 * ConvWarpsPerSplit) {
     uint4 a = Stream(w + i), b = Stream(w + 2 * Groups * H + i);
     uint4 v = *reinterpret_cast<const uint4*>(x + i);
+    if constexpr (Normalize) {
+      struct alignas(16) Vector {
+        B x[8];
+      };
+      Vector vals;
+      memcpy(&vals, &v, sizeof(vals));
+      auto w = *reinterpret_cast<const Vector*>(norm + i);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) vals.x[j] = B(float(vals.x[j]) * inv[row] * float(w.x[j]));
+      memcpy(&v, &vals, sizeof(v));
+    }
     Mma(acc, a.x, b.x, a.y, b.y, v.x, v.y);
     Mma(acc, a.z, b.z, a.w, b.w, v.z, v.w);
   }
@@ -168,7 +198,7 @@ __global__ void DFlash2ConvPre(const B* h, const B* weight, const B* base, B* de
   __syncthreads();
   if (idx < 8 * 64) {
     int t = idx / 64, c = group * 16 + idx % 64, g = idx % 64 / 16, j = t * H + c;
-    out[j] = B(Conv(float(h[j]), t ? float(h[j - H]) : 0.f, float(coeff[t][g]),
+    out[j] = B(Conv(value(t, c), t ? value(t - 1, c) : 0.f, float(coeff[t][g]),
                     float(coeff[t][4 + g]), base, c, t));
   }
 }
@@ -275,8 +305,16 @@ int flint_dflash2_store_kv_fused(DFlash2StoreParams p, void* stream) {
 int flint_dflash2_conv_pre(const void* h, const void* weight, const void* base, void* delta,
                            void* filtered, void* stream) {
   auto s = static_cast<cudaStream_t>(stream);
-  DFlash2ConvPre<<<Groups / 4, 32 * ConvSplits * ConvWarpsPerSplit, 0, s>>>(
+  DFlash2ConvPre<false><<<Groups / 4, 32 * ConvSplits * ConvWarpsPerSplit, 0, s>>>(
       Read(h), Read(weight), Read(base), Write(delta), Write(filtered));
+  return cudaGetLastError();
+}
+int flint_dflash2_conv_pre_norm(const void* norm, const float* ss, const void* h,
+                                const void* weight, const void* base, void* delta, void* filtered,
+                                void* stream) {
+  auto s = static_cast<cudaStream_t>(stream);
+  DFlash2ConvPre<true><<<Groups / 4, 32 * ConvSplits * ConvWarpsPerSplit, 0, s>>>(
+      Read(h), Read(weight), Read(base), Write(delta), Write(filtered), Read(norm), ss);
   return cudaGetLastError();
 }
 int flint_dflash2_qkv(const void* h, const void* qw, const void* kw, const void* vw,

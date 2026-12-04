@@ -9,11 +9,13 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <span>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 #include "loader/arenas.h"
@@ -192,12 +194,29 @@ void Exl(Fixture& f, const Gemm& g, ScratchArenaView ws) {
     Compare(p + "y", out.read(), f.host<float>(p + "y"), 4e-6, 8e-7);
   }
 }
+// Dyadic samples keep data movement and the small projection oracles exact.
+// Independent seeds distinguish heads, gates, history, and adjacent token rows.
+std::vector<float> Samples(size_t n, unsigned seed, float scale = 1.f / 16) {
+  std::vector<float> v(n);
+  for (auto& x : v) {
+    seed = 1664525u * seed + 1013904223u;
+    x = (int(seed >> 27) - 16) * scale;
+  }
+  return v;
+}
+std::vector<uint16_t> BfSamples(size_t n, unsigned seed, float scale = 1.f / 16) {
+  auto src = Samples(n, seed, scale);
+  std::vector<uint16_t> v(n);
+  std::transform(src.begin(), src.end(), v.begin(), B);
+  return v;
+}
 struct MmaResult {
   std::vector<uint16_t> output;
   std::vector<float> slot_projections;
 };
 MmaResult RunMmaTile(const ExpertProjection* table, const uint16_t* input, const int* ids,
-                     const float* weights, int tokens, int tile_rows) {
+                     const float* weights, int tokens, int tile_rows,
+                     const MoeConvParams* conv = nullptr) {
   constexpr int width = 2304;
   const int rows = 8 * tokens, max_tiles = std::min(rows, rows / tile_rows + 128);
   Buffer<int> experts(rows), sources(rows), inverse(rows), tiles(max_tiles), begin(max_tiles),
@@ -208,7 +227,17 @@ MmaResult RunMmaTile(const ExpertProjection* table, const uint16_t* input, const
                        begin.get(), end.get(),     count.get(),   tokens,        tile_rows};
   Check(flint_moe_mma_layout({table, tiles.get(), begin.get(), end.get(), count.get(),
                               sources.get(), input, output.get(), width, width, projected.get()},
-                             table + 128, weights, rotated.get(), group, nullptr));
+                             table + 128, weights, rotated.get(), group, nullptr, conv));
+  if (tokens == 8 && tile_rows == 4) {
+    std::array<int, 128> hits{};
+    for (int id : experts.read()) ++hits.at(id);
+    auto jobs = tiles.read();
+    jobs.resize(count.read().front());
+    Require(
+        std::ranges::is_sorted(jobs, {}, [&](int e) { return 2 * (hits.at(e) <= 4) + !(e & 1); }),
+        "heavy MoE tiles scheduled first");
+  }
+  if (conv) return {};
   // Atomic grouping may scatter in a different order on each launch. Compare the
   // unrounded down projection by token-major slot before the final WHT and BF16 cast.
   auto projection = projected.read();
@@ -227,6 +256,51 @@ void CheckPackedMoeTiles(const ExpertProjection* table, Fixture& f) {
   const auto ids = f.host<int>("moe.top8_ids");
   const auto weights = f.host<float>("moe.weights");
   const int fixture_rows = f.entry("moe.x").shape.at(0);
+  // The Python fixture defines an RMS over four equally weighted rows. Check
+  // those four once, then require exact per-slot parity for each T=8 routing pattern.
+  Require(fixture_rows == 4, "four-row MoE reference");
+  auto oracle = RunMmaTile(table, f.data<uint16_t>("moe.x"), f.data<int>("moe.top8_ids"),
+                           f.data<float>("moe.weights"), fixture_rows, 4);
+  CompareBF("four-row compensated MoE vs golden", oracle.output, y, 0.016, 0.0003);
+  constexpr int tokens = 8;
+  for (auto sources : {std::array{0, 2, 2, 0, 0, 2, 0, 3}, std::array{0, 1, 2, 3, 3, 2, 1, 0}}) {
+    std::vector<uint16_t> input, expected;
+    std::vector<int> selected;
+    std::vector<float> scales, projections;
+    auto append = [](auto& dst, const auto& src, int row, int stride) {
+      dst.insert(dst.end(), src.begin() + row * stride, src.begin() + (row + 1) * stride);
+    };
+    for (int row : sources) {
+      append(input, x, row, width);
+      append(selected, ids, row, top_k);
+      append(scales, weights, row, top_k);
+      append(expected, oracle.output, row, width);
+      append(projections, oracle.slot_projections, row, width * top_k);
+    }
+    Buffer<uint16_t> src(input);
+    Buffer<int> routes(selected);
+    Buffer<float> probabilities(scales);
+    auto small = RunMmaTile(table, src.get(), routes.get(), probabilities.get(), tokens, 4);
+    Require(small.output == expected && small.slot_projections == projections,
+            "T=8 compensated MoE output and unrounded down projections");
+    Buffer<uint16_t> raw(small.output), w(BfSamples(4 * width, 40)), hidden(tokens * width),
+        reference(tokens * width);
+    auto history = Samples(3 * width, 41);
+    Buffer<float> state(history), partial(Samples(tokens * width, 42)), trace(11 * width),
+        ref_trace(11 * width);
+    FusedSublayerSconvParams ref{{raw.get(), w.get(), nullptr, state.get(), nullptr, tokens, width,
+                                  FLINT_BF16, FLINT_BF16, ref_trace.get()},
+                                 reference.get(),
+                                 partial.get(),
+                                 nullptr,
+                                 1};
+    Check(flint_fused_sublayer_sconv(ref, nullptr));
+    MoeConvParams conv{w.get(), state.get(), partial.get(), trace.get(), hidden.get()};
+    RunMmaTile(table, src.get(), routes.get(), probabilities.get(), tokens, 4, &conv);
+    Require(hidden.read() == reference.read() && trace.read() == ref_trace.read() &&
+                state.read() == history,
+            "FinishConv hidden, pre-commit history and rollback trace");
+  }
   uint32_t state = 5080;
   for (int tokens : {16, 256}) {
     std::vector<uint16_t> input(tokens * width), expected(tokens * width);
@@ -290,6 +364,93 @@ void DenseLayoutParity(const Exl3MatrixView& mat) {
   }
 }
 
+// Run the separate finishes and the recorded T=8 fusions on identical partials and history.
+void CheckDenseQkvFinish(DenseMmaParams p, const LayerWeightsView& layer) {
+  constexpr int t = 8, c = 1024;
+  Buffer<uint16_t> isolated(t * 8192), kv(2 * t * c), delta(BfSamples(2 * t * 32, 51)),
+      taps(BfSamples(2 * 4 * c, 53));
+  Buffer<float> state(Samples(2 * 3 * c, 52)), trace(2 * (3 + t) * c);
+  const auto history = state.read();
+  Buffer<int> pos(std::vector<int>{18432});
+  for (bool full : {false, true}) {
+    auto run = [&](bool fused) {
+      auto dst = isolated.get();
+      for (int j = 0; j < 4; ++j) {
+        p.matrix[j].output = dst;
+        dst += t * ((j == 0 || j == 3) ? 3072 : c);
+      }
+      FusedQkvPrepParams prep{.q = p.matrix[0].output,
+                              .q_scale = layer.q_l2_clip_scale,
+                              .pos_offset = 3,
+                              .full = full,
+                              .d_pos = pos.get()};
+      for (int j = 0; j < 2; ++j)
+        prep.kv[j] = {p.matrix[j + 1].output,
+                      taps.get() + j * 4 * c,
+                      delta.get() + j * t * 32,
+                      state.get() + j * 3 * c,
+                      kv.get() + j * t * c,
+                      t,
+                      c,
+                      FLINT_BF16,
+                      FLINT_BF16,
+                      trace.get() + j * (3 + t) * c};
+      Check(cudaMemset(isolated.get(), 0xff, t * 8192 * 2));
+      Check(cudaMemset(kv.get(), 0xff, 2 * t * c * 2));
+      Check(cudaMemset(trace.get(), 0xff, 2 * (3 + t) * c * sizeof(float)));
+      Check(flint_dense_qkvg(p, nullptr, fused ? &prep : nullptr));
+      if (!fused) Check(flint_fused_qkv_prep(prep, nullptr));
+      auto qg = isolated.read();
+      qg.erase(qg.begin() + t * 3072, qg.begin() + t * (3072 + 2 * c));
+      return std::tuple{qg, kv.read(), trace.read()};
+    };
+    auto reference = run(false);
+    Require(run(true) == reference && state.read() == history,
+            "DenseFinishQkv Q/K/V/gate and trace");
+  }
+}
+
+void CheckDenseOutputFinish(DenseMmaParams p, const LayerWeightsView& layer) {
+  constexpr int t = 8, h = 2304, splits = 16, queries = t * 24;
+  auto parts = Samples(splits * queries * FLINT_ATTENTION_PARTIAL, 44);
+  for (int j = 0; j < splits * queries; ++j) {
+    auto* part = parts.data() + j * FLINT_ATTENTION_PARTIAL;
+    part[1] = j < 2 * queries ? 2.f : 0.f;
+    if (!part[1]) {
+      part[0] = -INFINITY;
+      std::fill_n(part + 2, 128, std::numeric_limits<float>::quiet_NaN());
+    }
+  }
+  Buffer<float> scores(parts), state(Samples(3 * h, 45)), trace(11 * h), partial(t * h);
+  Buffer<uint16_t> combined(t * 3072), hidden(BfSamples(t * h, 46)), saved(t * h);
+  AttentionParams attn{.y = combined.get(), .scores = scores.get(), .tokens = t};
+  p.matrix[0].input = combined.get();
+  for (bool boundary : {false, true}) {
+    auto run = [&](bool fused) {
+      DenseAttentionInput dst{};
+      if (fused) dst = {p.gate, p.matrix[0].suh, p.fragments};
+      Check(flint_swa_verify_combine(attn, splits, dst, nullptr));
+      FusedSublayerSconvParams conv{{p.matrix[0].output, layer.attn_sconv, nullptr, state.get(),
+                                     nullptr, t, h, FLINT_BF16, FLINT_BF16, trace.get()},
+                                    hidden.get(),
+                                    partial.get(),
+                                    boundary ? saved.get() : nullptr,
+                                    0};
+      Check(flint_dense_output(p, nullptr, fused ? &conv : nullptr, fused));
+      if (!fused) Check(flint_fused_sublayer_sconv(conv, nullptr));
+      return std::tuple{partial.read(), trace.read(),
+                        boundary ? saved.read() : std::vector<uint16_t>{}};
+    };
+    auto reference = run(false);
+    Check(cudaMemset(partial.get(), 0xff, t * h * 4));
+    Check(cudaMemset(trace.get(), 0xff, 11 * h * 4));
+    saved.zero();
+    // Reference fragments occupy the same scratch. Force every fused lane to write its pair.
+    Check(cudaMemset(p.fragments, 0xff, t * 2 * 3072 * sizeof(uint16_t)));
+    Require(run(true) == reference, "Combine/DensePrepare, DenseFinishConv and block carry");
+  }
+}
+
 void DenseMmaGolden(const LayerWeightsView& layer, const Gemm& g, ScratchArenaView ws) {
   DenseLayoutParity(layer.q_proj);
   DenseLayoutParity(layer.o_proj);
@@ -338,6 +499,7 @@ void DenseMmaGolden(const LayerWeightsView& layer, const Gemm& g, ScratchArenaVi
     }
     Check(flint_dense_qkvg(p, nullptr));
     for (int i = 0; i < 4; ++i) check(*matrices[i], p.matrix[i], p.matrix[i].input);
+    if (t == 8) CheckDenseQkvFinish(p, layer);
     const auto& o = layer.o_proj;
     auto input = inputs.get() + 3 * t * 2304;
     p.matrix[0] = {o.trellis, o.suh, o.svh, input, projected.get()};
@@ -347,6 +509,7 @@ void DenseMmaGolden(const LayerWeightsView& layer, const Gemm& g, ScratchArenaVi
     Check(flint_gated_mul_sigmoid({input, p.gate, gated.get(), t * 3072}, nullptr));
     Check(flint_dense_output(p, nullptr));
     check(o, p.matrix[0], gated.get());
+    if (t == 8) CheckDenseOutputFinish(p, layer);
   }
 }
 
@@ -651,6 +814,28 @@ void VerifySlidingWindow(int rows) {
       for (int c = 0; c < 128; ++c)
         Require(result[(row * 24 + h) * 128 + c] == ref, "verify SWA ring, mask or sink");
     }
+  if (rows == 8) {
+    // Only the first split has fresh keys. Poison unused numerators so a
+    // stale read in Combine cannot silently produce the right output.
+    Check(cudaMemset(partials.get(), 0xff,
+                     size_t(splits) * rows * 24 * FLINT_ATTENTION_PARTIAL * sizeof(float)));
+    AttentionParams p{q.get(),   ck.get(),       cv.get(), bias.get(), sink.get(),
+                      out.get(), partials.get(), rows,     0,          window,
+                      1,         nullptr,        k.get(),  v.get()};
+    Check(flint_swa_verify_partials(p, splits, nullptr));
+    Check(flint_swa_verify_combine(p, splits, {}, nullptr));
+    auto parts = partials.read();
+    for (int split = 1; split < splits; ++split)
+      for (int query = 0; query < rows * 24; ++query) {
+        auto i = (split * rows * 24 + query) * FLINT_ATTENTION_PARTIAL;
+        Require(parts[i] == -INFINITY && parts[i + 1] == 0.f && std::isnan(parts[i + 2]),
+                "empty target SWA split");
+      }
+    auto values = out.read();
+    for (int r = 0; r < rows; ++r)
+      for (int c = 0; c < 3072; ++c)
+        Require(values[r * 3072 + c] == B(8.f * (r + 1)), "fresh-only target SWA with unit sink");
+  }
 }
 
 void SyntheticAttention() {
@@ -1060,22 +1245,6 @@ void SyntheticComposition(const Gemm& g) {
             "synthetic controller");
 }
 
-// Dyadic samples keep data movement and the small projection oracles exact.
-// Independent seeds distinguish heads, gates, history, and adjacent token rows.
-std::vector<float> Samples(size_t n, unsigned seed, float scale = 1.f / 16) {
-  std::vector<float> v(n);
-  for (auto& x : v) {
-    seed = 1664525u * seed + 1013904223u;
-    x = (int(seed >> 27) - 16) * scale;
-  }
-  return v;
-}
-std::vector<uint16_t> BfSamples(size_t n, unsigned seed, float scale = 1.f / 16) {
-  auto src = Samples(n, seed, scale);
-  std::vector<uint16_t> v(n);
-  std::transform(src.begin(), src.end(), v.begin(), B);
-  return v;
-}
 // Exercise a partial final query CTA, fresh-only keys, and both sides of a ring wrap.
 void SlidingPrefillReference() {
   constexpr int rows = 47, cap = 1024;
@@ -1121,11 +1290,18 @@ void FastResidualTest(int t) {
       merged(4 * h);
   Check(flint_merge_cross_pass_queries({qm.get(), kv.get(), merged.get(), layer, h}, nullptr));
   Buffer<char> scratch(std::max<size_t>(1, flint_block_residual_scratch_bytes(t)));
-  for (int q : {1, 3, 4}) {
+  for (int q : {1, 2, 3, 4}) {
     Buffer<float> ref(q * n), out(q * n), inv(q * t);
-    ResidualParams r{
-        blocks.get(), partial.get(), q == 4 ? merged.get() : qm.get(), ref.get(), nb, t, h, q,
-        FLINT_BF16,   FLINT_F32};
+    ResidualParams r{blocks.get(),
+                     partial.get(),
+                     (q == 2 || q == 4) ? merged.get() : qm.get(),
+                     ref.get(),
+                     nb,
+                     t,
+                     h,
+                     q,
+                     FLINT_BF16,
+                     FLINT_F32};
     if (q == 4) {
       r.partial = last.get();
       r.partial_type = FLINT_BF16;
@@ -1138,11 +1314,36 @@ void FastResidualTest(int t) {
                          .cross_pass_layer = layer,
                          .inv_rms_out = inv.get()};
     p.base.y = out.get();
-    if (q == 4) p.base.query = nullptr;
+    if (q == 2 || q == 4) p.base.query = nullptr;
     Check(flint_block_residual_fast(p, scratch.get(), nullptr));
     auto expected = ref.read();
     Compare("fast residual", out.read(), expected, 0, 0);
     Compare("residual inverse RMS", inv.read(), RowInverses(expected, h), 2e-6, 6e-7);
+    if (t == 8) {
+      // Four-row dispatch uses separate Stats/Apply kernels with the same reduction tree.
+      constexpr int half = 4;
+      Buffer<uint16_t> subset(nb * half * h);
+      Buffer<float> half_y(q * half * h), half_inv(q * half);
+      Buffer<char> half_work(flint_block_residual_scratch_bytes(half));
+      auto actual_inv = inv.read();
+      for (int first : {0, half}) {
+        auto split = p;
+        Check(cudaMemcpy2D(subset.get(), half * h * 2, blocks.get() + first * h, t * h * 2,
+                           half * h * 2, r.num_blocks, cudaMemcpyDeviceToDevice));
+        split.base.blocks = subset.get();
+        split.base.partial = q == 4 ? static_cast<const void*>(last.get() + first * h)
+                                    : static_cast<const void*>(partial.get() + first * h);
+        split.base.tokens = half;
+        split.base.y = half_y.get();
+        split.inv_rms_out = half_inv.get();
+        Check(flint_block_residual_fast(split, half_work.get(), nullptr));
+        auto inverses = half_inv.read();
+        for (int j = 0; j < q; ++j)
+          Require(std::equal(inverses.begin() + j * half, inverses.begin() + (j + 1) * half,
+                             actual_inv.begin() + j * t + first),
+                  "cluster inverse RMS tree");
+      }
+    }
     if (q == 4) continue;
     Buffer<uint16_t> normalized(q * n), reference(q * n);
     for (int j = 0; j < q; ++j) {
@@ -1155,6 +1356,14 @@ void FastResidualTest(int t) {
     p.inv_rms_out = nullptr;
     p.normalized = normalized.get();
     Check(flint_block_residual_fast(p, scratch.get(), nullptr));
+    if (t == 8) {
+      auto iv = inv.read();
+      auto weights = norms.read();
+      auto actual = normalized.read();
+      for (int j = 0; j < q * n; ++j)
+        Require(actual[j] == B(expected[j] * iv[j / h] * BFloat(weights[(j / n) * h + j % h])),
+                "cluster normalized output vs split-tree inverse RMS");
+    }
     CompareBF("residual weighted norm", normalized.read(), reference.read(), t > 16 ? 0 : 0.015625,
               t > 16 ? 0 : 0.00015);
   }
@@ -1322,6 +1531,29 @@ void MessageGateTest(const Gemm& g, int t) {
       auto actual = y.read(), expected = ref.read();
       actual.resize(gates * n);
       expected.resize(gates * n);
+      if (t == 8) {
+        // The four-row kernel keeps FP32 split partials and rounds them in UpMix.
+        // Compare both halves against the async producer's packed BF16 partials.
+        Buffer<uint16_t> split_output(gates * 4 * h);
+        for (int first : {0, 4}) {
+          auto split = p;
+          split.tokens = 4;
+          for (int j = 0; j < gates; ++j) {
+            auto& gate = split.gates[j];
+            gate.x += first * h;
+            gate.msg += first * h;
+            gate.inv_rms_x += first;
+            gate.inv_rms_msg += first;
+            gate.y_bf16 = split_output.get() + j * 4 * h;
+          }
+          Check(flint_message_gate_fused(split, work.get(), nullptr));
+          auto rows = split_output.read();
+          for (int j = 0; j < gates; ++j)
+            Require(std::equal(rows.begin() + j * 4 * h, rows.begin() + (j + 1) * 4 * h,
+                               actual.begin() + (j * 8 + first) * h),
+                    "async MsgGate packed partials");
+        }
+      }
       CompareBF("batched gate norm", actual, expected, 0.03125, 0.001);
     }
 }

@@ -6,6 +6,7 @@
 #include <type_traits>
 
 #include "attention_ops.h"
+#include "dense_prepare.cuh"
 #include "row_reduction.cuh"
 
 namespace {
@@ -249,7 +250,9 @@ __global__ void Flash(Params p, int first) {
   }
 }
 
-__global__ void Combine(const float* scores, void* y, int tokens, int splits) {
+template <bool Prepare = false>
+__global__ void Combine(const float* scores, void* y, int tokens, int splits,
+                        DenseAttentionInput dst = {}) {
   __shared__ float scales[kMaxSplits], denominator;
   int c = threadIdx.x, query = blockIdx.y * gridDim.x + blockIdx.x;
   const float* part = scores + query * FLINT_ATTENTION_PARTIAL;
@@ -270,7 +273,14 @@ __global__ void Combine(const float* scores, void* y, int tokens, int splits) {
   float sum = 0.f;
   for (int s = 0; s < splits; ++s)
     if (scales[s]) sum = fmaf(scales[s], part[s * stride + 2 + c], sum);
-  Put(y, query * 128 + c, sum / denominator);
+  if constexpr (Prepare) {
+    __shared__ B head[128];
+    head[c] = __float2bfloat16_rn(sum / denominator);
+    __syncthreads();
+    if (c < 32) flint::dense::PrepareCombined(dst, head, query);
+  } else {
+    Put(y, query * 128 + c, sum / denominator);
+  }
 }
 
 // Decode partials store a base-two log peak and an unshifted NVFP4 numerator.
@@ -340,9 +350,16 @@ __device__ void StorePair(Nvfp4AttentionParams p, int splits, int query, int cha
     *reinterpret_cast<float2*>(dst + 2 + channel) = value;
   }
 }
-__global__ void CombineNvfp4(Nvfp4AttentionParams p, int limit) {
+template <bool Prepare = false>
+__global__ void CombineNvfp4(Nvfp4AttentionParams p, int limit, DenseAttentionInput dst = {}) {
   int splits = LiveSplits(p, Position(p.position, p.d_pos, p.pos_offset), limit);
-  if (splits == 1) return;
+  if (splits == 1) {
+    if constexpr (Prepare)
+      if (threadIdx.x < 32)
+        flint::dense::PrepareCombined(dst, static_cast<const B*>(p.y) + blockIdx.x * 128,
+                                      blockIdx.x);
+    return;
+  }
   __shared__ float weight[64], factor;
   int c = threadIdx.x, query = blockIdx.x;
   const int stride = p.tokens * 24 * FLINT_ATTENTION_PARTIAL;
@@ -366,7 +383,14 @@ __global__ void CombineNvfp4(Nvfp4AttentionParams p, int limit) {
   __syncthreads();
   float sum = 0;
   for (int s = 0; s < splits; ++s) sum = fmaf(weight[s], part[s * stride + 2 + c], sum);
-  Put(p.y, query * 128 + c, sum * factor);
+  if constexpr (Prepare) {
+    __shared__ B head[128];
+    head[c] = __float2bfloat16_rn(sum * factor);
+    __syncthreads();
+    if (c < 32) flint::dense::PrepareCombined(dst, head, query);
+  } else {
+    Put(p.y, query * 128 + c, sum * factor);
+  }
 }
 
 // Permute 16-byte vectors within their original 64-byte row. This preserves
@@ -888,22 +912,75 @@ __device__ void MmaBf16(FragC& c, FragA a, FragB b) {
       : "r"(a.x[0]), "r"(a.x[1]), "r"(a.x[2]), "r"(a.x[3]), "r"(b.x[0]), "r"(b.x[1]));
 }
 
-// Two warps share each KV tile. Each warp covers sixteen (token, query-head) rows.
+template <int Keys>
+struct alignas(16) SwaTile {
+  B k[Keys][136], v[Keys][136];  // Pad one vector per row for the warp matrix loads.
+};
+
+template <bool Draft = false, int Keys>
+__device__ void StageSwaTile(SwaTile<Keys>& tile, AttentionParams p, int start, int base, int end) {
+  if constexpr (Keys == 16) {
+    int slot = start % p.capacity;
+    if (slot + Keys <= p.capacity && start + Keys <= (Draft ? end : base)) {
+      size_t first = (size_t(slot) * 8 + blockIdx.x) * 16;
+      auto* keys = static_cast<const uint4*>(p.cache_k) + first;
+      auto* values = static_cast<const uint4*>(p.cache_v) + first;
+#pragma unroll
+      for (int i = threadIdx.x; i < Keys * 16; i += 128) {
+        int row = i / 16, col = i % 16;
+        CopyAsync(&tile.k[row][8 * col], keys + row * 128 + col, 16);
+        CopyAsync(&tile.v[row][8 * col], values + row * 128 + col, 16);
+      }
+      asm volatile("cp.async.commit_group;" ::: "memory");
+      return;
+    }
+  }
+#pragma unroll
+  for (int i = threadIdx.x; i < Keys * 16; i += 128) {
+    int row = i / 16, col = i % 16;
+    int key = min(start + row, end - 1);  // Keep the source address valid even on zero-fill.
+    bool fresh = !Draft && key >= base;
+    int slot = fresh ? key - base : key % p.capacity;
+    size_t src = (size_t(slot) * 8 + blockIdx.x) * 16 + col;
+    int bytes = start + row < end ? 16 : 0;
+    CopyAsync(&tile.k[row][8 * col], static_cast<const uint4*>(fresh ? p.k_new : p.cache_k) + src,
+              bytes);
+    CopyAsync(&tile.v[row][8 * col], static_cast<const uint4*>(fresh ? p.v_new : p.cache_v) + src,
+              bytes);
+  }
+  asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+// Warps 0/2 and 1/3 process the same query rows and disjoint 64-channel PV halves.
 template <bool draft>
 __global__ void SwaDecodeMma(AttentionParams p) {
+  constexpr int Keys = 16, Columns = 8;
   constexpr int heads = draft ? 4 : 3;
-  __shared__ __align__(16) B keys[16][136], values[16][136];
+  __shared__ SwaTile<Keys> stages[2];
   int lane = threadIdx.x % 32, group = lane / 4, pair = lane % 4;
-  int row = threadIdx.x / 32 * 16 + group;
+  int row = threadIdx.x / 32 % 2 * 16 + group;
   int split = blockIdx.z, kv = blockIdx.x;
   int base = Position(p.position, p.d_pos, p.pos_offset);
   int rows = p.tokens * heads, end = base + p.tokens;
   int window = draft ? p.capacity - p.tokens : p.capacity;
   int first = max(0, base + 1 - window);
+  if (split * 16 >= end) {
+    // All live short-prefix tiles precede this split. Combine needs only the
+    // two reduction scalars; it never reads an empty numerator.
+    if (threadIdx.x < rows) {
+      int qr = threadIdx.x;
+      int idx = (qr / heads * 8 + kv) * heads + qr % heads;
+      float* out = p.scores + (split * 8 * rows + idx) * FLINT_ATTENTION_PARTIAL;
+      out[0] = -CUDART_INF_F;
+      out[1] = 0.f;
+    }
+    return;
+  }
   int query[2], pos[2];
   float peak[2], denom[2];
   FragA q[8]{};
-  FragC acc[16]{};
+  int column_base = (threadIdx.x / 64) * Columns;
+  FragC acc[Columns]{};
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     int qr = row + r * 8;
@@ -923,20 +1000,18 @@ __global__ void SwaDecodeMma(AttentionParams p) {
     }
   }
   // Anchor the reduction to absolute key tiles even when successive verify blocks overlap.
-  int first_tile = first / 16, splits = gridDim.z;
+  int first_tile = first / Keys, splits = gridDim.z;
   int tile = first_tile + (split - first_tile % splits + splits) % splits;
-  for (int start = tile * 16; start < end; start += splits * 16) {
-    for (int v = threadIdx.x; v < 16 * 16; v += blockDim.x) {
-      int key = start + v / 16;
-      bool fresh = !draft && key >= base;
-      int slot = fresh ? key - base : key % p.capacity;
-      int addr = (slot * 8 + kv) * 16 + v % 16;
-      const auto* k = static_cast<const uint4*>(fresh ? p.k_new : p.cache_k);
-      const auto* val = static_cast<const uint4*>(fresh ? p.v_new : p.cache_v);
-      reinterpret_cast<uint4*>(keys[v / 16])[v % 16] = key < end ? k[addr] : uint4{};
-      reinterpret_cast<uint4*>(values[v / 16])[v % 16] = key < end ? val[addr] : uint4{};
-    }
+  const int stride = splits * Keys;
+  int start = tile * Keys;
+  if (start < end) StageSwaTile<draft>(stages[0], p, start, base, end);
+  for (int stage = 0; start < end; start += stride, stage ^= 1) {
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    // Publish the new tile and retire every reader of the buffer we reuse next.
     __syncthreads();
+    if (start + stride < end) StageSwaTile<draft>(stages[stage ^ 1], p, start + stride, base, end);
+    const auto& keys = stages[stage].k;
+    const auto& values = stages[stage].v;
     FragC scores[2]{};
 #pragma unroll
     for (int n = 0; n < 2; ++n) {
@@ -983,11 +1058,11 @@ __global__ void SwaDecodeMma(AttentionParams p) {
       denom[r] = fmaf(denom[r], old[r], sum);
     }
 #pragma unroll
-    for (int c = 0; c < 16; ++c) {
+    for (int c = 0; c < Columns; ++c) {
       FragB val;
 #pragma unroll
       for (int k = 0; k < 2; ++k) {
-        int key = pair * 2 + k * 8, col = c * 8 + group;
+        int key = pair * 2 + k * 8, col = (column_base + c) * 8 + group;
         val.x[k] = __bfloat16_as_ushort(values[key][col]) |
                    (unsigned(__bfloat16_as_ushort(values[key + 1][col])) << 16);
       }
@@ -995,51 +1070,27 @@ __global__ void SwaDecodeMma(AttentionParams p) {
       for (int j = 0; j < 4; ++j) acc[c].x[j] *= old[j / 2];
       MmaBf16(acc[c], prob, val);
     }
-    __syncthreads();
   }
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     if (row + r * 8 >= rows) continue;
     float* out = p.scores + (split * 8 * rows + query[r]) * FLINT_ATTENTION_PARTIAL;
-    if (!pair) {
+    if (!pair && !column_base) {
       out[0] = peak[r];
       out[1] = denom[r];
     }
 #pragma unroll
-    for (int c = 0; c < 16; ++c)
+    for (int c = 0; c < Columns; ++c)
       if (denom[r]) {
-        if (draft && !(reinterpret_cast<uintptr_t>(p.scores) & 7)) {
-          *reinterpret_cast<float2*>(out + 2 + c * 8 + pair * 2) =
+        if (!(reinterpret_cast<uintptr_t>(p.scores) & 7)) {
+          *reinterpret_cast<float2*>(out + 2 + (column_base + c) * 8 + pair * 2) =
               make_float2(acc[c].x[2 * r], acc[c].x[2 * r + 1]);
         } else {
-          out[2 + c * 8 + pair * 2] = acc[c].x[2 * r];
-          out[3 + c * 8 + pair * 2] = acc[c].x[2 * r + 1];
+          out[2 + (column_base + c) * 8 + pair * 2] = acc[c].x[2 * r];
+          out[3 + (column_base + c) * 8 + pair * 2] = acc[c].x[2 * r + 1];
         }
       }
   }
-}
-
-// Four warps share 32-key K/V tiles. Each warp keeps the unnormalized PV
-// numerator for sixteen GQA rows live until it writes the final BF16 output.
-struct alignas(16) SwaTile {
-  B k[32][136], v[32][136];  // Pad one vector per row for the warp matrix loads.
-};
-
-__device__ void StageSwaTile(SwaTile& tile, AttentionParams p, int start, int base, int end) {
-#pragma unroll
-  for (int i = threadIdx.x; i < 32 * 16; i += 128) {
-    int row = i / 16, col = i % 16;
-    int key = min(start + row, end - 1);  // Keep the source address valid even on zero-fill.
-    bool fresh = key >= base;
-    int slot = fresh ? key - base : key % p.capacity;
-    size_t src = (size_t(slot) * 8 + blockIdx.x) * 16 + col;
-    int bytes = start + row < end ? 16 : 0;
-    CopyAsync(&tile.k[row][8 * col], static_cast<const uint4*>(fresh ? p.k_new : p.cache_k) + src,
-              bytes);
-    CopyAsync(&tile.v[row][8 * col], static_cast<const uint4*>(fresh ? p.v_new : p.cache_v) + src,
-              bytes);
-  }
-  asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
 __device__ unsigned Bf16Pair(float a, float b) {
@@ -1048,7 +1099,7 @@ __device__ unsigned Bf16Pair(float a, float b) {
 }
 
 __global__ void SwaPrefillMma(AttentionParams p) {
-  __shared__ SwaTile tiles[2];
+  __shared__ SwaTile<32> tiles[2];
   int lane = threadIdx.x % 32, pair = lane % 4, first = blockIdx.y * 64;
   int row = first + threadIdx.x / 32 * 16 + lane / 4;
   int base = Position(p.position, p.d_pos, p.pos_offset);
@@ -1181,12 +1232,12 @@ int LaunchFlash(Params p, int first, int splits, void* stream) {
   constexpr int group = mode == Mode::Draft ? 4 : 3;
   if (mode != Mode::Prewritten && p.sliding && p.tokens >= 2 && p.tokens <= 8 && splits > 1 &&
       !first && !p.match_batched_reductions)
-    SwaDecodeMma<mode == Mode::Draft><<<dim3(8, 1, splits), 64, 0, s>>>(p);
+    SwaDecodeMma<mode == Mode::Draft><<<dim3(8, 1, splits), 128, 0, s>>>(p);
   else
     Flash<mode><<<grid, rows * group * 32, 0, s>>>(p, first);
   auto status = cudaGetLastError();
   if (status || splits == 1) return status;
-  Combine<<<dim3(8 * group, p.tokens), 128, 0, s>>>(p.scores, p.y, p.tokens, splits);
+  Combine<false><<<dim3(8 * group, p.tokens), 128, 0, s>>>(p.scores, p.y, p.tokens, splits);
   return cudaGetLastError();
 }
 __global__ void Gate(GateMulParams p) {
@@ -1220,6 +1271,21 @@ int flint_target_attention_splits(int capacity, int tokens, int sliding,
 }
 int flint_bidirectional_attention(AttentionParams p, int first, int splits, void* s) {
   return LaunchFlash<Mode::Draft>(p, first, splits, s);
+}
+int flint_swa_verify_partials(AttentionParams p, int splits, void* stream) {
+  if (p.tokens != 8 || !p.sliding || !p.scores || !p.k_new || !p.v_new || splits <= 1 ||
+      splits > kMaxSplits || p.match_batched_reductions)
+    return cudaErrorInvalidValue;
+  SwaDecodeMma<false><<<dim3(8, 1, splits), 128, 0, static_cast<cudaStream_t>(stream)>>>(p);
+  return cudaGetLastError();
+}
+int flint_swa_verify_combine(AttentionParams p, int splits, DenseAttentionInput dst, void* stream) {
+  auto s = static_cast<cudaStream_t>(stream);
+  if (dst.fragments)
+    Combine<true><<<dim3(24, p.tokens), 128, 0, s>>>(p.scores, p.y, p.tokens, splits, dst);
+  else
+    Combine<false><<<dim3(24, p.tokens), 128, 0, s>>>(p.scores, p.y, p.tokens, splits);
+  return cudaGetLastError();
 }
 int flint_attention_forward(AttentionParams p, void* s) {
   if (p.tokens < 1 || p.position < 0 || p.capacity < 1 ||
@@ -1258,7 +1324,7 @@ int flint_attention_nvfp4_splits(int tokens, int capacity) {
                           : std::max(kPrefillSplits, std::min(8, (11 + qtiles - 1) / qtiles));
   return std::min(tiles, PrefillLimit(capacity - tokens, limit));
 }
-int flint_attention_forward_nvfp4(Nvfp4AttentionParams p, void* s) {
+static int ForwardNvfp4(Nvfp4AttentionParams p, DenseAttentionInput dst, void* s) {
   if (!p.q || !p.cache_k || !p.cache_v || !p.scale_k || !p.scale_v || !p.rel || !p.sink || !p.y ||
       p.tokens < 1 || p.capacity < 1 || p.position < 0 || p.position > p.capacity - p.tokens)
     return cudaErrorInvalidValue;
@@ -1274,6 +1340,18 @@ int flint_attention_forward_nvfp4(Nvfp4AttentionParams p, void* s) {
     Nvfp4DecodeMma<<<dim3(8, 1, splits), 128, 0, stream>>>(p);
   auto status = cudaGetLastError();
   if (status || splits == 1) return status;
-  CombineNvfp4<<<24 * p.tokens, 128, 0, stream>>>(p, splits);
+  if (dst.fragments)
+    CombineNvfp4<true><<<24 * p.tokens, 128, 0, stream>>>(p, splits, dst);
+  else
+    CombineNvfp4<false><<<24 * p.tokens, 128, 0, stream>>>(p, splits);
   return cudaGetLastError();
+}
+int flint_attention_forward_nvfp4(Nvfp4AttentionParams p, void* stream) {
+  return ForwardNvfp4(p, {}, stream);
+}
+int flint_attention_verify_nvfp4_prepared(Nvfp4AttentionParams p, DenseAttentionInput dst,
+                                          void* stream) {
+  if (p.tokens != 8 || !p.scores || !dst.fragments || !dst.suh || !dst.gate)
+    return cudaErrorInvalidValue;
+  return ForwardNvfp4(p, dst, stream);
 }

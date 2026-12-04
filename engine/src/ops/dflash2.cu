@@ -77,7 +77,7 @@ int flint_dflash2_block_attention(DraftKv cache, const void* q, void* out, float
                                   size_t workspace_bytes, int ctx, void* stream,
                                   const int32_t* d_ctx) {
   constexpr size_t split_bytes = 8 * 32 * FLINT_ATTENTION_PARTIAL * sizeof(float);
-  // The full drafter window uses 256 two-warp CTAs. Retain support for
+  // The full drafter window uses 256 four-warp CTAs. Retain support for
   // callers with only the original split workspace.
   int splits = workspace_bytes >= 32 * split_bytes ? 32 : flint_attention_splits(cache.capacity);
   size_t bytes = splits * split_bytes;
@@ -112,35 +112,73 @@ __global__ void GroupedConv(const B* input, const B* delta, const B* base, int s
 
 // Each tile emits its best 16. Packed keys order BF16 values and then inverted IDs.
 constexpr int kTileSize = 1024, kVocab = 200058;
+static_assert(kVocab < (1 << 18) && kTileSize == 1024);
 constexpr int kFirstTiles = (kVocab + kTileSize - 1) / kTileSize;
 constexpr int kMergeTiles = (kFirstTiles * kSelectorTopK + kTileSize - 1) / kTileSize;
-template <bool first, bool final>
-__global__ void TopTiles(const B* logits, const uint64_t* input, int width, uint64_t* output,
-                         ForwardDraftResult* result, float* unary) {
+// Within a 1024-row tile, ten ID bits suffice to break even exact BF16 ties.
+__global__ void TopTilesLocal(const B* logits, uint64_t* output) {
+  using Sort = cub::BlockRadixSort<unsigned, 128, 8>;
+  __shared__ typename Sort::TempStorage tmp;
+  unsigned keys[8];
+  int first = blockIdx.x * kTileSize;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    int local = threadIdx.x + i * 128, col = first + local;
+    unsigned key = 0;
+    if (col < kVocab) {
+      unsigned bits = __bfloat16_as_ushort(logits[blockIdx.y * kVocab + col]);
+      if ((bits & 0x7fff) == 0) bits = 0;
+      unsigned ordered = bits ^ ((bits & 0x8000) ? 0xffff : 0x8000);
+      key = (ordered << 10) | (1023 - local);
+    }
+    keys[i] = key;
+  }
+  Sort(tmp).SortDescendingBlockedToStriped(keys, 0, 26);
+  if (threadIdx.x < 16) {
+    unsigned id = first + 1023 - (keys[0] & 1023);
+    output[(blockIdx.y * gridDim.x + blockIdx.x) * 16 + threadIdx.x] =
+        (uint64_t(keys[0] >> 10) << 18) | ((~id) & 0x3ffffu);
+  }
+}
+// The next pass merges at most 64 sorted tile lists. Eighteen ID bits cover
+// the vocabulary, so the packed ordering key uses 34 significant bits.
+__global__ void MergeTiles(const uint64_t* input, int width, uint64_t* output) {
   using Sort = cub::BlockRadixSort<uint64_t, 128, 8>;
   __shared__ typename Sort::TempStorage tmp;
   uint64_t keys[8];
+#pragma unroll
   for (int i = 0; i < 8; ++i) {
-    int col = blockIdx.x * kTileSize + threadIdx.x + i * 128;
-    keys[i] = 0;
-    if (col >= width) continue;
-    if constexpr (first) {
-      unsigned bits = __bfloat16_as_ushort(logits[blockIdx.y * width + col]);
-      if ((bits & 0x7fff) == 0) bits = 0;
-      unsigned ordered = bits ^ ((bits & 0x8000) ? 0xffff : 0x8000);
-      keys[i] = (uint64_t(ordered) << 32) | (~uint32_t(col));
-    } else
-      keys[i] = input[blockIdx.y * width + col];
+    int col = blockIdx.x * kTileSize + threadIdx.x + 128 * i;
+    keys[i] = col < width ? input[blockIdx.y * width + col] : 0;
   }
-  Sort(tmp).SortDescendingBlockedToStriped(keys);
-  if (threadIdx.x < 16) {
-    int dest = (blockIdx.y * gridDim.x + blockIdx.x) * 16 + threadIdx.x;
-    if constexpr (final) {
-      int id = ~uint32_t(keys[0]);
-      result->candidate_ids[dest] = id;
-      unary[dest] = float(logits[blockIdx.y * kVocab + id]);
-    } else
-      output[dest] = keys[0];
+  Sort(tmp).SortDescendingBlockedToStriped(keys, 0, 34);
+  if (threadIdx.x < 16) output[(blockIdx.y * gridDim.x + blockIdx.x) * 16 + threadIdx.x] = keys[0];
+}
+__device__ uint64_t MergeSorted16(const uint64_t* lists) {
+  int lane = threadIdx.x % 32;
+  uint64_t v = lists[lane < 16 ? lane : 47 - lane];
+#pragma unroll
+  for (int stride = 16; stride; stride /= 2) {
+    uint64_t peer = __shfl_xor_sync(~0u, v, stride);
+    v = (lane & stride) ? min(v, peer) : max(v, peer);
+  }
+  return v;
+}
+__global__ void TopWarp(const B* logits, const uint64_t* input, ForwardDraftResult* result,
+                        float* unary) {
+  static_assert(kMergeTiles == 4);
+  int t = blockIdx.x, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  __shared__ uint64_t winners[32];
+  uint64_t v = MergeSorted16(input + t * 64 + warp * 32);
+  if (lane < 16) winners[warp * 16 + lane] = v;
+  __syncthreads();
+  if (!warp) {
+    v = MergeSorted16(winners);
+    if (lane < 16) {
+      int id = (~uint32_t(v)) & 0x3ffffu;
+      result->candidate_ids[t * 16 + lane] = id;
+      unary[t * 16 + lane] = float(logits[t * kVocab + id]);
+    }
   }
 }
 __global__ void Edges(const B* proj, const B* a, const B* b, const ForwardDraftSpec* spec,
@@ -211,12 +249,10 @@ int flint_dflash2_select(const void* logits, const void* projected, const void* 
   auto s = static_cast<cudaStream_t>(stream);
   auto stage2 = scratch + kDraftTokens * kFirstTiles * kSelectorTopK;
   auto raw = static_cast<const B*>(logits);
-  TopTiles<true, false><<<dim3(kFirstTiles, kDraftTokens), 128, 0, s>>>(raw, nullptr, kVocab,
-                                                                        scratch, result, unary);
-  TopTiles<false, false><<<dim3(kMergeTiles, kDraftTokens), 128, 0, s>>>(
-      raw, scratch, kFirstTiles * kSelectorTopK, stage2, result, unary);
-  TopTiles<false, true>
-      <<<dim3(1, 7), 128, 0, s>>>(raw, stage2, kMergeTiles * kSelectorTopK, nullptr, result, unary);
+  TopTilesLocal<<<dim3(kFirstTiles, kDraftTokens), 128, 0, s>>>(raw, scratch);
+  MergeTiles<<<dim3(kMergeTiles, kDraftTokens), 128, 0, s>>>(scratch, kFirstTiles * kSelectorTopK,
+                                                             stage2);
+  TopWarp<<<7, 64, 0, s>>>(raw, stage2, result, unary);
   Edges<<<dim3(16, 16, 7), 32, 0, s>>>(
       static_cast<const B*>(projected), static_cast<const B*>(predecessor),
       static_cast<const B*>(successor), spec, result, unary, scores);
