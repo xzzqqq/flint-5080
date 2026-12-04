@@ -78,11 +78,13 @@ void RunExl3Linear(const Gemm& g, ScratchArenaView scratch, const Exl3MatrixView
       flint_wht128_scale_out_split({projected, mat.svh, y, rows, n, FLINT_F32, output}, splits, s));
 }
 namespace {
-int AttentionSplits(const KvStateArenaView& cache, bool full, int rows, int position) {
+int AttentionSplits(const KvStateArenaView& cache, bool full, int rows, int position,
+                    bool match_batched_reductions) {
   if (full && cache.full_kv_format == FLINT_KV_NVFP4)
     return flint_attention_nvfp4_splits(
         rows, rows > 8 && position >= 0 ? position + rows : cache.max_full_seq_len);
-  return flint_attention_splits(full ? cache.max_full_seq_len : cache.swa_window);
+  return flint_target_attention_splits(full ? cache.max_full_seq_len : cache.swa_window, rows,
+                                       !full, match_batched_reductions);
 }
 
 constexpr int kCombinedWidth = 2 * (model::kQDim + model::kKvDim);
@@ -146,7 +148,8 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
   auto project = [&](const void* input, const void* weight, void* output, int m, int n, int k,
                      bool transpose) {
     // Small BF16 prefill projections use the reference eight-row reduction.
-    if (t > 8 && (cache.full_kv_format == FLINT_KV_NVFP4 || m > model::kAttentionChunkTokens))
+    if ((fused && t > 16) ||
+        (t > 8 && (cache.full_kv_format == FLINT_KV_NVFP4 || m > model::kAttentionChunkTokens)))
       g.Multiply(input, weight, output, m, n, k, FLINT_BF16, FLINT_BF16, transpose);
     else
       RunParityRowMatmul(g, ws.rest, input, weight, output, m, n, k, FLINT_BF16, FLINT_BF16,
@@ -259,7 +262,8 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
     project(b.q, l.attn_sink_proj, sink, t, model::kNumQHeads, model::kHiddenSize, true);
   }
   branch.Join();
-  int splits = AttentionSplits(cache, full, t, b.d_pos ? -1 : b.position);
+  int splits =
+      AttentionSplits(cache, full, t, b.d_pos ? -1 : b.position, g.match_batched_reductions());
   // Partials are dead before the output projections reuse this workspace.
   ScratchWorkspace attention_ws(ws.rest);
   float* partials = splits == 1 ? nullptr
@@ -303,7 +307,7 @@ void Attention(const Gemm& g, ScratchArenaView scratch, const LayerWeightsView& 
       b.visit.kv_slot_idx >= (full ? cache.num_full_visits : cache.num_swa_visits))
     throw std::invalid_argument("invalid attention batch or visit");
   // Match the verify GEMM shapes and attention reduction throughout diagnostic prefill.
-  const int chunk_limit = g.match_batched_reductions() ? 8 : 256;
+  const int chunk_limit = g.match_batched_reductions() ? 8 : 1024;
   const bool fast = !g.match_batched_reductions();
   const bool dense_mma = fast && l.q_proj.trellis_segmented;
   const bool small_bf16 = fast && t <= 16;
@@ -311,7 +315,7 @@ void Attention(const Gemm& g, ScratchArenaView scratch, const LayerWeightsView& 
     int count = std::min(chunk_limit, t - row);
     while (count > 8 &&
            AttentionWorkspaceBytes(
-               count, AttentionSplits(cache, full, count, b.d_pos ? -1 : b.position + row),
+               count, AttentionSplits(cache, full, count, b.d_pos ? -1 : b.position + row, !fast),
                dense_mma, fast && full, b.dual && dense_mma && small_bf16) > scratch.bytes)
       count = (count - 1) / 8 * 8;
     size_t offset = size_t(row) * model::kHiddenSize;
@@ -407,19 +411,40 @@ void RunBlockResidual(const Gemm& g, ScratchArenaView, ResidualParams p) {
   CheckCuda(flint_block_residual_fused(p, 0, g.stream()));
 }
 void RunMessageGate(const Gemm& g, ScratchArenaView w, const ControllerWeightsView& ctl,
-                    const float* x, const float* msg, float* y, int t) {
+                    const float* x, const float* msg, float* y, int t, const float* x_inv,
+                    const float* msg_inv, const void* norm_weight, void* norm_out) {
   ScratchWorkspace ws(w);
   auto prep = ws.Take<uint16_t>(size_t(t) * model::kMessageGateInDim),
        z = ws.Take<uint16_t>(t * model::kLoopGateRank);
   auto forget = ws.Take<float>(size_t(t) * model::kHiddenSize),
        gain = ws.Take<float>(size_t(t) * model::kHiddenSize);
-  CheckCuda(flint_message_gate_prep({x, msg, prep, t, model::kHiddenSize}, g.stream()));
-  RunParityRowMatmul(g, ws.rest, prep, ctl.down_weight, z, t, model::kLoopGateRank,
-                     model::kMessageGateInDim, FLINT_BF16, FLINT_BF16, true);
-  RunFp32Linear(g, ws.rest, z, FLINT_BF16, ctl.forget_weight, FLINT_BF16, forget, t,
-                model::kHiddenSize, model::kLoopGateRank);
-  RunFp32Linear(g, ws.rest, z, FLINT_BF16, ctl.gain_weight, FLINT_BF16, gain, t, model::kHiddenSize,
-                model::kLoopGateRank);
+  const PrepParams inputs{x, msg, prep, t, model::kHiddenSize};
+  if (t > 16 && !g.match_batched_reductions()) {
+    if (x_inv && msg_inv)
+      CheckCuda(flint_message_gate_prep_with_inv(inputs, x_inv, msg_inv, g.stream()));
+    else
+      CheckCuda(flint_message_gate_prep(inputs, g.stream()));
+    g.Multiply(prep, ctl.down_weight, z, t, model::kLoopGateRank, model::kMessageGateInDim,
+               FLINT_BF16, FLINT_BF16, true);
+    g.Multiply(z, ctl.forget_weight, forget, t, model::kHiddenSize, model::kLoopGateRank,
+               FLINT_BF16, FLINT_F32, true);
+    g.Multiply(z, ctl.gain_weight, gain, t, model::kHiddenSize, model::kLoopGateRank, FLINT_BF16,
+               FLINT_F32, true);
+    if (norm_weight && norm_out) {
+      CheckCuda(flint_message_gate_mix_norm({x, msg, forget, gain, y, t * model::kHiddenSize},
+                                            norm_weight, norm_out, t, model::kHiddenSize,
+                                            g.stream()));
+      return;
+    }
+  } else {
+    CheckCuda(flint_message_gate_prep(inputs, g.stream()));
+    RunParityRowMatmul(g, ws.rest, prep, ctl.down_weight, z, t, model::kLoopGateRank,
+                       model::kMessageGateInDim, FLINT_BF16, FLINT_BF16, true);
+    RunFp32Linear(g, ws.rest, z, FLINT_BF16, ctl.forget_weight, FLINT_BF16, forget, t,
+                  model::kHiddenSize, model::kLoopGateRank);
+    RunFp32Linear(g, ws.rest, z, FLINT_BF16, ctl.gain_weight, FLINT_BF16, gain, t,
+                  model::kHiddenSize, model::kLoopGateRank);
+  }
   CheckCuda(flint_message_gate_mix({x, msg, forget, gain, y, t * model::kHiddenSize}, g.stream()));
 }
 void RunSparseMoeBlock(const Gemm& g, ScratchArenaView w, const LayerWeightsView& l, const void* x,

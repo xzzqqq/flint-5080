@@ -1019,10 +1019,163 @@ __global__ void SwaDecodeMma(AttentionParams p) {
   }
 }
 
+// Four warps share 32-key K/V tiles. Each warp keeps the unnormalized PV
+// numerator for sixteen GQA rows live until it writes the final BF16 output.
+struct alignas(16) SwaTile {
+  B k[32][136], v[32][136];  // Pad one vector per row for the warp matrix loads.
+};
+
+__device__ void StageSwaTile(SwaTile& tile, AttentionParams p, int start, int base, int end) {
+#pragma unroll
+  for (int i = threadIdx.x; i < 32 * 16; i += 128) {
+    int row = i / 16, col = i % 16;
+    int key = min(start + row, end - 1);  // Keep the source address valid even on zero-fill.
+    bool fresh = key >= base;
+    int slot = fresh ? key - base : key % p.capacity;
+    size_t src = (size_t(slot) * 8 + blockIdx.x) * 16 + col;
+    int bytes = start + row < end ? 16 : 0;
+    CopyAsync(&tile.k[row][8 * col], static_cast<const uint4*>(fresh ? p.k_new : p.cache_k) + src,
+              bytes);
+    CopyAsync(&tile.v[row][8 * col], static_cast<const uint4*>(fresh ? p.v_new : p.cache_v) + src,
+              bytes);
+  }
+  asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+__device__ unsigned Bf16Pair(float a, float b) {
+  return __bfloat16_as_ushort(__float2bfloat16_rn(a)) |
+         (unsigned(__bfloat16_as_ushort(__float2bfloat16_rn(b))) << 16);
+}
+
+__global__ void SwaPrefillMma(AttentionParams p) {
+  __shared__ SwaTile tiles[2];
+  int lane = threadIdx.x % 32, pair = lane % 4, first = blockIdx.y * 64;
+  int row = first + threadIdx.x / 32 * 16 + lane / 4;
+  int base = Position(p.position, p.d_pos, p.pos_offset);
+  int begin = max(0, base + first / 3 + 1 - p.capacity);
+  int end = base + min(p.tokens, (first + 63) / 3 + 1);
+  int query[2], pos[2];
+  FragA q[8]{};
+  float peak[2], denom[2] = {1.f, 1.f};
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    int qr = row + 8 * r;
+    query[r] = qr < p.tokens * 3 ? QueryIndex(qr) : -1;
+    pos[r] = base + qr / 3;
+    peak[r] = query[r] >= 0 ? Get(p.sink, query[r]) : 0.f;
+    if (query[r] >= 0) {
+      auto* input = static_cast<const unsigned*>(p.q) + query[r] * 64 + pair;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        q[k].x[r] = input[k * 8];
+        q[k].x[r + 2] = input[k * 8 + 4];
+      }
+    }
+  }
+  FragC acc[16]{};
+  StageSwaTile(tiles[0], p, begin, base, end);
+  for (int start = begin, stage = 0; start < end; start += 32, stage ^= 1) {
+    if (start + 32 < end)
+      StageSwaTile(tiles[stage ^ 1], p, start + 32, base, end);
+    else
+      asm volatile("cp.async.commit_group;" ::: "memory");
+    asm volatile("cp.async.wait_group 1;" ::: "memory");
+    __syncthreads();
+    const auto& tile = tiles[stage];
+    FragC scores[4]{};
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+#pragma unroll
+      for (int n = 0; n < 4; ++n) {
+        FragB key;
+        auto* ptr = &tile.k[n * 8 + lane % 8][k * 16 + (lane / 8 % 2) * 8];
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                     : "=r"(key.x[0]), "=r"(key.x[1])
+                     : "r"(uint32_t(__cvta_generic_to_shared(ptr)))
+                     : "memory");
+        MmaBf16(scores[n], q[k], key);
+      }
+    }
+    // A second BF16 term retains the low bits of the FP32 softmax weight for PV.
+    FragA prob[2], residual[2];
+    float old[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      float next = peak[r];
+#pragma unroll
+      for (int n = 0; n < 4; ++n) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          int dist = pos[r] - (start + n * 8 + pair * 2 + j);
+          auto& score = scores[n].x[r * 2 + j];
+          if (query[r] < 0 || dist < 0 || dist >= p.capacity)
+            score = -CUDART_INF_F;
+          else
+            score = Round(Round(Round(score) * 0.08838834764831845f) +
+                          (dist < 1024 ? Get(p.rel, query[r] * 1024 + dist) : 0.f));
+          next = fmaxf(next, score);
+        }
+      }
+      next = fmaxf(next, __shfl_xor_sync(~0u, next, 1));
+      next = fmaxf(next, __shfl_xor_sync(~0u, next, 2));
+      float safe = next == -CUDART_INF_F ? 0.f : next;
+      old[r] = expf(peak[r] - safe);
+      peak[r] = next;
+      float sum = 0.f;
+#pragma unroll
+      for (int n = 0; n < 4; ++n) {
+        float a = expf(scores[n].x[r * 2] - safe), b = expf(scores[n].x[r * 2 + 1] - safe);
+        sum += a + b;
+        prob[n / 2].x[(n % 2) * 2 + r] = Bf16Pair(a, b);
+        residual[n / 2].x[(n % 2) * 2 + r] = Bf16Pair(a - Round(a), b - Round(b));
+      }
+      sum += __shfl_xor_sync(~0u, sum, 1);
+      sum += __shfl_xor_sync(~0u, sum, 2);
+      denom[r] = fmaf(denom[r], old[r], sum);
+    }
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+      FragC panel{};
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        FragB value;
+        auto* ptr = &tile.v[k * 16 + lane % 16][c * 8];
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                     : "=r"(value.x[0]), "=r"(value.x[1])
+                     : "r"(uint32_t(__cvta_generic_to_shared(ptr)))
+                     : "memory");
+        MmaBf16(panel, residual[k], value);
+        MmaBf16(panel, prob[k], value);
+      }
+#pragma unroll
+      for (int j = 0; j < 4; ++j) acc[c].x[j] = fmaf(acc[c].x[j], old[j / 2], panel.x[j]);
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    if (query[r] < 0) continue;
+    auto* out = static_cast<unsigned*>(p.y) + query[r] * 64 + pair;
+#pragma unroll
+    for (int c = 0; c < 16; ++c)
+      out[4 * c] = Bf16Pair(acc[c].x[2 * r] / denom[r], acc[c].x[2 * r + 1] / denom[r]);
+  }
+}
+
+bool UseSwaPrefillMma(int tokens, int sliding, int match_batched_reductions) {
+  return sliding && tokens > 8 && !match_batched_reductions;
+}
+
 template <Mode mode, class Params>
 int LaunchFlash(Params p, int first, int splits, void* stream) {
   if (splits < 1 || splits > kMaxSplits) return cudaErrorInvalidValue;
   auto s = static_cast<cudaStream_t>(stream);
+  if constexpr (mode == Mode::Target) {
+    if (UseSwaPrefillMma(p.tokens, p.sliding, p.match_batched_reductions)) {
+      SwaPrefillMma<<<dim3(8, (3 * p.tokens + 63) / 64), 128, 0, s>>>(p);
+      return cudaGetLastError();
+    }
+  }
   int rows = p.tokens < kQueryTile ? p.tokens : kQueryTile;
   dim3 grid(8, (p.tokens + kQueryTile - 1) / kQueryTile, splits);
   constexpr int group = mode == Mode::Draft ? 4 : 3;
@@ -1059,6 +1212,12 @@ int flint_kv_cache_write(CacheParams p, void* s) {
   return cudaGetLastError();
 }
 int flint_attention_splits(int capacity) { return capacity > 8192 ? kMaxSplits : 16; }
+int flint_target_attention_splits(int capacity, int tokens, int sliding,
+                                  int match_batched_reductions) {
+  return UseSwaPrefillMma(tokens, sliding, match_batched_reductions)
+             ? 1
+             : flint_attention_splits(capacity);
+}
 int flint_bidirectional_attention(AttentionParams p, int first, int splits, void* s) {
   return LaunchFlash<Mode::Draft>(p, first, splits, s);
 }
@@ -1067,7 +1226,8 @@ int flint_attention_forward(AttentionParams p, void* s) {
       (!p.sliding && p.position > p.capacity - p.tokens) || bool(p.k_new) != bool(p.v_new))
     return cudaErrorInvalidValue;
   if (!p.k_new) return LaunchFlash<Mode::Prewritten>(p, 0, 1, s);
-  int splits = flint_attention_splits(p.capacity);
+  int splits =
+      flint_target_attention_splits(p.capacity, p.tokens, p.sliding, p.match_batched_reductions);
   if (splits > 1 && !p.scores) return cudaErrorInvalidValue;
   return LaunchFlash<Mode::Target>(p, 0, splits, s);
 }

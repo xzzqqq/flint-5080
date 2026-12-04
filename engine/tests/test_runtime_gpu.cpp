@@ -85,7 +85,7 @@ T Counter(EngineHandle* e, const char* key);
 void ConfigSmoke() {
   auto defaults = RuntimeConfig::Parse("{}");
   Require(defaults.model_dir.empty() && !defaults.max_context &&
-              defaults.prefill_chunk_size == 256 && defaults.spec_verify_len == 8 &&
+              defaults.prefill_chunk_size == 1024 && defaults.spec_verify_len == 8 &&
               !defaults.match_batched_reductions && defaults.use_speculative &&
               defaults.use_cuda_graph && defaults.full_kv_format == FLINT_KV_NVFP4 &&
               defaults.prefix_cache_slots == 0 && defaults.scratch_bytes == (450ull << 20) &&

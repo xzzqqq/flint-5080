@@ -183,12 +183,136 @@ __global__ void __launch_bounds__(kBlockThreads, RowGroups == 1 ? 8 : 3)
   }
 }
 
+// Each lane needs the preceding 16 trellis bits and up to 4*K2 more.
+// Three-bit weights fit in two words at every lane offset. At 3.5 bits a
+// window can reach a third word, already loaded by another lane.
+template <int K2>
+__device__ void DecodePrefill(unsigned prev, unsigned cur, int next_lane, unsigned (&a)[4]) {
+  int shift = (threadIdx.x % 32 * (4 * K2) + 16) % 32;
+  unsigned first = __funnelshift_l(cur, prev, shift);
+  unsigned last;
+  if constexpr (K2 == 6) {
+    last = cur << shift;
+  } else {
+    unsigned next = __shfl_sync(0xffffffff, cur, next_lane);
+    last = __funnelshift_l(next, cur, shift);
+  }
+#pragma unroll
+  for (int pair = 0; pair < 4; ++pair) {
+    unsigned bits[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      int advance = (2 * pair + i + 1) * K2 / 2;
+      unsigned code =
+          advance <= 16 ? first >> (16 - advance) : __funnelshift_l(last, first, advance - 16);
+      bits[i] = __dp4a((code & 0xffff) * 0x83DCD12Du, 0x01010101u, 0x6400u);
+    }
+    unsigned sums = __byte_perm(bits[0], bits[1], 0x5410);
+    asm("fma.rn.f16x2 %0,%1,%2,%3;"
+        : "=r"(a[pair])
+        : "r"(sums), "r"(0x1eee1eeeu), "r"(0xc931c931u));
+  }
+}
+
+template <int Pack>
+struct alignas(Pack * sizeof(unsigned)) TrellisWords {
+  unsigned v[Pack];
+};
+
+template <int K2, int K, int TileRows>
+__device__ void ProjectPrefill(MoeMmaParams p, ExpertProjection expert, int begin, int rows,
+                               int tile) {
+  constexpr int row_groups = TileRows / 8;
+  constexpr int pack = K / flint::exl3::kMoePackChannels;
+  constexpr int tiles = kMoeGroupsPerSegment * pack;
+  constexpr int words = 4 * K2;
+  constexpr int drain = flint::exl3::kPrefillHalfDrain;
+  const int lane = threadIdx.x % 32, word = (lane * words + 16) / 32;
+  // First lane whose current word follows ours, wrapping at the trellis boundary.
+  const int next_lane = (((word + 1) * 32 - 16 + words - 1) / words) % 32;
+  int offset[row_groups];
+#pragma unroll
+  for (int g = 0; g < row_groups; ++g) {
+    int row = begin + min(8 * g + lane / 4, rows - 1);
+    if constexpr (K == kHiddenWidth) row = p.source_rows[row];
+    offset[g] = row * (K / 4) + lane % 4;
+  }
+  float sum[row_groups][4] = {};
+#pragma unroll 1
+  for (int seg = 0; seg < kMoeSegments; ++seg) {
+    float acc[row_groups][4] = {};
+    unsigned chunk[row_groups][2] = {};
+#pragma unroll
+    for (int k = 0; k < kMoeGroupsPerSegment; ++k) {
+      const auto* weights = reinterpret_cast<const TrellisWords<pack>*>(expert.trellis) +
+                            ((seg * (kHiddenWidth / 16) + tile) * kMoeGroupsPerSegment + k) * words;
+      auto prev = weights[word ? word - 1 : words - 1], cur = weights[word];
+#pragma unroll
+      for (int t = 0; t < pack; ++t) {
+        unsigned a[4];
+        DecodePrefill<K2>(prev.v[t], cur.v[t], next_lane, a);
+#pragma unroll
+        for (int g = 0; g < row_groups; ++g) {
+          int kt = (seg * kMoeGroupsPerSegment + k) * pack + t;
+          uint2 v = static_cast<const uint2*>(p.input)[offset[g] + kt * 4];
+          unsigned b[2] = {v.x, v.y};
+          flint::exl3::ApplyMmaHalf(a, b, chunk[g]);
+        }
+        if ((k * pack + t + 1) % drain == 0 || k * pack + t == tiles - 1) {
+#pragma unroll
+          for (int g = 0; g < row_groups; ++g) flint::exl3::DrainMmaHalf(chunk[g], acc[g]);
+        }
+      }
+    }
+#pragma unroll
+    for (int g = 0; g < row_groups; ++g) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) sum[g][j] += acc[g][j];
+    }
+  }
+#pragma unroll
+  for (int g = 0; g < row_groups; ++g) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      int row = 8 * g + lane % 4 * 2 + j % 2, col = tile * 16 + lane / 4 + j / 2 * 8;
+      if (row < rows) p.projected[size_t(begin + row) * kHiddenWidth + col] = sum[g][j];
+    }
+  }
+}
+
+constexpr int kPrefillWarps = 8;
+constexpr int kPrefillThreads = kPrefillWarps * 32;
 template <int K>
-void LaunchProjection(MoeMmaParams p, int tile_rows, cudaStream_t stream) {
-  if (tile_rows == 4)
-    GroupedMoeMma<K, 1><<<kPersistentBlocks, kBlockThreads, 0, stream>>>(p);
+__global__ void __launch_bounds__(kPrefillThreads, 2) GroupedMoePrefill(MoeMmaParams p) {
+  const int job = blockIdx.y;
+  if (job >= *p.num_tiles) return;
+  int begin = p.tile_begin[job], rows = p.tile_end[job] - begin;
+  ExpertProjection expert = p.table[p.tile_expert[job]];
+  int tile = blockIdx.x * kPrefillWarps + threadIdx.x / 32;
+  auto project = [&]<int K2>() {
+    if (rows <= 8)
+      ProjectPrefill<K2, K, 8>(p, expert, begin, rows, tile);
+    else if (rows <= 16)
+      ProjectPrefill<K2, K, 16>(p, expert, begin, rows, tile);
+    else
+      ProjectPrefill<K2, K, kMoeMmaPrefillRows>(p, expert, begin, rows, tile);
+  };
+  if (expert.k2 == 6)
+    project.template operator()<6>();
   else
-    GroupedMoeMma<K, kMoeMmaPrefillRows / 4><<<kPersistentBlocks, kBlockThreads, 0, stream>>>(p);
+    project.template operator()<7>();
+}
+
+template <int K>
+void LaunchProjection(MoeMmaParams p, MoeGroupParams group, cudaStream_t stream) {
+  if (group.tile_rows == 4) {
+    GroupedMoeMma<K, 1><<<kPersistentBlocks, kBlockThreads, 0, stream>>>(p);
+  } else {
+    int max_tiles = group.tokens * 8 / group.tile_rows + 128;
+    static_assert(kHiddenWidth % (16 * kPrefillWarps) == 0);
+    dim3 grid(kHiddenWidth / (16 * kPrefillWarps), max_tiles);
+    GroupedMoePrefill<K><<<grid, kPrefillThreads, 0, stream>>>(p);
+  }
 }
 
 // Round each expert output to BF16 before SwiGLU or routing weight multiplication.
@@ -253,6 +377,98 @@ __global__ void FinishAccum(MoeMmaParams p, const int* ids, const int* map, cons
         __float2bfloat16_rn(sum);
   }
 }
+
+// Four adjacent elements per lane keep WHT input, scale and output vectorized.
+__device__ void PanelWht(float (&v)[4]) {
+  // Round normalization before the first butterfly, as in canonical WHT.
+#pragma unroll
+  for (float& x : v) x = __fmul_rn(x, kHadamardNorm);
+#pragma unroll
+  for (int stride = 1; stride <= 2; stride *= 2) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (j & stride) continue;
+      float a = v[j], b = v[j + stride];
+      v[j] = a + b;
+      v[j + stride] = a - b;
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+#pragma unroll
+    for (int d = 1; d < 32; d *= 2) {
+      float peer = __shfl_xor_sync(0xffffffff, v[j], d);
+      v[j] = threadIdx.x & d ? peer - v[j] : v[j] + peer;
+    }
+  }
+}
+
+template <class T>
+struct alignas(8) Quad {
+  T v[4];
+};
+
+__device__ void FinishPrefillPanel(MoeMmaParams p, int row, int col, const Quad<__half>* scale,
+                                   float (&v)[4]) {
+  float4 x = *reinterpret_cast<const float4*>(p.projected + size_t(row) * p.n + col);
+  v[0] = x.x;
+  v[1] = x.y;
+  v[2] = x.z;
+  v[3] = x.w;
+  PanelWht(v);
+  Quad<__half> svh = scale[col / 4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j)
+    v[j] = __bfloat162float(__float2bfloat16_rn(v[j] * __half2float(svh.v[j])));
+}
+
+template <int K>
+__global__ void PreparePrefill(MoeMmaParams p, MoeGroupParams group, const ExpertProjection* down,
+                               __half* rotated) {
+  constexpr int panels = K / kHadamardWidth;
+  int block = blockIdx.x;
+  if constexpr (K == kHiddenWidth) {
+    if (block == 0) {
+      flint::BuildMoeGroups<true>(group);
+      return;
+    }
+    --block;
+  }
+  int task = block * kWarpsPerBlock + threadIdx.x / 32;
+  int row = task / panels;
+  if (row >= group.tokens * 8) return;
+  int col = task % panels * kHadamardWidth + threadIdx.x % 32 * 4;
+  float v[4];
+  if constexpr (K == kHiddenWidth) {
+    auto x = static_cast<const Quad<B>*>(p.input)[(size_t(row / 8) * K + col) / 4];
+    auto scale = static_cast<const Quad<__half>*>(p.table[group.ids[row]].suh)[col / 4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = __bfloat162float(x.v[j]) * __half2float(scale.v[j]);
+  } else {
+    int e = group.grouped_expert[row];
+    const auto* scale = static_cast<const Quad<__half>*>(p.table[e].svh);
+    float u[4];
+    FinishPrefillPanel(p, row, col, scale, v);
+    FinishPrefillPanel(p, row, K + col, scale, u);
+    auto suh = static_cast<const Quad<__half>*>(down[e].suh)[col / 4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float x = v[j];
+      float act =
+          (4.f * tanhf(x / 4.f)) * (1.f / (1.f + expf(-x))) * (25.f * tanhf(u[j] * (1.f / 25.f)));
+      v[j] = __bfloat162float(__float2bfloat16_rn(act)) * __half2float(suh.v[j]);
+    }
+  }
+  PanelWht(v);
+#pragma unroll
+  for (int j = 0; j < 4; j += 2) {
+    int pair = (col + j) % 16 / 2;
+    // Place the two K half2s for each lane next to each other.
+    auto* dst = reinterpret_cast<__half2*>(rotated);
+    dst[size_t(row) * (K / 2) + col / 16 * 8 + pair % 4 * 2 + pair / 4] =
+        flint::exl3::PackPrefillHalf(v[j], v[j + 1]);
+  }
+}
 }  // namespace
 int flint_moe_mma_layout(MoeMmaParams p, const ExpertProjection* down, const float* weights,
                          void* rotated, MoeGroupParams group, void* stream) {
@@ -265,17 +481,25 @@ int flint_moe_mma_layout(MoeMmaParams p, const ExpertProjection* down, const flo
     return (size_t(rows) * panels + kWarpsPerBlock - 1) / kWarpsPerBlock;
   };
   auto* fragments = static_cast<__half*>(rotated);
-  PrepareMoeInput<<<1 + blocks(kHiddenPanels), kBlockThreads, 0, s>>>(p, fragments, rows, group);
+  if (group.tile_rows == kMoeMmaPrefillRows)
+    PreparePrefill<kHiddenWidth>
+        <<<1 + blocks(kHiddenPanels), kBlockThreads, 0, s>>>(p, group, down, fragments);
+  else
+    PrepareMoeInput<<<1 + blocks(kHiddenPanels), kBlockThreads, 0, s>>>(p, fragments, rows, group);
   if (auto error = cudaGetLastError(); error != cudaSuccess) return error;
   p.input = fragments;
-  LaunchProjection<kHiddenWidth>(p, group.tile_rows, s);
+  LaunchProjection<kHiddenWidth>(p, group, s);
   if (auto error = cudaGetLastError(); error != cudaSuccess) return error;
-  ActivatePrepare<<<blocks(kIntermediatePanels), kBlockThreads, 0, s>>>(
-      p, down, group.grouped_expert, fragments, rows);
+  if (group.tile_rows == kMoeMmaPrefillRows)
+    PreparePrefill<kIntermediateWidth>
+        <<<blocks(kIntermediatePanels), kBlockThreads, 0, s>>>(p, group, down, fragments);
+  else
+    ActivatePrepare<<<blocks(kIntermediatePanels), kBlockThreads, 0, s>>>(
+        p, down, group.grouped_expert, fragments, rows);
   if (auto error = cudaGetLastError(); error != cudaSuccess) return error;
   p.k = kIntermediateWidth;
   p.table = down;
-  LaunchProjection<kIntermediateWidth>(p, group.tile_rows, s);
+  LaunchProjection<kIntermediateWidth>(p, group, s);
   if (auto error = cudaGetLastError(); error != cudaSuccess) return error;
   FinishAccum<<<size_t(group.tokens) * kHiddenPanels, 256, 0, s>>>(p, group.ids,
                                                                    group.slot_to_grouped, weights);

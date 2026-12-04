@@ -47,7 +47,11 @@ int flint_block_residual_fast(FastResidualParams p, void* scratch, void* stream)
 int flint_residual_norm_states(ResidualParams p, float* states, void* stream);
 int flint_residual_softmax(float* scores, int rows, int states, float scale, void* stream);
 int flint_message_gate_prep(PrepParams p, void* cuda_stream);
+int flint_message_gate_prep_with_inv(PrepParams p, const float* x_inv, const float* msg_inv,
+                                     void* cuda_stream);
 int flint_message_gate_mix(MixParams p, void* cuda_stream);
+int flint_message_gate_mix_norm(MixParams p, const void* norm_weight, void* norm_out, int tokens,
+                                int width, void* cuda_stream);
 int flint_merge_cross_pass_queries(MergeParams p, void* cuda_stream);
 
 #ifdef __cplusplus

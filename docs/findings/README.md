@@ -3,6 +3,7 @@
 Dated, evidence-backed notes from RTX 5080 experiments, numerical error analyses,
 and rejected dead ends. Naming convention: `YYYY-MM-DD-<short-topic>.md`.
 
+- [2026-12-04 · Prefill optimization round (zero decode regression)](2026-12-04-prefill-optimization.md) — Whole-batch `RunMessageGate` + `MixNorm` fusion, BF16 Tensor Core `SwaPrefillMma` (`splits=1`), L2-cached 1-pass `f16`-accum `DenseMmaPrefill`/`GroupedMoePrefill` (`T > 32`), vectorized `BlockResidualPrefill`/`FusedSublayerSconvPrefill`, and `prefill_chunk_size=1024` async pipelining; **3.59×** faster `agent48` prefill (**5,374 tok/s** pooled, `883.6 → 246.7 s`), **3.54×** faster TTFT, **0.00%** `T=8` decode regression (**−2.4%** HTTP TPOT), **0.001105** agent continuation mean KL (**99.63%** top-1), 7/7 GPU gates, 0 B spills.
 - [2026-12-03 · Full 48-case `coding_agent_48` benchmark](2026-12-03-agent48-full-benchmark.md) — Persistent block-128 FP8 drafter + shared unembed (`max_context = 270,080`), 48/48 `tool_calls` (1.33M prompt / 13.3K decode tokens, 15.3 min), **404.11 tok/s** pooled / **430.66 tok/s** median (**12.41 ms/round**, `11.905 + 0.0188 ms/1K` slope, `edit` **460.94 tok/s**, 36.48% full 7/7 DFlash 2 acceptance).
 - [2026-12-03 · Shared FP8 target and drafter unembed](2026-12-03-fp8-unembed.md) — 0.512–0.526 ms per vocabulary projection, cross-checkpoint KLD and paired HTTP agent output comparisons.
 - [2026-12-03 · Blockwise FP8 DFlash 2 drafter](2026-12-03-fp8-drafter.md) — 349.29 MiB less resident weight memory, 85.38% projection SOL, proposal KL and acceptance measurements.

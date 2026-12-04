@@ -250,6 +250,54 @@ __global__ void FusedSublayerSconv(FusedSublayerSconvParams p, int rows) {
   if (!first && !conv.trace)
     FinishHistory(input, conv.state, conv.channels, c, conv.tokens, rows, h);
 }
+__global__ void FusedSublayerSconvPrefill(FusedSublayerSconvParams p, int rows) {
+  const auto& conv = p.conv;
+  const int pack = blockIdx.x * blockDim.x + threadIdx.x;
+  const int stride = conv.channels / 4;
+  if (pack >= stride) return;
+  const int first = blockIdx.y * rows;
+  auto* input = static_cast<const B4*>(conv.x);
+  auto* state = reinterpret_cast<float4*>(conv.state);
+  auto h = StartHistory(input, state, static_cast<float4*>(nullptr), stride, pack, first);
+  float w[4][4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    B4 taps = static_cast<const B4*>(conv.weight)[pack * 4 + j];
+#pragma unroll
+    for (int tap = 0; tap < 4; ++tap) w[j][tap] = float(taps.x[tap]);
+  }
+  auto* hidden = static_cast<B4*>(p.hidden);
+  auto* partial = reinterpret_cast<float4*>(p.partial);
+  auto* saved = static_cast<B4*>(p.saved_block);
+  for (int t = first; t < min(first + rows, conv.tokens); ++t) {
+    const int idx = t * stride + pack;
+    const B4 in = input[idx];
+    const float4 raw = Expand(in);
+    const History<float> hs[4] = {
+        {h.a.x, h.b.x, h.d.x}, {h.a.y, h.b.y, h.d.y}, {h.a.z, h.b.z, h.d.z}, {h.a.w, h.b.w, h.d.w}};
+    h.Advance(raw);
+    float y[4];
+    const float xvals[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) y[j] = float(Convolve(hs[j], xvals[j], w[j], false));
+    if (p.mlp) {
+      const float4 part = partial[idx];
+      B4 out;
+      out.x[0] = __float2bfloat16_rn(part.x + y[0]);
+      out.x[1] = __float2bfloat16_rn(part.y + y[1]);
+      out.x[2] = __float2bfloat16_rn(part.z + y[2]);
+      out.x[3] = __float2bfloat16_rn(part.w + y[3]);
+      hidden[idx] = out;
+    } else if (saved) {
+      saved[idx] = hidden[idx];
+      partial[idx] = make_float4(y[0], y[1], y[2], y[3]);
+    } else {
+      const float4 hid = Expand(hidden[idx]);
+      partial[idx] = make_float4(y[0] + hid.x, y[1] + hid.y, y[2] + hid.z, y[3] + hid.w);
+    }
+  }
+  if (!first) FinishHistory(input, state, stride, pack, conv.tokens, rows, h);
+}
 }  // namespace
 int flint_fused_qkv_prep(FusedQkvPrepParams p, void* s) {
   int t = p.kv[0].tokens;
@@ -265,6 +313,13 @@ int flint_fused_qkv_prep(FusedQkvPrepParams p, void* s) {
 }
 int flint_fused_sublayer_sconv(FusedSublayerSconvParams p, void* s) {
   // Trace mode leaves state immutable, so each token can process its window independently.
+  if (!p.conv.trace && p.conv.tokens > 16 && (p.conv.channels % 4) == 0) {
+    constexpr int rows = 16;
+    const int packs = p.conv.channels / 4;
+    dim3 grid((packs + 63) / 64, (p.conv.tokens + rows - 1) / rows);
+    FusedSublayerSconvPrefill<<<grid, 64, 0, static_cast<cudaStream_t>(s)>>>(p, rows);
+    return cudaGetLastError();
+  }
   int rows = p.conv.trace ? 1 : kSublayerTimeTile;
   dim3 grid((p.conv.channels + 31) / 32, (p.conv.tokens + rows - 1) / rows);
   FusedSublayerSconv<<<grid, 32, 0, static_cast<cudaStream_t>(s)>>>(p, rows);

@@ -33,5 +33,7 @@ void RunSparseMoeBlock(const Gemm&, ScratchArenaView, const LayerWeightsView&, c
                        int* capture_ids = nullptr);
 void RunBlockResidual(const Gemm&, ScratchArenaView, ResidualParams);
 void RunMessageGate(const Gemm&, ScratchArenaView, const ControllerWeightsView&, const float* x,
-                    const float* message, float* y, int tokens);
+                    const float* message, float* y, int tokens, const float* x_inv = nullptr,
+                    const float* msg_inv = nullptr, const void* norm_weight = nullptr,
+                    void* norm_out = nullptr);
 }  // namespace flint

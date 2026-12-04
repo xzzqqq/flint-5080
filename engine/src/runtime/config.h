@@ -5,7 +5,7 @@
 namespace flint {
 struct RuntimeConfig {
   std::string model_dir, draft_model_dir;
-  uint32_t max_context = 0, prefill_chunk_size = 256;
+  uint32_t max_context = 0, prefill_chunk_size = 1024;
   size_t scratch_bytes = 450ull << 20, vram_reserve_bytes = 512ull << 20;
   FlintKvFormat full_kv_format = FLINT_KV_NVFP4;
   uint32_t prefix_cache_slots = 0;
