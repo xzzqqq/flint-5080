@@ -168,24 +168,24 @@ Set `[model].weights_dir` and `[model].draft_weights_dir` in `.dev.toml` (or pas
 ./bin/bench run --suite agent48
 ```
 
-Endpoints: `POST /v1/chat/completions` (SSE & JSON, reasoning, tool calls), `GET /ready`, `GET /metrics`.
+Endpoints: `POST /v1/chat/completions` (SSE & JSON, reasoning, incremental tool calls), `POST /v1/responses`, `POST /v1/messages` (+ `/count_tokens`), `GET /ready`, `GET /metrics`.
 
 ---
 
 ## Architecture
 
 ```text
-OpenAI HTTP (SSE / JSON, /ready, /metrics)
+OpenAI Chat & Responses + Anthropic Messages HTTP (SSE / JSON, /ready, /metrics)
         │
         ▼
 server/   Thin single-crate Rust shell
-          HTTP, tokenization, Jinja templates, reasoning & tool-call stream parsing
+          Multi-protocol HTTP, tokenization, Jinja templates, incremental reasoning/tool parsers
         │
         │  Request-level C ABI (engine/include/engine_api.h)
         ▼
 engine/   Self-contained C++/CUDA sm_120a engine
           safetensors mmap loader, static VRAM arenas (NVFP4 Full KV / BF16 SWA KV),
-          live prefix reuse, scheduler, CUDA Graphs, AR + DFlash 2 forward & kernels
+          two-tier VRAM + host-RAM prefix cache, C1/C2 scheduler, CUDA Graphs, AR + DFlash 2
 ```
 
 The same `sm_120a` kernel core builds into two modes: a single native **`server`** binary statically linked against `libengine.a`, and the resident **`forge-host` + `forward.so`** workbench.
