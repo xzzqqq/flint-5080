@@ -24,12 +24,8 @@
   </picture>
 </p>
 
-<p align="center">
-  <sub>48 real SWE-bench Verified sessions (<code>agent48</code>, 3.4K–77.9K ctx, client-side median, C1 greedy, <strong>0 GB</strong> RAM offload, <strong>266K</strong> max context) on one RTX 5080 16 GB — <strong>1.72×</strong> decode vs. Basalt, <strong>2.07×</strong> vs. Strata, <strong>4.72×</strong> vs. <code>llama.cpp</code>.</sub>
-</p>
-
 <details>
-<summary><strong>Full benchmark tables, server telemetry &amp; numerical audit</strong></summary>
+<summary><strong>Full benchmarks, telemetry &amp; numerical audit</strong></summary>
 
 <br />
 

@@ -24,12 +24,8 @@
   </picture>
 </p>
 
-<p align="center">
-  <sub>单张 RTX 5080 16 GB · 48 例真实 SWE-bench Verified 会话（<code>agent48</code>，3.4K–77.9K 上下文，客户端单任务中位数，C1 贪心，<strong>0 GB</strong> 内存卸载，<strong>266K</strong> 最大上下文）—— Decode 较 Basalt 快 <strong>1.72×</strong>、较 Strata 快 <strong>2.07×</strong>、较 <code>llama.cpp</code> 快 <strong>4.72×</strong>。</sub>
-</p>
-
 <details>
-<summary><strong>完整基准测试对比表、服务端遥测与数值精度审计</strong></summary>
+<summary><strong>完整基准测试、服务端遥测与数值审计</strong></summary>
 
 <br />
 
