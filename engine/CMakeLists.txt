@@ -49,7 +49,9 @@ target_link_libraries(engine_loader PUBLIC CUDA::cudart)
 add_library(engine_ops OBJECT
     src/ops/exl3_linear.cu src/ops/exl3_dense_mma.cu src/ops/exl3_moe_mma.cu src/ops/exl3_moe_prefill.cu
     src/ops/unembed_fp8.cu src/ops/norm_embed.cu src/ops/sconv.cu src/ops/small_bf16.cu
-    src/ops/dflash2.cu src/ops/dflash2_mma.cu src/ops/dflash2_fp8_mma.cu src/ops/spec_verify.cu src/ops/spec_rollback.cu src/ops/attention.cu src/ops/moe.cu src/ops/loop_res.cu
+    src/ops/dflash2.cu src/ops/dflash2_mma.cu src/ops/dflash2_fp8_mma.cu src/ops/spec_verify.cu src/ops/spec_rollback.cu
+    src/ops/attn_kv_cache.cu src/ops/attn_swa.cu src/ops/attn_nvfp4_decode.cu src/ops/attn_nvfp4_prefill.cu
+    src/ops/moe.cu src/ops/block_residual.cu src/ops/block_residual_prefill.cu src/ops/message_gate.cu
     src/ops/gemm_cublas.cpp)
 set_target_properties(engine_ops PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(engine_ops PUBLIC src)
