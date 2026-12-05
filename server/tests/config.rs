@@ -28,12 +28,38 @@ fn toml_cli_environment_and_engine_defaults() {
     assert_eq!(config.api_key.as_deref(), Some("file"));
     assert_eq!(config.model_name, "mini");
     assert_eq!(config.temperature, 1.0);
-    assert_eq!(config.default_max_tokens, 4096);
+    assert_eq!(config.default_max_tokens, 16384);
     assert_eq!(config.request_timeout, None);
     assert_eq!(
         serde_json::from_str::<Value>(&config.engine_json()).unwrap(),
-        json!({"model_dir":model,"draft_model_dir":"draft","max_context":0,"prefix_cache_slots":0,"prefill_chunk_size":2048,"spec_verify_len":8,"use_cuda_graph":false,"use_speculative":false})
+        json!({"model_dir":model,"draft_model_dir":"draft","host_cache_bytes":4294967296u64,"host_cache_min_tokens":512,"max_concurrent":2,"max_context":0,"prefix_cache_slots":0,"prefill_chunk_size":2048,"spec_verify_len":8,"use_cuda_graph":false,"use_speculative":false})
     );
+    let mut toml = fs::read_to_string(&file).unwrap();
+    toml.push_str("\nhost_cache_mib=256\nhost_cache_min_tokens=64\nmax_concurrent=1");
+    fs::write(&file, toml).unwrap();
+    let cache = |args: &[&str]| {
+        let cfg = parse(args).resolve(None).unwrap();
+        (
+            cfg.host_cache_mib,
+            cfg.host_cache_min_tokens,
+            cfg.max_concurrent,
+        )
+    };
+    assert_eq!(cache(&[]), (256, 64, 1));
+    assert_eq!(
+        cache(&[
+            "--host-cache-mib",
+            "0",
+            "--host-cache-min-tokens",
+            "80",
+            "--max-concurrent",
+            "2"
+        ]),
+        (0, 80, 2)
+    );
+    for n in ["0", "3"] {
+        assert!(parse(&["--max-concurrent", n]).resolve(None).is_err());
+    }
     fs::write(
         model.join("generation_config.json"),
         r#"{"temperature":0.7}"#,

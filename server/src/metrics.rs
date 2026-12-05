@@ -17,9 +17,12 @@ use tokio_stream::StreamExt;
 
 use crate::http::AppState;
 
-const ENDPOINTS: [&str; 5] = [
+const ENDPOINTS: [&str; 8] = [
     "/v1/chat/completions",
     "/v1/models",
+    "/v1/responses",
+    "/v1/messages",
+    "/v1/messages/count_tokens",
     "/ready",
     "/health",
     "/metrics",
@@ -88,6 +91,19 @@ struct EngineStats {
     prefix_cache_slots: u64,
     graph_captures: u64,
     graph_launches: u64,
+    host_cache_bytes: u64,
+    host_cache_used_bytes: u64,
+    host_cache_fixed_slots: u64,
+    host_cache_used_fixed_slots: u64,
+    host_cache_blocks_total: u64,
+    host_cache_blocks_used: u64,
+    max_concurrent: u64,
+    host_cache_hits: u64,
+    host_cache_full_restores: u64,
+    host_cache_fixed_only_restores: u64,
+    host_cache_spills: u64,
+    host_cache_saved_tokens: u64,
+    c2_rounds: u64,
     speculative_active: bool,
 }
 
@@ -118,6 +134,41 @@ impl HttpMetrics {
         };
 
         for (name, help, value) in [
+            (
+                "host_cache_bytes",
+                "Configured pinned host cache capacity in bytes.",
+                s.host_cache_bytes,
+            ),
+            (
+                "host_cache_used_bytes",
+                "Bytes occupied in the pinned host cache.",
+                s.host_cache_used_bytes,
+            ),
+            (
+                "host_cache_fixed_slots",
+                "Fixed-state slots in the host cache.",
+                s.host_cache_fixed_slots,
+            ),
+            (
+                "host_cache_used_fixed_slots",
+                "Occupied fixed-state slots in the host cache.",
+                s.host_cache_used_fixed_slots,
+            ),
+            (
+                "host_cache_blocks_total",
+                "Total blocks in the host cache.",
+                s.host_cache_blocks_total,
+            ),
+            (
+                "host_cache_blocks_used",
+                "Occupied blocks in the host cache.",
+                s.host_cache_blocks_used,
+            ),
+            (
+                "max_concurrent",
+                "Maximum concurrent requests configured in the engine.",
+                s.max_concurrent,
+            ),
             (
                 "vram_total_bytes",
                 "Total GPU memory in bytes.",
@@ -162,6 +213,36 @@ impl HttpMetrics {
             sample(&mut out, name, "gauge", help, value);
         }
         for (name, help, value) in [
+            (
+                "host_cache_hits_total",
+                "Host cache hits.",
+                s.host_cache_hits,
+            ),
+            (
+                "host_cache_full_restores_total",
+                "Host cache full restores.",
+                s.host_cache_full_restores,
+            ),
+            (
+                "host_cache_fixed_only_restores_total",
+                "Restores of fixed state only from the host cache.",
+                s.host_cache_fixed_only_restores,
+            ),
+            (
+                "host_cache_spills_total",
+                "Host cache spills.",
+                s.host_cache_spills,
+            ),
+            (
+                "host_cache_saved_tokens_total",
+                "Prefill tokens saved by host cache reuse.",
+                s.host_cache_saved_tokens,
+            ),
+            (
+                "c2_rounds_total",
+                "Decode rounds with two concurrent requests.",
+                s.c2_rounds,
+            ),
             (
                 "requests_submitted_total",
                 "Requests submitted to the engine.",
@@ -267,12 +348,38 @@ mod tests {
             "prefix_cache_hits": 11, "prefix_cache_misses": 12,
             "prefix_cache_saved_tokens": 13, "prefix_cache_used_slots": 14,
             "prefix_cache_slots": 15, "graph_captures": 16, "graph_launches": 18,
+            "host_cache_bytes": 20,
+            "host_cache_used_bytes": 21,
+            "host_cache_fixed_slots": 22,
+            "host_cache_used_fixed_slots": 23,
+            "host_cache_blocks_total": 24,
+            "host_cache_blocks_used": 25,
+            "max_concurrent": 26,
+            "host_cache_hits": 27,
+            "host_cache_full_restores": 28,
+            "host_cache_fixed_only_restores": 29,
+            "host_cache_spills": 30,
+            "host_cache_saved_tokens": 31,
+            "c2_rounds": 32,
             "speculative_active": true
         }"#;
         let text = body(HttpMetrics::default().response(Some(json))).await;
         assert!(text.ends_with('\n'));
         for (metric, kind, value) in [
             ("up", "gauge", 1),
+            ("host_cache_bytes", "gauge", 20),
+            ("host_cache_used_bytes", "gauge", 21),
+            ("host_cache_fixed_slots", "gauge", 22),
+            ("host_cache_used_fixed_slots", "gauge", 23),
+            ("host_cache_blocks_total", "gauge", 24),
+            ("host_cache_blocks_used", "gauge", 25),
+            ("max_concurrent", "gauge", 26),
+            ("host_cache_hits_total", "counter", 27),
+            ("host_cache_full_restores_total", "counter", 28),
+            ("host_cache_fixed_only_restores_total", "counter", 29),
+            ("host_cache_spills_total", "counter", 30),
+            ("host_cache_saved_tokens_total", "counter", 31),
+            ("c2_rounds_total", "counter", 32),
             ("vram_total_bytes", "gauge", 17179869184u64),
             ("vram_free_bytes", "gauge", 17),
             ("vram_used_bytes", "gauge", 17179869167),
