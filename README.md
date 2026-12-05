@@ -2,7 +2,7 @@
 
 A from-scratch `sm_120a` inference engine for **Inkling 2 Mini** on a single **RTX 5080 16 GB**, built for decode-first, low-concurrency 128K+ coding agents and personal chat via **per-model infrastructure**, **whole-graph hot-reload**, and an **agent-native engineering loop**.
 
-On the 48-case SWE-bench coding-agent suite (3.4K–77.9K context, 24.9K median), Flint-5080 sustains **437 tok/s median** decode (up to **688 tok/s**, **11.41 ms/round**, **438 tok/s** pooled across 48/48 `tool_calls`) and **10.4K tok/s median** cold prefill (**9,958 tok/s** pooled, up to **12.0K tok/s** at `2K`, `133.1 s` for 1.33M tokens) on a single RTX 5080 16 GB ([prefill SOL round 2](docs/findings/2026-12-05-prefill-sol-round2.md) · [decode SOL](docs/findings/2026-12-04-track-a-decode-sol-optimization.md)).
+On the 48-case SWE-bench coding-agent suite (3.4K–77.9K context, 24.9K median), Flint-5080 sustains **441 tok/s pooled** / **436 tok/s median** decode (up to **691 tok/s**, **11.34 ms/round** across 48/48 `tool_calls`) and **10.3K tok/s median** cold prefill (**9,929 tok/s** pooled, up to **12.0K tok/s** at `2K`, `133.5 s` for 1.33M tokens) on a single RTX 5080 16 GB ([decode residual opt](docs/findings/2026-12-05-kld-decode-residual-opt.md) · [prefill SOL round 2](docs/findings/2026-12-05-prefill-sol-round2.md) · [decode SOL](docs/findings/2026-12-04-track-a-decode-sol-optimization.md)).
 
 ---
 
@@ -16,29 +16,29 @@ On the 48-case SWE-bench coding-agent suite (3.4K–77.9K context, 24.9K median)
 
 ## Benchmarks
 
-Single **RTX 5080 16 GB** (`sm_120a`, 960 GB/s), C1 greedy ([protocol](docs/benchmark.md) · [prefill SOL round 2](docs/findings/2026-12-05-prefill-sol-round2.md) · [decode SOL](docs/findings/2026-12-04-track-a-decode-sol-optimization.md) · [comparison](docs/findings/2026-12-05-external-agent48-comparison.md) · [agent48](docs/findings/2026-12-03-agent48-full-benchmark.md)).
+Single **RTX 5080 16 GB** (`sm_120a`, 960 GB/s), C1 greedy ([protocol](docs/benchmark.md) · [decode residual opt](docs/findings/2026-12-05-kld-decode-residual-opt.md) · [prefill SOL round 2](docs/findings/2026-12-05-prefill-sol-round2.md) · [decode SOL](docs/findings/2026-12-04-track-a-decode-sol-optimization.md) · [comparison](docs/findings/2026-12-05-external-agent48-comparison.md)).
 
 ### Same-GPU Comparison (`agent48`, client-side)
 
 | Engine | Weights / KV / Spec | Host RAM Offload | Max Context | Prefill (tok/s) | Decode (tok/s) | Q4 Decode (38K–78K) | Wall Time |
 |---|---|---|---:|---:|---:|---:|---:|
-| **Flint-5080** | EXL3 3.3bpw + FP8 (12.6 GB) · NVFP4 KV · **DFlash 2** | **0 GB** | **266K** | **9,752** | **458.6** | **477.0** | **174 s** |
-| **Basalt** (`49fc44f`)\* | NVFP4-MX8 (19.6 GB) · NVFP4 KV · **DFlash 2** | 6.5 GiB (1,060 experts) | 92K | 8,851 *(1.10×)* | 294.9 *(1.56×)* | 294.1 *(1.62×)* | 194 s *(1.11×)* |
-| **Strata** (`v0.2.25`) | SQ-10 (11.0 GB) · FP8 KV · **DFlash 2** | 0 GB | 92K | 3,333 *(2.93×)* | 245.7 *(1.87×)* | 207.0 *(2.30×)* | 485 s *(2.79×)* |
-| **`llama.cpp`** (`dd6b0fad`) | `UD-Q3_K_XL` (13.6 GB) · Q8_0 KV · AR | 0 GB | 92K | 2,123 *(4.59×)* | 102.9 *(4.46×)* | 97.3 *(4.90×)* | 836 s *(4.80×)* |
+| **Flint-5080** | EXL3 3.3bpw + FP8 (12.6 GB) · NVFP4 KV · **DFlash 2** | **0 GB** | **266K** | **9,726** | **461.8** | **480.7** | **174 s** |
+| **Basalt** (`49fc44f`)\* | NVFP4-MX8 (19.6 GB) · NVFP4 KV · **DFlash 2** | 6.5 GiB (1,060 experts) | 92K | 8,851 *(1.10×)* | 294.9 *(1.57×)* | 294.1 *(1.63×)* | 194 s *(1.11×)* |
+| **Strata** (`v0.2.25`) | SQ-10 (11.0 GB) · FP8 KV · **DFlash 2** | 0 GB | 92K | 3,333 *(2.92×)* | 245.7 *(1.88×)* | 207.0 *(2.32×)* | 485 s *(2.79×)* |
+| **`llama.cpp`** (`dd6b0fad`) | `UD-Q3_K_XL` (13.6 GB) · Q8_0 KV · AR | 0 GB | 92K | 2,123 *(4.58×)* | 102.9 *(4.49×)* | 97.3 *(4.94×)* | 836 s *(4.80×)* |
 
-*\*Basalt keeps the official 19.6 GB NVFP4/MXFP8 routed experts (lower weight KLD) by spilling 1,060 experts + embedding to 6.5 GiB host RAM (15 CPU workers on i9-13900K, 96.8% GPU expert cache hit rate); Flint-5080, Strata, and `llama.cpp` run 100% resident in 16 GB VRAM with zero CPU offload. Paired 48-case `bench compare` (Flint-5080 vs Basalt): **1.12×** faster TTFT (`0.895`, 95% CI `[0.858, 0.922]`), **1.18×** faster E2E (`0.845`, `[0.781, 0.921]`).*
+*\*Basalt keeps the 19.6 GB official NVFP4/MXFP8 experts by offloading 6.5 GiB (1,060 experts + embedding) to host RAM (96.8% GPU cache hit rate); the other three engines run 100% in VRAM. Paired 48-case compare vs Basalt: **1.11×** TTFT, **1.18×** E2E.*
 
 ### Server Telemetry Breakdown (`agent48` + `short`)
 
 | Workload | Context | Decode tok/s | ms/round | tok/round | Prefill tok/s |
 |---|---:|---:|---:|---:|---:|
-| **`agent48` (48 SWE-bench cases)** | **3.4K–77.9K** (mean 27.6K) | **436.6** median / **438.4** pooled\* (peak **688.0**) | **11.47** med / **11.41** pooled | **4.92** med / **5.00** pooled | **9,958** pooled / **10,361** median |
-| `agent48` Q4 (longest quartile) | 37.7K–77.9K | **450.4** pooled (peak **577.3** @ 77.9K) | **11.83** | 5.33 | **9,468** pooled |
-| `short` (`chat` / `debug` / `review`) | 63–1,091 | **368.1–545.7** | **10.48–10.70** | 3.94–5.73 | **2,136–10,183** |
+| **`agent48` (48 SWE-bench cases)** | **3.4K–77.9K** (mean 27.6K) | **436.0** median / **441.5** pooled (peak **691.5**) | **11.40** med / **11.34** pooled | **4.90** med / **5.01** pooled | **9,929** pooled / **10,329** median |
+| `agent48` Q4 (longest quartile) | 37.7K–77.9K | **453.9** pooled (peak **581.2** @ 77.9K) | **11.76** | 5.34 | **9,445** pooled |
+| `short` (`chat` / `debug` / `review`) | 63–1,091 | **370.5–550.1** | **10.41–10.63** | 3.94–5.73 | **2,137–10,154** |
 | AR `--no-spec` (`short_math`, Forge) | 27 | **144.5** | 6.92 ms/tok | 1.00 | — |
 
-*\*All 48/48 cases finish cleanly with `tool_calls` (the earlier Track A pooled rate of 481.8 tok/s included one 8,192-token length-capped trajectory; round TPOT improved from 11.62 → **11.41 ms/round**). Isolated Forge `T=2048` prefill: **12,027 tok/s** Nsight wall (`170.3 ms`) / **11,871 tok/s** paired (`172.5 ms`).*
+*All 48/48 `agent48` cases finish cleanly with `tool_calls`. Isolated Forge `T=2048` prefill: **12,027 tok/s** Nsight wall (`170.3 ms`) / **11,871 tok/s** paired (`172.5 ms`).*
 
 ---
 
