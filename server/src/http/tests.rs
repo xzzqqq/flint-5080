@@ -870,6 +870,16 @@ async fn chat_normalizes_history_effort_and_tool_choice() {
         ),
         (json!("none"), json!({"enable_thinking":false}), "none"),
         (
+            Value::Null,
+            json!({"reasoning":{"effort":null},"enable_thinking":false}),
+            "none",
+        ),
+        (
+            Value::Null,
+            json!({"reasoning_effort":null,"reasoning":{"effort":null},"thinking":{"type":"enabled","budget_tokens":2048}}),
+            "medium",
+        ),
+        (
             json!("required"),
             json!({"thinking":{"type":"enabled","budget_tokens":500}}),
             "low",
@@ -1021,6 +1031,25 @@ async fn responses_items_stream_reconstruction_and_store() {
         .await;
         assert_eq!(error["error"]["type"], "invalid_request_error");
     }
+}
+
+#[tokio::test]
+async fn responses_empty_reasoning_content_uses_summary_or_skips_turn() {
+    let (router, log) = capture_prompts();
+    let input = json!({"input":[
+        {"type":"reasoning","content":[],"summary":[]},
+        {"role":"user","content":"question"},
+        {"type":"reasoning","content":[],"summary":[{"type":"summary_text","text":"thought"}]},
+        {"role":"assistant","content":"answer"}
+    ]});
+    api(&router, "/v1/responses", &input, 200).await;
+    assert_eq!(
+        prompt_fields(&log)[0],
+        json!([
+            {"role":"user","content":"question"},
+            {"role":"assistant","content":"answer","reasoning_content":"thought"}
+        ])
+    );
 }
 
 #[tokio::test]
@@ -1280,6 +1309,32 @@ async fn anthropic_count_uses_translated_prompt_without_submitting() {
         assert!(metrics.contains(&format!("endpoint=\"{endpoint}\",status=\"2xx\"}} 3")));
         assert!(metrics.contains(&format!("endpoint=\"{endpoint}\",status=\"4xx\"}} 1")));
     }
+}
+
+#[tokio::test]
+async fn anthropic_missing_and_null_tool_result_content_become_empty_text() {
+    let (router, log) = capture_prompts();
+    let input = json!({"messages":[{"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"a"},
+        {"type":"tool_result","tool_use_id":"b","content":null}
+    ]}]});
+    api(&router, "/v1/messages", &input, 200).await;
+    assert_eq!(
+        prompt_fields(&log)[0],
+        json!([
+            {"role":"tool","tool_call_id":"a","content":""},
+            {"role":"tool","tool_call_id":"b","content":""}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn anthropic_rejects_non_object_tool_input() {
+    let reply = r#"<|content_invoke_tool_json|>{"name":"lookup","args":[]}<|end_message|>"#;
+    let router = build_router(Arc::new(script(reply)));
+    let input = json!({"messages":[{"role":"user","content":"hi"}]});
+    let res = api(&router, "/v1/messages", &input, 500).await;
+    assert_eq!(res["error"]["type"], "api_error");
 }
 
 #[tokio::test]

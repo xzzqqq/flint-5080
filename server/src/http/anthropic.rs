@@ -79,7 +79,12 @@ fn translate_message(message: &Value, out: &mut Vec<Value>) -> Result<(), Genera
                 if current.get("content").is_some() {
                     out.push(std::mem::replace(&mut current, json!({"role":role})));
                 }
-                out.push(json!({"role":"tool","tool_call_id":string_field(b,"tool_use_id")?,"content":text_parts(&b["content"],&["text"])?}));
+                let content = if b["content"].is_null() {
+                    String::new()
+                } else {
+                    text_parts(&b["content"], &["text"])?
+                };
+                out.push(json!({"role":"tool","tool_call_id":string_field(b,"tool_use_id")?,"content":content}));
             }
             Some("tool_use") if role == "assistant" => {
                 if !b["input"].is_object() {
@@ -187,10 +192,10 @@ fn usage(t: Telemetry) -> Value {
 fn content(block: CompletedBlock, reason: FinishReason) -> Result<Value, GenerationError> {
     Ok(match block.meta.call {
         Some((id, name)) => {
-            let input: Value = match serde_json::from_str(&block.text) {
-                Ok(value) => value,
+            let input = match serde_json::from_str::<Value>(&block.text) {
+                Ok(value) if value.is_object() => value,
                 Err(e) if e.is_eof() && reason == FinishReason::Length => json!({}),
-                Err(_) => {
+                _ => {
                     return Err(GenerationError::Internal(
                         "model emitted invalid tool input".into(),
                     ));

@@ -132,15 +132,15 @@ fn append_items(history: &mut Vec<Value>, items: &[Value]) -> Result<(), Generat
                 assistant["tool_calls"].as_array_mut().unwrap().push(call);
             }
             Some("reasoning") => {
-                if let Some(parts) = item
-                    .get("content")
-                    .filter(|v| !v.is_null())
-                    .or_else(|| item.get("summary"))
-                {
-                    append_text(
-                        &mut assistant["reasoning_content"],
-                        &text_parts(parts, &["reasoning_text", "summary_text", "text"])?,
-                    );
+                for parts in [&item["content"], &item["summary"]] {
+                    if parts.is_null() {
+                        continue;
+                    }
+                    let text = text_parts(parts, &["reasoning_text", "summary_text", "text"])?;
+                    if !text.is_empty() {
+                        append_text(&mut assistant["reasoning_content"], &text);
+                        break;
+                    }
                 }
             }
             Some("message") | None if item["role"] == "assistant" => {

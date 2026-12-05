@@ -355,7 +355,13 @@ struct ReasoningOptions {
 impl ReasoningOptions {
     fn effort(self) -> Option<Value> {
         self.reasoning_effort
-            .or_else(|| self.reasoning?.get("effort").cloned())
+            .filter(|v| !v.is_null())
+            .or_else(|| {
+                self.reasoning?
+                    .get("effort")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+            })
             .or_else(|| (self.enable_thinking == Some(false)).then(|| json!("none")))
             .or_else(|| {
                 let thinking = self.thinking?;
