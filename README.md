@@ -16,15 +16,18 @@ On the 48-case SWE-bench coding-agent suite (3.4K–77.9K context, 24.9K median)
 
 ## Benchmarks
 
-Single **RTX 5080 16 GB** (`sm_120a`, 960 GB/s), C1 greedy, zero CPU offload ([protocol](docs/benchmark.md) · [prefill SOL round 2](docs/findings/2026-12-05-prefill-sol-round2.md) · [decode SOL](docs/findings/2026-12-04-track-a-decode-sol-optimization.md) · [comparison](docs/findings/2026-12-04-external-agent48-comparison.md) · [agent48](docs/findings/2026-12-03-agent48-full-benchmark.md)).
+Single **RTX 5080 16 GB** (`sm_120a`, 960 GB/s), C1 greedy ([protocol](docs/benchmark.md) · [prefill SOL round 2](docs/findings/2026-12-05-prefill-sol-round2.md) · [decode SOL](docs/findings/2026-12-04-track-a-decode-sol-optimization.md) · [comparison](docs/findings/2026-12-05-external-agent48-comparison.md) · [agent48](docs/findings/2026-12-03-agent48-full-benchmark.md)).
 
 ### Same-GPU Comparison (`agent48`, client-side)
 
-| Engine | Weights / KV / Spec | Max Context | Prefill (tok/s) | Decode (tok/s) | Q4 Decode (38K–78K) | Wall Time |
-|---|---|---:|---:|---:|---:|---:|
-| **Flint-5080** | EXL3 3.3bpw + FP8 (12.6 GB) · NVFP4 KV · **DFlash 2** | **266K** | **9,752** | **458.6** | **477.0** | **174 s** |
-| **Strata** (`v0.2.25`) | SQ-10 (11.0 GB) · FP8 KV · **DFlash 2** | 92K | 3,333 *(2.93×)* | 245.7 *(1.87×)* | 207.0 *(2.30×)* | 485 s *(2.79×)* |
-| **`llama.cpp`** (`dd6b0fad`) | `UD-Q3_K_XL` (13.6 GB) · Q8_0 KV · AR | 92K | 2,123 *(4.59×)* | 102.9 *(4.46×)* | 97.3 *(4.90×)* | 836 s *(4.80×)* |
+| Engine | Weights / KV / Spec | Host RAM Offload | Max Context | Prefill (tok/s) | Decode (tok/s) | Q4 Decode (38K–78K) | Wall Time |
+|---|---|---|---:|---:|---:|---:|---:|
+| **Flint-5080** | EXL3 3.3bpw + FP8 (12.6 GB) · NVFP4 KV · **DFlash 2** | **0 GB** | **266K** | **9,752** | **458.6** | **477.0** | **174 s** |
+| **Basalt** (`49fc44f`)\* | NVFP4-MX8 (19.6 GB) · NVFP4 KV · **DFlash 2** | 6.5 GiB (1,060 experts) | 92K | 8,851 *(1.10×)* | 294.9 *(1.56×)* | 294.1 *(1.62×)* | 194 s *(1.11×)* |
+| **Strata** (`v0.2.25`) | SQ-10 (11.0 GB) · FP8 KV · **DFlash 2** | 0 GB | 92K | 3,333 *(2.93×)* | 245.7 *(1.87×)* | 207.0 *(2.30×)* | 485 s *(2.79×)* |
+| **`llama.cpp`** (`dd6b0fad`) | `UD-Q3_K_XL` (13.6 GB) · Q8_0 KV · AR | 0 GB | 92K | 2,123 *(4.59×)* | 102.9 *(4.46×)* | 97.3 *(4.90×)* | 836 s *(4.80×)* |
+
+*\*Basalt keeps the official 19.6 GB NVFP4/MXFP8 routed experts (lower weight KLD) by spilling 1,060 experts + embedding to 6.5 GiB host RAM (15 CPU workers on i9-13900K, 96.8% GPU expert cache hit rate); Flint-5080, Strata, and `llama.cpp` run 100% resident in 16 GB VRAM with zero CPU offload. Paired 48-case `bench compare` (Flint-5080 vs Basalt): **1.12×** faster TTFT (`0.895`, 95% CI `[0.858, 0.922]`), **1.18×** faster E2E (`0.845`, `[0.781, 0.921]`).*
 
 ### Server Telemetry Breakdown (`agent48` + `short`)
 
