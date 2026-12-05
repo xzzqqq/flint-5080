@@ -12,7 +12,7 @@ All rates below use the same client-side streaming measurement across all four a
 
 | Engine | Total Weights | Host RAM Offload | KV & Speculative | Max Context | Peak VRAM | Cases (`finish_reason`) | Completion Tokens | Wall Time | Prefill (tok/s) | Decode (tok/s) | Decode / TB/s | Median TTFT / E2E |
 |---|---:|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|
-| **Flint-5080** (`@prefill-r2-agent48`) | **12.60 GB** | **0 GB** (100% VRAM) | NVFP4 Full / BF16 SWA · **DFlash 2** | **265,536** | ~15.4 GiB\* | 48/48 (48 `tool_calls`) | 16,930 | **174.19 s** (`2m 54s`) | **9,752.2** | **458.6** | **477.7** | **2.49 s / 2.87 s** |
+| **Flint-5080** (`@kld-decode-agent48`) | **12.60 GB** | **0 GB** (100% VRAM) | NVFP4 Full / BF16 SWA · **DFlash 2** | **265,536** | ~15.4 GiB\* | 48/48 (48 `tool_calls`) | 16,930 | **174.01 s** (`2m 54s`) | **9,725.6** | **461.8** | **481.1** | **2.50 s / 2.87 s** |
 | **Basalt** (`@ext-basalt-dflash2-nvfp4kv-agent48`) | 19.59 GB | 6.5 GiB (1,060 experts + emb) | NVFP4 Full / FP8 SWA · **DFlash 2** | 92,160 | 15,525 MiB | 48/48 (48 `tool_calls`) | 12,641 | 193.98 s (`3m 14s`) | 8,851.0 | 294.9 | 307.1 | 2.53 s / 3.26 s |
 | **Strata** (`@ext-strata-dflash2-agent48`) | 11.02 GB | 0 GB (100% VRAM) | FP8 target KV · **DFlash 2** | 92,160 | 14,211 MiB | 48/48 (48 `tool_calls`) | 21,302 | 485.27 s (`8m 05s`) | 3,332.7 | 245.7 | 255.9 | 6.83 s / 7.97 s |
 | **`llama.cpp`** (`@ext-llamacpp-agent48`) | 13.63 GB | 0 GB (100% VRAM) | Q8_0 K/V · AR | 92,160 | 15,573 MiB | 48/48 (47 `tool_calls`, 1 `length`) | 21,632 | 835.75 s (`13m 56s`) | 2,122.5 | 102.9 | 107.2 | 10.58 s / 12.78 s |
@@ -21,11 +21,11 @@ All rates below use the same client-side streaming measurement across all four a
 
 Flint-5080 speedup on matched RTX 5080 16 GB hardware:
 
-- **vs Basalt + DFlash 2 (NVFP4 KV, 6.5 GiB RAM spill)**: **1.10×** prefill (**1.13×** in Q4; paired `client_ttft_ms` **1.12×**, 95% CI `[1.09×, 1.16×]`), **1.56×** pooled decode (**1.77×** median: `513.4` vs `289.8 tok/s`; **1.62×** Q4 pooled / **1.83×** Q4 median), **1.11×** total wall time (**1.18×** paired `client_e2e_ms`, 95% CI `[1.09×, 1.28×]`, even while generating 34% more completion tokens), **2.88×** max context (`266K` vs `92K`), and **zero** host RAM offload.
-- **vs Strata + DFlash 2 (zero offload)**: **2.93×** prefill, **1.87×** decode (**2.30×** in Q4), **2.79×** total wall time, **2.88×** max context capacity (`266K` vs `92K`).
-- **vs `llama.cpp` (AR, zero offload)**: **4.59×** prefill, **4.46×** decode (**4.90×** in Q4), **4.80×** total wall time, **2.88×** max context capacity.
+- **vs Basalt + DFlash 2 (NVFP4 KV, 6.5 GiB RAM spill)**: **1.10×** prefill (**1.13×** in Q4; paired `client_ttft_ms` **1.11×**, 95% CI `[1.08×, 1.16×]`), **1.57×** pooled decode (**1.72×** median: `498.0` vs `289.8 tok/s`; **1.63×** Q4 pooled / **1.84×** Q4 median), **1.11×** total wall time (**1.18×** paired `client_e2e_ms`, 95% CI `[1.08×, 1.28×]`, even while generating 34% more completion tokens), **2.88×** max context (`266K` vs `92K`), and **zero** host RAM offload.
+- **vs Strata + DFlash 2 (zero offload)**: **2.92×** prefill, **1.88×** decode (**2.32×** in Q4), **2.79×** total wall time, **2.88×** max context capacity (`266K` vs `92K`).
+- **vs `llama.cpp` (AR, zero offload)**: **4.58×** prefill, **4.49×** decode (**4.94×** in Q4), **4.80×** total wall time, **2.88×** max context capacity.
 
-*(Internal engine telemetry on the same runs: Flint-5080 reports `9,958.3 tok/s` pooled prefill and `438.35 tok/s` pooled decode at `11.41 ms/round` / `5.00 tok/round`, see [2026-12-05-prefill-sol-round2.md](2026-12-05-prefill-sol-round2.md); Basalt reports `9,028.7 tok/s` pooled prefill, `282.4 tok/s` pooled decode, `73.5%` draft acceptance, and `96.80%` decode expert GPU cache hit rate with `0` memory shortages.)*
+*(Internal engine telemetry on the same runs: Flint-5080 reports `9,928.9 tok/s` pooled prefill and `441.46 tok/s` pooled decode at `11.34 ms/round` / `5.01 tok/round`, see [2026-12-05-kld-decode-residual-opt.md](2026-12-05-kld-decode-residual-opt.md); Basalt reports `9,028.7 tok/s` pooled prefill, `282.4 tok/s` pooled decode, `73.5%` draft acceptance, and `96.80%` decode expert GPU cache hit rate with `0` memory shortages.)*
 
 ---
 
@@ -35,20 +35,20 @@ Each quartile contains 12 cases. Cells report **pooled prefill / effective decod
 
 | Quartile | Prompt Range (Total) | Flint-5080 | Basalt + DFlash 2 | Strata + DFlash 2 | `llama.cpp` | Flint vs Basalt (Prefill / Decode) | Flint vs Strata (Prefill / Decode) | Flint vs `llama.cpp` (Prefill / Decode) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| **Q1** | 3.4K–15.1K (`123,071`) | **10,307 / 466.4** | 8,655 / 308.3 | 4,076 / 280.4 | 2,561 / 111.4 | **1.19× / 1.51×** | 2.53× / 1.66× | 4.02× / 4.19× |
-| **Q2** | 16.0K–25.0K (`248,576`) | **10,233 / 400.1** | 9,652 / 276.2 | 3,808 / 234.8 | 2,425 / 105.0 | **1.06× / 1.45×** | 2.69× / 1.70× | 4.22× / 3.81× |
-| **Q3** | 24.5K–36.1K (`352,471`) | **9,998 / 507.5** | 9,574 / 299.7 | 3,542 / 244.8 | 2,265 / 102.6 | **1.04× / 1.69×** | 2.82× / 2.07× | 4.41× / 4.95× |
-| **Q4** | 37.7K–77.9K (`601,451`) | **9,334 / 477.0** | 8,242 / 294.1 | 2,966 / 207.0 | 1,889 / 97.3 | **1.13× / 1.62×** | **3.15× / 2.30×** | **4.94× / 4.90×** |
-| **Q1 → Q4 change** | — | **−9.4% / +2.3%** | −4.8% / −4.6% | −27.2% / −26.2% | −26.2% / −12.7% | — | — | — |
+| **Q1** | 3.4K–15.1K (`123,071`) | **10,268 / 469.0** | 8,655 / 308.3 | 4,076 / 280.4 | 2,561 / 111.4 | **1.19× / 1.52×** | 2.52× / 1.67× | 4.01× / 4.21× |
+| **Q2** | 16.0K–25.0K (`248,576`) | **10,204 / 403.9** | 9,652 / 276.2 | 3,808 / 234.8 | 2,425 / 105.0 | **1.06× / 1.46×** | 2.68× / 1.72× | 4.21× / 3.85× |
+| **Q3** | 24.5K–36.1K (`352,471`) | **9,968 / 511.1** | 9,574 / 299.7 | 3,542 / 244.8 | 2,265 / 102.6 | **1.04× / 1.71×** | 2.81× / 2.09× | 4.40× / 4.98× |
+| **Q4** | 37.7K–77.9K (`601,451`) | **9,312 / 480.7** | 8,242 / 294.1 | 2,966 / 207.0 | 1,889 / 97.3 | **1.13× / 1.63×** | **3.14× / 2.32×** | **4.93× / 4.94×** |
+| **Q1 → Q4 change** | — | **−9.3% / +2.5%** | −4.8% / −4.6% | −27.2% / −26.2% | −26.2% / −12.7% | — | — | — |
 
 Per-quartile wall time (sum of client request durations, excluding inter-request dispatch) and completion token counts:
 
 | Quartile | Flint-5080 (Wall s / Toks) | Basalt + DFlash 2 (Wall s / Toks) | Strata + DFlash 2 (Wall s / Toks) | `llama.cpp` (Wall s / Toks) |
 |---|---:|---:|---:|---:|
-| **Q1** | 26.50 s / 6,802 | 24.61 s / 3,216 | 57.83 s / 7,762 | 65.65 s / 1,973 |
-| **Q2** | 33.45 s / 3,676 | 35.53 s / 2,712 | 103.20 s / 8,914 | 197.81 s / 10,022 |
-| **Q3** | 41.13 s / 2,992 | 47.39 s / 3,180 | 106.45 s / 1,712 | 191.38 s / 3,679 |
-| **Q4** | 71.67 s / 3,460 | 84.95 s / 3,533 | 216.79 s / 2,914 | 379.43 s / 5,958 |
+| **Q1** | 26.46 s / 6,802 | 24.61 s / 3,216 | 57.83 s / 7,762 | 65.65 s / 1,973 |
+| **Q2** | 33.43 s / 3,676 | 35.53 s / 2,712 | 103.20 s / 8,914 | 197.81 s / 10,022 |
+| **Q3** | 41.19 s / 2,992 | 47.39 s / 3,180 | 106.45 s / 1,712 | 191.38 s / 3,679 |
+| **Q4** | 71.76 s / 3,460 | 84.95 s / 3,533 | 216.79 s / 2,914 | 379.43 s / 5,958 |
 
 ---
 
@@ -56,10 +56,10 @@ Per-quartile wall time (sum of client request durations, excluding inter-request
 
 ### Flint-5080
 
-- **Revision**: `76f7b79` (Prefill SOL Round 2; CUDA 13.0.88, `sm_120a`, Rust 1.99.1).
+- **Revision**: `kld-decode-v1` on top of `4d9149b` / `76f7b79` (cluster-free single-pass `BlockResidual`, `MsgGate` padding, 16-split drafter SWA; CUDA 13.0.88, `sm_120a`, Rust 1.99.1).
 - **Weights**: `Maxrio/Inkling-2-Mini-exl3` (`3.3bpw`, `moe_attn_segmented`) + `incoai/Inkling-2-Mini-DFlash2` with block-128 FP8 drafter and shared unembed (`12,603,535,360` bytes / `12.60 GB` / `11.74 GiB` resident weights arena).
 - **Runtime**: NVFP4 Full KV, BF16 SWA and drafter KV, DFlash 2 width 8, CUDA Graphs, `prefill_chunk_size = 2048`, zero GPU prefix snapshots, 512 MiB reserve (`max_context = 265,536`), zero CPU offload.
-- **Archive**: `@prefill-r2-agent48` (`20261204T203438.387425Z-bench-run-6232ce9e.json`).
+- **Archive**: `@kld-decode-agent48` (`20261205T052751.217563Z-bench-run-df8da327.json`; previous `@prefill-r2-agent48` archive `20261204T203438.387425Z-bench-run-6232ce9e.json`).
 
 ### Basalt + DFlash 2
 
@@ -103,7 +103,7 @@ Per-quartile wall time (sum of client request durations, excluding inter-request
 ## 4. Notes on Scope & Tradeoffs
 
 - **Two distinct 16 GB design points (Flint-5080 vs Basalt)**:
-  - **Flint-5080** compresses weights to `3.3 bpw` EXL3 + block-128 FP8 (`12.60 GB`) to stay **100% resident in 16 GB VRAM** with **266K context**, zero CPU offload, and the highest decode and prefill throughput across all four quartiles (`9,752` prefill / `458.6` pooled decode / `513.4` median decode).
+  - **Flint-5080** compresses weights to `3.3 bpw` EXL3 + block-128 FP8 (`12.60 GB`) to stay **100% resident in 16 GB VRAM** with **266K context**, zero CPU offload, and the highest decode and prefill throughput across all four quartiles (`9,726` prefill / `461.8` pooled decode / `498.0` median decode).
   - **Basalt** preserves the official ~20 GB NVFP4/MXFP8 routed experts (reported mean KLD `~0.0067` with `--kv nvfp4` vs BF16-expanded reference on 100 WikiText chunks, closer to the official checkpoint than `3.3 bpw` EXL3's `0.0121` weight KLD) by spilling `6.5 GiB` (embedding + 1,060 experts) into host RAM and computing misses on the i9-13900K CPU pool. Even with 96.8% GPU expert hits via elastic copy-back and prompt loan, the larger weights and remaining CPU-spilled misses cap decode at `294.9 tok/s` pooled (`289.8` median) and constrain max context to `92K` at this spill tier.
 - **Single-request 86K probes**: All external engines accepted an 86,626-token streamed chat request with a tool definition and `stream_options.include_usage`. Strata emitted `reasoning_content` and a parsed tool call; Basalt (`--answer-room 0`) streamed `reasoning_content` at `7,647 tok/s` prefill / `310.2 tok/s` decode to the 256-token probe cap (and emitted a parsed `report_number` tool call under default `--answer-room auto`), then finished `48/48` `tool_calls` across `agent48`; `llama.cpp` reached the 256-token probe cap without emitting a visible reasoning/tool delta and subsequently returned 47 parsed `tool_calls` finishes across `agent48`.
 - **Greedy trajectory variance**: Different weight quantizations produce different completion token totals under greedy decoding (`16,930` vs `12,641` vs `21,302` vs `21,632`), which affects total wall time in addition to per-token prefill/decode rates.
