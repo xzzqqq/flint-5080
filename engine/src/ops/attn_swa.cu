@@ -2,8 +2,12 @@
 
 #include <type_traits>
 
-#include "attn_common.cuh"
+#include "attention_ops.h"
+#include "attn_prefill_mma.cuh"
+#include "attn_scalar.cuh"
 #include "dense_prepare.cuh"
+
+using namespace flint::attn_detail;
 
 namespace {
 // One warp owns (query token, Q head) and four consecutive output channels per lane.

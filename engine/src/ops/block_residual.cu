@@ -4,6 +4,8 @@
 #include "loop_res_common.cuh"
 #include "row_reduction.cuh"
 
+using namespace flint::loop_res_detail;
+
 namespace {
 __device__ float Read(const void* x, int i, FlintType type) {
   if (type == FLINT_F32) return static_cast<const float*>(x)[i];

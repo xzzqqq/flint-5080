@@ -4,15 +4,15 @@
 
 #include "loop_res_ops.h"
 
-namespace {
-constexpr int kStates = 8;
-constexpr int kWarps = 8;
+namespace flint::loop_res_detail {
+inline constexpr int kStates = 8;
+inline constexpr int kWarps = 8;
 
 // One squared norm per state, followed by one dot-product row per query.
-constexpr int kMaxStats = 5 * kStates;
-constexpr int kChannels = 2304;
-constexpr int kStripeQuads = kWarps * 32 / 4;
-constexpr int kStripes = kChannels / (kWarps * 32);
+inline constexpr int kMaxStats = 5 * kStates;
+inline constexpr int kChannels = 2304;
+inline constexpr int kStripeQuads = kWarps * 32 / 4;
+inline constexpr int kStripes = kChannels / (kWarps * 32);
 
 __device__ inline float4 UnpackB4(uint2 v) {
   auto lo =
@@ -76,8 +76,6 @@ __device__ inline float PrefillInvRms(const float4 (&values)[512 / threads + 1],
   __syncthreads();
   return sums[0];
 }
-}  // namespace
 
-namespace flint::loop_res_detail {
 int LaunchBlockResidualPrefill(FastResidualParams p, cudaStream_t stream);
 }  // namespace flint::loop_res_detail

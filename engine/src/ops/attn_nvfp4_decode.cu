@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <type_traits>
 
-#include "attn_common.cuh"
+#include "attn_nvfp4_common.cuh"
+#include "attn_scalar.cuh"
 #include "dense_prepare.cuh"
+
+using namespace flint::attn_detail;
 
 namespace {
 // Decode partials store a base-two log peak and an unshifted NVFP4 numerator.
@@ -339,9 +342,9 @@ int flint_attention_nvfp4_splits(int tokens, int capacity) {
   return std::min(tiles, PrefillLimit(capacity - tokens, limit));
 }
 
-namespace flint::attn_detail {
-int ForwardNvfp4(Nvfp4AttentionParams p, DenseAttentionInput dst, void* s, const void* table,
-                 const void* rel_scale) {
+namespace {
+int ForwardNvfp4(Nvfp4AttentionParams p, DenseAttentionInput dst, void* s,
+                 const void* table = nullptr, const void* rel_scale = nullptr) {
   if (!p.q || !p.cache_k || !p.cache_v || !p.scale_k || !p.scale_v || !p.rel || !p.sink || !p.y ||
       p.tokens < 1 || p.capacity < 1 || p.position < 0 || p.position > p.capacity - p.tokens)
     return cudaErrorInvalidValue;
@@ -363,14 +366,20 @@ int ForwardNvfp4(Nvfp4AttentionParams p, DenseAttentionInput dst, void* s, const
     CombineNvfp4<false><<<24 * p.tokens, 128, 0, stream>>>(p, splits);
   return cudaGetLastError();
 }
-}  // namespace flint::attn_detail
+}  // namespace
 
 int flint_attention_forward_nvfp4(Nvfp4AttentionParams p, void* stream) {
-  return flint::attn_detail::ForwardNvfp4(p, {}, stream);
+  return ForwardNvfp4(p, {}, stream);
 }
 int flint_attention_verify_nvfp4_prepared(Nvfp4AttentionParams p, DenseAttentionInput dst,
                                           void* stream) {
   if (p.tokens != 8 || !p.scores || !dst.fragments || !dst.suh || !dst.gate)
     return cudaErrorInvalidValue;
-  return flint::attn_detail::ForwardNvfp4(p, dst, stream);
+  return ForwardNvfp4(p, dst, stream);
+}
+
+int flint_nvfp4_prefill_relative(Nvfp4AttentionParams p, const void* table, const void* rel_scale,
+                                 void* stream) {
+  if (p.tokens <= kMaxExactPrefillTokens || !table || !rel_scale) return cudaErrorInvalidValue;
+  return ForwardNvfp4(p, {}, stream, table, rel_scale);
 }

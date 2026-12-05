@@ -1,6 +1,10 @@
 #include <math_constants.h>
 
-#include "attn_common.cuh"
+#include "attn_nvfp4_common.cuh"
+#include "attn_prefill_mma.cuh"
+#include "attn_scalar.cuh"
+
+using namespace flint::attn_detail;
 
 namespace {
 __device__ FragA MakeQueryFragment(Nvfp4AttentionParams p, int row, int pair, int k) {
@@ -362,9 +366,3 @@ void LaunchNvfp4Prefill(Nvfp4AttentionParams p, int splits, cudaStream_t stream,
     Nvfp4PrefillMma<false, false><<<dim3(8, (3 * p.tokens + 63) / 64, splits), 128, 0, stream>>>(p);
 }
 }  // namespace flint::attn_detail
-
-int flint_nvfp4_prefill_relative(Nvfp4AttentionParams p, const void* table, const void* rel_scale,
-                                 void* stream) {
-  if (p.tokens <= kMaxExactPrefillTokens || !table || !rel_scale) return cudaErrorInvalidValue;
-  return flint::attn_detail::ForwardNvfp4(p, {}, stream, table, rel_scale);
-}

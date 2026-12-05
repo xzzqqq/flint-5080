@@ -2,6 +2,8 @@
 
 #include "loop_res_common.cuh"
 
+using namespace flint::loop_res_detail;
+
 namespace {
 template <int Queries>
 __global__ void BlockResidualPrefill(FastResidualParams p) {

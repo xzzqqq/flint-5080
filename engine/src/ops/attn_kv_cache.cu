@@ -1,7 +1,10 @@
 #include <cuda_fp8.h>
 
-#include "attn_common.cuh"
+#include "attention_ops.h"
+#include "attn_scalar.cuh"
 #include "row_reduction.cuh"
+
+using namespace flint::attn_detail;
 
 namespace {
 __global__ void Clip(ClipParams p, int heads, int dim, float threshold) {
@@ -40,22 +43,6 @@ __global__ void Cache(CacheParams p) {
     static_cast<B*>(p.cache_k)[dest] = static_cast<const B*>(p.k)[src];
     static_cast<B*>(p.cache_v)[dest] = static_cast<const B*>(p.v)[src];
   }
-}
-// Eight lanes encode a block, one byte per lane. PTX packs its first operand high.
-__device__ uint8_t PackPair(float even, float odd) {
-  uint16_t result;
-  asm("{ .reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b, %1, %2; mov.b16 %0, {b, 0}; }"
-      : "=h"(result)
-      : "f"(odd), "f"(even));
-  return result;
-}
-__device__ __nv_bfloat162 DecodePair(uint8_t byte, float scale) {
-  uint32_t pair;
-  asm("{ .reg .b8 b, unused; mov.b16 {b, unused}, %1; cvt.rn.f16x2.e2m1x2 %0, b; }"
-      : "=r"(pair)
-      : "h"(uint16_t(byte)));
-  float2 f = __half22float2(__half2_raw{uint16_t(pair), uint16_t(pair >> 16)});
-  return __floats2bfloat162_rn(f.x * scale, f.y * scale);
 }
 __device__ float DecodeScale(uint8_t bits) {
   __nv_fp8_e4m3 s;

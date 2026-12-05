@@ -3,6 +3,8 @@
 #include "loop_res_common.cuh"
 #include "row_reduction.cuh"
 
+using namespace flint::loop_res_detail;
+
 namespace {
 __device__ void Write(void* y, int i, float v, FlintType type) {
   if (type == FLINT_F32)
