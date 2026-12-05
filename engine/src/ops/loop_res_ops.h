@@ -56,8 +56,9 @@ int flint_message_gate_prep(PrepParams p, void* cuda_stream);
 int flint_message_gate_prep_with_inv(PrepParams p, const float* x_inv, const float* msg_inv,
                                      void* cuda_stream);
 int flint_message_gate_mix(MixParams p, void* cuda_stream);
-int flint_prefill_mix_norm(MixParams p, const void* norm, void* out, int tokens, const void* block,
-                           const void* hidden, const float* weights, int gate_stride, void* stream);
+int flint_prefill_ctl_up_mix(const void* z, const void* forget, const void* gain, const float* x,
+                             const void* block, const void* hidden, const float* weights,
+                             float* mix, const void* norm, void* out, int tokens, void* stream);
 int flint_message_gate_mix_norm(MixParams p, const void* norm_weight, void* norm_out, int tokens,
                                 int width, void* cuda_stream);
 int flint_merge_cross_pass_queries(MergeParams p, void* cuda_stream);

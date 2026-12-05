@@ -33,10 +33,10 @@ typedef struct {
   const int* ids;     /* Optional. Accumulate in ascending expert order when provided. */
   const int* row_map; /* Optional token-major slot -> expert_outputs row. */
 } AccumParams;
-/* Recorded T=8 MLP convolution. State stays committed until speculative acceptance. */
+/* Recorded verify writes trace. Wide unrecorded prefill advances state. */
 typedef struct {
   const void* weight;
-  const float *state, *partial;
+  float *state, *partial;
   float* trace;
   void* hidden;
 } MoeConvParams;

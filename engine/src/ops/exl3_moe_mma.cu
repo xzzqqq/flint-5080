@@ -2,6 +2,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <type_traits>
+
 #include "exl3_fragment.cuh"
 #include "exl3_moe_ops.h"
 #include "moe_group.cuh"
@@ -232,6 +234,38 @@ __device__ int PrefillInputOffset(int row, int k_tile, int lane) {
          lane;
 }
 
+__device__ __forceinline__ float FastTanh(float x) {
+  float y;
+  asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+
+__device__ __forceinline__ float FastSigmoid(float x) {
+  float e;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(-x * 1.4426950408889634f));
+  return __frcp_rn(1.f + e);
+}
+
+// The two halves of each MMA B operand come from columns eight apart.
+template <int K>
+__device__ void StorePrefillFragments(void* dst, int row, int col, float (&v)[4]) {
+  int lane = threadIdx.x % 32;
+  unsigned words[2];
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    auto h = __hmul2(flint::exl3::PackPrefillHalf(v[2 * i], v[2 * i + 1]), __float2half2_rn(0.5f));
+    words[i] = __float_as_uint(reinterpret_cast<const float&>(h));
+  }
+  unsigned lo = __shfl_xor_sync(0xffffffff, words[0], 2);
+  unsigned hi = __shfl_xor_sync(0xffffffff, words[1], 2);
+  uint2 pair = lane & 2 ? make_uint2(hi, words[1]) : make_uint2(words[0], lo);
+  int offset = PrefillInputOffset<K>(row, col / 16, 2 * (lane & 1) + ((lane >> 1) & 1));
+  if constexpr (K == kHiddenWidth)
+    __stcs(static_cast<uint2*>(dst) + offset, pair);
+  else
+    static_cast<uint2*>(dst)[offset] = pair;
+}
+
 template <int Pack>
 __device__ TrellisWords<Pack> LoadPrefillWords(const TrellisWords<Pack>* ptr) {
   // Use streaming loads for trellis words; activation fragments are reused across panels.
@@ -279,12 +313,17 @@ struct PrefillOutputTile {
   int begin, rows;
   Quad<__half> scales[32];
 };
+struct GateUpTile : PrefillOutputTile {
+  volatile int fragment, panel;
+  const short* volatile trellis;
+  Quad<__half> up_scale[32], down_scale[32];
+};
 constexpr int kEpilogueRows = 8;
 
-template <int K2, int K, int TileRows>
+template <int K2, int K, int TileRows, bool Up = false, class Tile>
 __device__ void ProjectPrefill(MoeMmaParams p, ExpertProjection expert, int begin, int tile,
-                               float (*panel)[kHadamardWidth],
-                               const PrefillOutputTile& output_tile) {
+                               float (*panel)[kHadamardWidth], const Tile& output_tile,
+                               Quad<B>* gate) {
   constexpr int row_groups = TileRows / 8;
   constexpr int pack = K / flint::exl3::kMoePackChannels;
   constexpr int words = 4 * K2;
@@ -295,7 +334,16 @@ __device__ void ProjectPrefill(MoeMmaParams p, ExpertProjection expert, int begi
   const int next_lane = (((word + 1) * 32 - 16 + words - 1) / words) % 32;
   // Expert fragments start on an eight-row boundary. Each warp therefore reads
   // one aligned group of eight rows, including the padded final group.
-  const int first = p.source_rows[begin] * (K / 4) + lane;
+  if constexpr (K == kHiddenWidth) {
+    tile = (output_tile.panel + (Up ? kIntermediatePanels : 0)) * 8 + threadIdx.x / 32;
+    expert.trellis = output_tile.trellis;
+  }
+  int fragment;
+  if constexpr (K == kHiddenWidth)
+    fragment = output_tile.fragment;
+  else
+    fragment = p.source_rows[begin];
+  const int first = fragment * (K / 4) + lane;
   float sum[row_groups][4] = {};
 #pragma unroll 1
   for (int seg = 0; seg < kMoeSegments; ++seg) {
@@ -345,7 +393,8 @@ __device__ void ProjectPrefill(MoeMmaParams p, ExpertProjection expert, int begi
     for (int rr = 0; rr < slab / 8; ++rr) {
       int r = rr * 8 + warp;
       if (start + r >= output_tile.rows) continue;
-      const auto scales = output_tile.scales[lane];
+      auto scales = output_tile.scales[lane];
+      if constexpr (Up) scales = output_tile.up_scale[lane];
       int col = lane * 4;
       auto input = *reinterpret_cast<const float4*>(&panel[r][col ^ ((r % 8) * 4)]);
       float v[4] = {input.x, input.y, input.z, input.w};
@@ -354,12 +403,35 @@ __device__ void ProjectPrefill(MoeMmaParams p, ExpertProjection expert, int begi
       Quad<B> output;
 #pragma unroll
       for (int j = 0; j < 4; ++j) output.v[j] = __float2bfloat16_rn(v[j] * float(scales.v[j]));
-      reinterpret_cast<Quad<B>*>(
-          p.projected)[(size_t(output_tile.begin + start + r) * kHiddenWidth + panel_col + col) /
-                       4] = output;
+      if constexpr (K == kHiddenWidth) {
+        int idx = (start + r) * 32 + lane;
+        if constexpr (!Up) {
+          gate[idx] = output;
+        } else {
+          auto gates = gate[idx];
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            float x = float(gates.v[j]), u = float(output.v[j]);
+            float act =
+                (4.f * FastTanh(x / 4.f)) * FastSigmoid(x) * (25.f * FastTanh(u * (1.f / 25.f)));
+            output.v[j] = __float2bfloat16_rn(act);
+          }
+          gate[idx] = output;
+        }
+      } else {
+        reinterpret_cast<Quad<B>*>(
+            p.projected)[(size_t(output_tile.begin + start + r) * kHiddenWidth + panel_col + col) /
+                         4] = output;
+      }
     }
     if (start + slab < TileRows) __syncthreads();
   }
+}
+
+template <int K2, int TileRows, bool Up>
+__device__ __noinline__ void GateUpPass(const MoeMmaParams& p, float (*panel)[kHadamardWidth],
+                                        const GateUpTile& tile, Quad<B>* gate) {
+  ProjectPrefill<K2, kHiddenWidth, TileRows, Up>(p, {}, 0, 0, panel, tile, gate);
 }
 
 constexpr int kPrefillWarps = 8;
@@ -367,64 +439,107 @@ constexpr int kPrefillThreads = kPrefillWarps * 32;
 constexpr int kJobStripe = 32;
 constexpr int kOutputPanels = kHiddenWidth / (16 * kPrefillWarps);
 template <int K>
-__global__ void __launch_bounds__(kPrefillThreads, 2) GroupedMoePrefill(MoeMmaParams p) {
+__global__ void __launch_bounds__(kPrefillThreads, 2)
+    GroupedMoePrefill(const __grid_constant__ MoeMmaParams p, const ExpertProjection* down) {
+  constexpr int panels = K == kHiddenWidth ? kIntermediatePanels : kOutputPanels;
+  __shared__ Quad<B> gate[K == kHiddenWidth ? kMoeMmaPrefillRows * 32 : 1];
+
   // Finish all output panels for a stripe of expert tiles while its activations fit in L2.
   __shared__ __align__(16) float panel[kEpilogueRows][kHadamardWidth];
-  const int job = blockIdx.x / (kJobStripe * kOutputPanels) * kJobStripe + blockIdx.x % kJobStripe;
+  const int job = blockIdx.x / (kJobStripe * panels) * kJobStripe + blockIdx.x % kJobStripe;
   if (job >= *p.num_tiles) return;
   int begin = p.tile_begin[job], rows = p.tile_end[job] - begin;
   ExpertProjection expert = p.table[p.tile_expert[job]];
-  int tile = (blockIdx.x / kJobStripe % kOutputPanels) * kPrefillWarps + threadIdx.x / 32;
+  int tile = (blockIdx.x / kJobStripe % panels) * kPrefillWarps + threadIdx.x / 32;
   // The first epilogue barrier publishes the scales and bounds to every warp.
-  __shared__ PrefillOutputTile output_tile;
-  if (threadIdx.x < 32)
-    output_tile.scales[threadIdx.x] =
-        static_cast<const Quad<__half>*>(expert.svh)[(tile * 16) / 4 + threadIdx.x];
+  __shared__ std::conditional_t<K == kHiddenWidth, GateUpTile, PrefillOutputTile> output_tile;
+  if (threadIdx.x < 32) {
+    int q = tile * 4 + threadIdx.x;
+    auto svh = static_cast<const Quad<__half>*>(expert.svh);
+    output_tile.scales[threadIdx.x] = svh[q];
+    if constexpr (K == kHiddenWidth) {
+      output_tile.up_scale[threadIdx.x] = svh[q + kIntermediatePanels * 32];
+      output_tile.down_scale[threadIdx.x] =
+          static_cast<const Quad<__half>*>(down[p.tile_expert[job]].suh)[q];
+    }
+  }
   if (!threadIdx.x) {
     output_tile.begin = begin;
     output_tile.rows = rows;
+    if constexpr (K == kHiddenWidth) {
+      output_tile.fragment = p.source_rows[begin];
+      output_tile.panel = tile / kPrefillWarps;
+      output_tile.trellis = expert.trellis;
+    }
   }
+  if constexpr (K == kHiddenWidth) __syncthreads();
   auto project = [&]<int K2>() {
+    auto run = [&]<int R>() {
+      if constexpr (K == kHiddenWidth) {
+        GateUpPass<K2, R, false>(p, panel, output_tile, gate);
+        __syncthreads();
+        GateUpPass<K2, R, true>(p, panel, output_tile, gate);
+      } else {
+        ProjectPrefill<K2, K, R>(p, expert, begin, tile, panel, output_tile, gate);
+      }
+    };
     if (rows <= 8)
-      ProjectPrefill<K2, K, 8>(p, expert, begin, tile, panel, output_tile);
+      run.template operator()<8>();
     else if (rows <= 16)
-      ProjectPrefill<K2, K, 16>(p, expert, begin, tile, panel, output_tile);
+      run.template operator()<16>();
     else if (rows <= 24)
-      ProjectPrefill<K2, K, 24>(p, expert, begin, tile, panel, output_tile);
+      run.template operator()<24>();
     else if (rows <= 32)
-      ProjectPrefill<K2, K, 32>(p, expert, begin, tile, panel, output_tile);
+      run.template operator()<32>();
     else if (rows <= 40)
-      ProjectPrefill<K2, K, 40>(p, expert, begin, tile, panel, output_tile);
+      run.template operator()<40>();
     else if (rows <= 48)
-      ProjectPrefill<K2, K, 48>(p, expert, begin, tile, panel, output_tile);
+      run.template operator()<48>();
     else if (rows <= 56)
-      ProjectPrefill<K2, K, 56>(p, expert, begin, tile, panel, output_tile);
+      run.template operator()<56>();
     else if (rows <= 64)
-      ProjectPrefill<K2, K, 64>(p, expert, begin, tile, panel, output_tile);
+      run.template operator()<64>();
     else if (rows <= 72)
-      ProjectPrefill<K2, K, 72>(p, expert, begin, tile, panel, output_tile);
+      run.template operator()<72>();
     else if (rows <= 80)
-      ProjectPrefill<K2, K, 80>(p, expert, begin, tile, panel, output_tile);
+      run.template operator()<80>();
     else if (rows <= 88)
-      ProjectPrefill<K2, K, 88>(p, expert, begin, tile, panel, output_tile);
+      run.template operator()<88>();
     else
-      ProjectPrefill<K2, K, kMoeMmaPrefillRows>(p, expert, begin, tile, panel, output_tile);
+      run.template operator()<kMoeMmaPrefillRows>();
   };
   if (expert.k2 == 6)
     project.template operator()<6>();
   else
     project.template operator()<7>();
+
+  if constexpr (K == kHiddenWidth) {
+    // Each lane consumes the same rows and columns it produced in the Up pass.
+    int lane = threadIdx.x % 32, col = output_tile.panel * kHadamardWidth + lane * 4;
+    auto scale = output_tile.down_scale[lane];
+    int fragment = output_tile.fragment;
+    for (int r = threadIdx.x / 32; r < output_tile.rows; r += kPrefillWarps) {
+      auto act = gate[r * 32 + lane];
+      float v[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) v[j] = float(act.v[j]) * float(scale.v[j]);
+      PanelWht(v);
+      StorePrefillFragments<kIntermediateWidth>(p.projected, fragment + r, col, v);
+    }
+  }
 }
 
 template <int K>
-void LaunchProjection(MoeMmaParams p, MoeGroupParams group, cudaStream_t stream) {
+void LaunchProjection(MoeMmaParams p, MoeGroupParams group, cudaStream_t stream,
+                      const ExpertProjection* down = nullptr) {
   if (group.tile_rows == 4) {
     GroupedMoeMma<K, 1><<<kPersistentBlocks, kBlockThreads, 0, stream>>>(p);
   } else {
     int max_tiles = group.tokens * 8 / group.tile_rows + 128;
     static_assert(kHiddenWidth % (16 * kPrefillWarps) == 0);
-    dim3 grid(((max_tiles + kJobStripe - 1) / kJobStripe) * kJobStripe * kOutputPanels);
-    GroupedMoePrefill<K><<<grid, kPrefillThreads, 0, stream>>>(p);
+    dim3 grid(((max_tiles + kJobStripe - 1) / kJobStripe) * kJobStripe *
+              (K == kHiddenWidth ? kIntermediatePanels : kOutputPanels));
+    GroupedMoePrefill<K><<<grid, kPrefillThreads, 0, stream>>>(p, down);
   }
 }
 
@@ -491,11 +606,9 @@ __device__ B AccumulatePanel(MoeMmaParams p, const int* ids, const int* map, con
   return __float2bfloat16_rn(0.f);
 }
 // Each lane reduces four channels in the same expert-ID order as AccumulatePanel.
-__global__ void FinishAccumPrefill(MoeMmaParams p, const int* ids, const int* map,
-                                   const float* weights) {
-  int token = blockIdx.y, lane = threadIdx.x % 32;
-  int col = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
-  if (col >= kHiddenWidth) return;
+__device__ Quad<B> ReducePrefill(MoeMmaParams p, const int* ids, const int* map,
+                                 const float* weights, int token, int col) {
+  int lane = threadIdx.x % 32;
   int slot = token * 8 + lane % 8, e = ids[slot], row = map[slot], rank = 0;
   float weight = weights[slot];
 #pragma unroll
@@ -515,7 +628,28 @@ __global__ void FinishAccumPrefill(MoeMmaParams p, const int* ids, const int* ma
   Quad<B> out;
 #pragma unroll
   for (int j = 0; j < 4; ++j) out.v[j] = __float2bfloat16_rn(acc[j]);
+  return out;
+}
+__global__ void FinishAccumPrefill(MoeMmaParams p, const int* ids, const int* map,
+                                   const float* weights) {
+  int token = blockIdx.y, col = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+  if (col >= kHiddenWidth) return;
+  auto out = ReducePrefill(p, ids, map, weights, token, col);
   static_cast<Quad<B>*>(p.output)[(size_t(token) * kHiddenWidth + col) / 4] = out;
+}
+constexpr int kConvPrefillRows = 64;
+__global__ void FinishAccumConvPrefill(MoeMmaParams p, const int* ids, const int* map,
+                                       const float* weights, int tokens, MoeConvParams conv) {
+  const int col = blockIdx.x * 128 + threadIdx.x % 32 * 4;
+  auto finish = [&](int row) { return ReducePrefill(p, ids, map, weights, row, col); };
+  auto store = [&](int idx, const float (&y)[4]) {
+    auto part = reinterpret_cast<const float4*>(conv.partial)[idx];
+    static_cast<Quad<B>*>(conv.hidden)[idx] = {
+        {__float2bfloat16_rn(part.x + y[0]), __float2bfloat16_rn(part.y + y[1]),
+         __float2bfloat16_rn(part.z + y[2]), __float2bfloat16_rn(part.w + y[3])}};
+  };
+  flint::sconv::FinishPrefillTile<kConvPrefillRows, kHiddenWidth>(tokens, conv.weight, conv.state,
+                                                                  finish, store);
 }
 __global__ void FinishAccum(MoeMmaParams p, const int* ids, const int* map, const float* weights) {
   int token = blockIdx.x / kHiddenPanels, panel = blockIdx.x % kHiddenPanels;
@@ -569,10 +703,6 @@ __device__ void FinishPrefillPanel(MoeMmaParams p, int row, int col, const Quad<
     v[j] = __bfloat162float(__float2bfloat16_rn(v[j] * __half2float(svh.v[j])));
 }
 
-__global__ void GroupPrefill(MoeGroupParams group) {
-  flint::BuildMoeGroups<true, false, kMoePrefillFragmentRows>(group);
-}
-
 template <int K, bool Compensated = false>
 __global__ void PrepareFragments(MoeMmaParams p, MoeGroupParams group, const ExpertProjection* down,
                                  __half* rotated) {
@@ -591,26 +721,19 @@ __global__ void PrepareFragments(MoeMmaParams p, MoeGroupParams group, const Exp
   int col = task % panels * kHadamardWidth + threadIdx.x % 32 * 4;
   float v[4];
   if constexpr (K == kHiddenWidth) {
-    auto x = static_cast<const Quad<B>*>(p.input)[(size_t(row / 8) * K + col) / 4];
-    auto scale = static_cast<const Quad<__half>*>(p.table[group.ids[row]].suh)[col / 4];
+    int token = Compensated ? row / 8 : reinterpret_cast<const int*>(p.projected)[row];
+    int expert = Compensated ? group.ids[row] : group.grouped_expert[row];
+    auto x = static_cast<const Quad<B>*>(p.input)[(size_t(token) * K + col) / 4];
+    auto scale = static_cast<const Quad<__half>*>(p.table[expert].suh)[col / 4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] = __bfloat162float(x.v[j]) * __half2float(scale.v[j]);
   } else {
     int e = group.grouped_expert[row];
     float u[4];
-    if constexpr (Compensated) {
-      const auto* scale = static_cast<const Quad<__half>*>(p.table[e].svh);
-      FinishPrefillPanel(p, row, col, scale, v);
-      FinishPrefillPanel(p, row, K + col, scale, u);
-    } else {
-      auto* projected = reinterpret_cast<const Quad<B>*>(p.projected) + size_t(row) * p.n / 4;
-      auto gate = projected[col / 4], up = projected[(K + col) / 4];
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        v[j] = float(gate.v[j]);
-        u[j] = float(up.v[j]);
-      }
-    }
+    static_assert(Compensated);
+    const auto* scale = static_cast<const Quad<__half>*>(p.table[e].svh);
+    FinishPrefillPanel(p, row, col, scale, v);
+    FinishPrefillPanel(p, row, K + col, scale, u);
     auto suh = static_cast<const Quad<__half>*>(down[e].suh)[col / 4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -621,25 +744,17 @@ __global__ void PrepareFragments(MoeMmaParams p, MoeGroupParams group, const Exp
     }
   }
   PanelWht(v);
+  if constexpr (!Compensated) {
+    StorePrefillFragments<K>(rotated, group.grouped_source[row], col, v);
+  } else {
 #pragma unroll
-  for (int j = 0; j < 4; j += 2) {
-    if constexpr (Compensated) {
+    for (int j = 0; j < 4; j += 2) {
       __half2 hi = __floats2half2_rn(v[j], v[j + 1]);
       float2 rounded = __half22float2(hi);
       __half2 lo = __floats2half2_rn((v[j] - rounded.x) * kResidualScale,
                                      (v[j + 1] - rounded.y) * kResidualScale);
       *reinterpret_cast<__half2*>(rotated + FragmentOffset(row, K, col + j, 0)) = hi;
       *reinterpret_cast<__half2*>(rotated + FragmentOffset(row, K, col + j, 1)) = lo;
-    } else {
-      int pair = (col + j) % 16 / 2;
-      // Gate/up starts in routing-slot order; down already reads expert-grouped rows.
-      int grouped = K == kHiddenWidth ? group.slot_to_grouped[row] : row;
-      int out_row = group.grouped_source[grouped];
-      int offset = PrefillInputOffset<K>(out_row, col / 16, pair % 4);
-      auto* dst = reinterpret_cast<__half2*>(rotated);
-      // At half scale, 192 products bounded by 64 * 4 fit in FP16.
-      dst[2 * offset + pair / 4] =
-          __hmul2(flint::exl3::PackPrefillHalf(v[j], v[j + 1]), __float2half2_rn(0.5f));
     }
   }
 }
@@ -650,8 +765,8 @@ int flint_moe_mma_layout(MoeMmaParams p, const ExpertProjection* down, const flo
   if (p.k != kHiddenWidth || p.n != kHiddenWidth || group.tokens < 1 ||
       (group.tile_rows != 4 && group.tile_rows != kMoeMmaPrefillRows))
     return cudaErrorInvalidValue;
-  if (conv && (group.tokens != 8 || !conv->trace || !conv->weight || !conv->state ||
-               !conv->partial || !conv->hidden))
+  if (conv && ((conv->trace ? group.tokens != 8 : group.tokens <= 32) || !conv->weight ||
+               !conv->state || !conv->partial || !conv->hidden))
     return cudaErrorInvalidValue;
   const int rows = group.tokens * 8;
   auto s = static_cast<cudaStream_t>(stream);
@@ -660,7 +775,15 @@ int flint_moe_mma_layout(MoeMmaParams p, const ExpertProjection* down, const flo
   };
   auto* fragments = static_cast<__half*>(rotated);
   if (group.tile_rows == kMoeMmaPrefillRows) {
-    GroupPrefill<<<1, kBlockThreads, 0, s>>>(group);
+    // Reuse projection scratch until the Gate/Up kernel starts.
+    constexpr int threads = flint::kPrefillGroupThreads;
+    int nblocks = (rows + threads - 1) / threads;
+    auto* tokens = reinterpret_cast<int*>(p.projected);
+    auto* padding = tokens + rows;
+    auto* hist = padding + 128;
+    flint::HistogramPrefill<<<nblocks, threads, 0, s>>>(group, hist);
+    flint::BuildPrefillTiles<kFragmentRows><<<1, 128, 0, s>>>(group, nblocks, hist, padding);
+    flint::ScatterPrefill<<<nblocks, threads, 0, s>>>(group, hist, padding, tokens);
     PrepareFragments<kHiddenWidth>
         <<<blocks(kHiddenPanels), kBlockThreads, 0, s>>>(p, group, down, fragments);
   } else if (group.tokens == 8)
@@ -670,12 +793,12 @@ int flint_moe_mma_layout(MoeMmaParams p, const ExpertProjection* down, const flo
     PrepareMoeInput<<<1 + blocks(kHiddenPanels), kBlockThreads, 0, s>>>(p, fragments, rows, group);
   if (auto error = cudaGetLastError(); error != cudaSuccess) return error;
   p.input = fragments;
-  LaunchProjection<kHiddenWidth>(p, group, s);
+  LaunchProjection<kHiddenWidth>(p, group, s, down);
   if (auto error = cudaGetLastError(); error != cudaSuccess) return error;
-  if (group.tile_rows == kMoeMmaPrefillRows)
-    PrepareFragments<kIntermediateWidth>
-        <<<blocks(kIntermediatePanels), kBlockThreads, 0, s>>>(p, group, down, fragments);
-  else if (group.tokens == 8)
+  if (group.tile_rows == kMoeMmaPrefillRows) {
+    p.input = p.projected;
+    p.projected = static_cast<float*>(rotated);
+  } else if (group.tokens == 8)
     PrepareFragments<kIntermediateWidth, true>
         <<<blocks(kIntermediatePanels), kBlockThreads, 0, s>>>(p, group, down, fragments);
   else
@@ -687,8 +810,14 @@ int flint_moe_mma_layout(MoeMmaParams p, const ExpertProjection* down, const flo
   LaunchProjection<kIntermediateWidth>(p, group, s);
   if (auto error = cudaGetLastError(); error != cudaSuccess) return error;
   if (conv) {
-    FinishConv<<<8 * kHiddenPanels, 256, 0, s>>>(p, group.ids, group.slot_to_grouped, weights,
-                                                 *conv);
+    if (group.tokens > 32)
+      FinishAccumConvPrefill<<<dim3(kHiddenWidth / 128,
+                                    (group.tokens + kConvPrefillRows - 1) / kConvPrefillRows),
+                               256, 0, s>>>(p, group.ids, group.slot_to_grouped, weights,
+                                            group.tokens, *conv);
+    else
+      FinishConv<<<8 * kHiddenPanels, 256, 0, s>>>(p, group.ids, group.slot_to_grouped, weights,
+                                                   *conv);
     return cudaGetLastError();
   }
   if (group.tile_rows == kMoeMmaPrefillRows) {

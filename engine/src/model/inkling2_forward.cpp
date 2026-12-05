@@ -357,9 +357,13 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
                          recording ? kv_trace + 2 * v * model::kKvDim * (3 + t) : nullptr,
                          &dual};
     FusedSublayerSconvParams output_conv{};
-    if (fast && recording && t == 8 && l.q_proj.trellis_segmented) {
-      output_conv.conv = {tmp, l.attn_sconv, nullptr,    VisitSublayerConvState(kv, v),  tmp, t,
-                          h,   FLINT_BF16,   FLINT_BF16, sub_trace + 2 * v * h * (3 + t)};
+    const bool fuse_conv = (recording && t == 8) || (!recording && t > 32);
+    if (fast && fuse_conv && l.q_proj.trellis_segmented) {
+      output_conv.conv = {tmp,        l.attn_sconv,
+                          nullptr,    VisitSublayerConvState(kv, v),
+                          tmp,        t,
+                          h,          FLINT_BF16,
+                          FLINT_BF16, recording ? sub_trace + 2 * v * h * (3 + t) : nullptr};
       output_conv.hidden = hidden;
       output_conv.partial = partial;
       output_conv.saved_block = visit.is_block_boundary ? block(count++) : nullptr;
@@ -416,7 +420,7 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
                                        recording && moe_capture && s.seq_len == moe_capture_width
                                            ? moe_capture + size_t(v) * t * model::kTopKExperts
                                            : nullptr,
-                                       recording && t == 8 ? &mlp_conv : nullptr);
+                                       fuse_conv ? &mlp_conv : nullptr);
     if (!convolved) conv(l.mlp_sconv, VisitSublayerConvState(kv, v, 1), 1);
     if (!fast) CheckCuda(flint_add_residual(partial, tmp, hidden, n, FLINT_BF16, stream));
     if (visit.is_prologue_end) {
