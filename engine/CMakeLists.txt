@@ -52,21 +52,28 @@ add_library(engine_ops OBJECT
     src/ops/dflash2.cu src/ops/dflash2_mma.cu src/ops/dflash2_fp8_mma.cu src/ops/spec_verify.cu src/ops/spec_rollback.cu
     src/ops/attn_kv_cache.cu src/ops/attn_swa.cu src/ops/attn_nvfp4_decode.cu src/ops/attn_nvfp4_prefill.cu
     src/ops/moe.cu src/ops/block_residual.cu src/ops/block_residual_prefill.cu src/ops/message_gate.cu
-    src/ops/kv_pack.cu src/ops/gemm_cublas.cpp)
+    src/ops/gemm_cublas.cpp)
 set_target_properties(engine_ops PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(engine_ops PUBLIC src)
 target_link_libraries(engine_ops PUBLIC CUDA::cudart CUDA::cublas)
 target_compile_options(engine_ops PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-rdc=false>")
 flint_configure_cuda_target(engine_ops)
 
-add_library(engine_model OBJECT src/model/c2_runner.cpp src/model/spec_round.cpp src/model/dflash2_forward.cpp src/model/inkling2_forward.cpp src/model/submodules.cpp)
+add_library(engine_runtime_ops OBJECT src/ops/kv_pack.cu)
+set_target_properties(engine_runtime_ops PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(engine_runtime_ops PRIVATE src)
+target_link_libraries(engine_runtime_ops PRIVATE CUDA::cudart)
+target_compile_options(engine_runtime_ops PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-rdc=false>")
+flint_configure_cuda_target(engine_runtime_ops)
+
+add_library(engine_model OBJECT src/model/spec_round.cpp src/model/dflash2_forward.cpp src/model/inkling2_forward.cpp src/model/submodules.cpp)
 set_target_properties(engine_model PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(engine_model PUBLIC engine_ops CUDA::cudart CUDA::cublas)
 
 add_library(engine STATIC src/runtime/engine_api.cpp src/runtime/engine_runtime.cpp src/runtime/model_executor.cpp
-    src/runtime/sampler.cpp src/runtime/prefix_cache.cpp
+    src/runtime/sampler.cpp src/runtime/prefix_cache.cpp src/model/c2_runner.cpp
     $<TARGET_OBJECTS:smoke_op> $<TARGET_OBJECTS:engine_loader_obj>
-    $<TARGET_OBJECTS:engine_ops> $<TARGET_OBJECTS:engine_model>)
+    $<TARGET_OBJECTS:engine_ops> $<TARGET_OBJECTS:engine_model> $<TARGET_OBJECTS:engine_runtime_ops>)
 set_target_properties(engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(engine PUBLIC include PRIVATE src)
 find_package(Threads REQUIRED)
@@ -83,7 +90,7 @@ target_link_libraries(stub_forward PRIVATE CUDA::cudart)
 flint_configure_cuda_target(stub_forward)
 
 # Keep CUDA source-line attribution for nsys/ncu without bloating Release binaries.
-foreach(target engine_ops forward)
+foreach(target engine_ops engine_runtime_ops forward)
     target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>")
 endforeach()
 

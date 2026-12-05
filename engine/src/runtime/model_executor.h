@@ -103,6 +103,7 @@ class ModelExecutor {
   cudaStream_t stream_;
   WeightsArena weights_;
   const bool active_;
+  const uint32_t fixed_slots_;
   const size_t rows_, c2_scratch_min_;
   ScratchArena scratch_;
   ScratchArenaView target_scratch_, draft_scratch_;

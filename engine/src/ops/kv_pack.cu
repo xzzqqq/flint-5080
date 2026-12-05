@@ -1,11 +1,22 @@
 #include <cuda_runtime.h>
 
-#include "loader/model_constants.h"
+#include "loader/kv_layout.h"
 #include "ops/kv_pack_ops.h"
 
 namespace {
 using namespace flint::model;
-constexpr unsigned kTokens = 256, kGroup = 64, kThreads = 256;
+constexpr unsigned kTokens = flint::kHostKvBlockTokens;
+constexpr unsigned kGroup = flint::kNvfp4BlockTokens;
+constexpr unsigned kThreads = 256;
+template <bool Nvfp4>
+constexpr unsigned kDataBytes = Nvfp4 ? flint::kNvfp4DataBytesPerToken : kKvDim * sizeof(uint16_t);
+template <bool Nvfp4>
+constexpr unsigned kScaleBytes = Nvfp4 ? flint::kNvfp4ScaleBytesPerToken : 0;
+template <bool Nvfp4>
+constexpr unsigned kVisitBytes = 2 * kTokens * (kDataBytes<Nvfp4> + kScaleBytes<Nvfp4>);
+
+static_assert(kVisitBytes<true> * kNumFullVisits == flint::HostKvBlockBytes(FLINT_KV_NVFP4));
+static_assert(kVisitBytes<false> * kNumFullVisits == flint::HostKvBlockBytes(FLINT_KV_BF16));
 
 template <bool Unpack, class T>
 __device__ void Transfer(T* arena, T* slab, bool valid) {
@@ -20,9 +31,8 @@ __device__ void Transfer(T* arena, T* slab, bool valid) {
 template <bool Nvfp4, bool Unpack>
 __global__ void CopyBlocks(uint4* full, uint4* packed, size_t stride, unsigned offset,
                            unsigned capacity, unsigned first) {
-  constexpr unsigned data = Nvfp4 ? kKvDim / 2 : kKvDim * 2;
-  constexpr unsigned scale = Nvfp4 ? kKvDim / 16 : 0;
-  constexpr unsigned visit_bytes = 2 * (data + scale) * kTokens;
+  constexpr unsigned data = kDataBytes<Nvfp4>;
+  constexpr unsigned scale = kScaleBytes<Nvfp4>;
   unsigned visit = blockIdx.z, block = first + blockIdx.x;
   unsigned byte = (blockIdx.y * kThreads + threadIdx.x) * sizeof(uint4);
   unsigned plane_offset = 0, row_bytes = data;
@@ -31,9 +41,10 @@ __global__ void CopyBlocks(uint4* full, uint4* packed, size_t stride, unsigned o
     row_bytes = scale;
   }
   if (byte >= (plane_offset + row_bytes) * kTokens) plane_offset += row_bytes;
-  auto* slab = packed +
-               (size_t(blockIdx.x) * kNumFullVisits + visit) * (visit_bytes / sizeof(uint4)) +
-               byte / sizeof(uint4);
+  auto* slab =
+      packed +
+      (size_t(blockIdx.x) * kNumFullVisits + visit) * (kVisitBytes<Nvfp4> / sizeof(uint4)) +
+      byte / sizeof(uint4);
   byte -= plane_offset * kTokens;
   unsigned start = block * kTokens;
   unsigned valid = min(capacity - start, kTokens);
@@ -61,7 +72,7 @@ template <bool Unpack>
 int Launch(const KvStateArenaView* kv, uint32_t first, uint32_t count, void* packed, void* stream) {
   if (!kv) return cudaErrorInvalidValue;
   if (!count) return cudaSuccess;
-  size_t stride = kv->full_kv_visit_stride ? kv->full_kv_visit_stride : kv->max_full_seq_len;
+  size_t stride = flint::FullKvStride(*kv);
   size_t blocks = (size_t(kv->max_full_seq_len) + kTokens - 1) / kTokens;
   if (!packed || !kv->full_kv || reinterpret_cast<uintptr_t>(packed) % alignof(uint4) ||
       size_t(first) + count > blocks || kv->full_kv_token_offset % kGroup ||
@@ -72,12 +83,11 @@ int Launch(const KvStateArenaView* kv, uint32_t first, uint32_t count, void* pac
   auto s = static_cast<cudaStream_t>(stream);
   if (kv->full_kv_format == FLINT_KV_NVFP4) {
     stride = (stride + kGroup - 1) / kGroup * kGroup;
-    constexpr unsigned tiles =
-        2 * (kKvDim / 2 + kKvDim / 16) * kTokens / (kThreads * sizeof(uint4));
+    constexpr unsigned tiles = kVisitBytes<true> / (kThreads * sizeof(uint4));
     CopyBlocks<true, Unpack><<<dim3(count, tiles, kNumFullVisits), kThreads, 0, s>>>(
         full, slab, stride, kv->full_kv_token_offset, kv->max_full_seq_len, first);
   } else if (kv->full_kv_format == FLINT_KV_BF16) {
-    constexpr unsigned tiles = 4 * kKvDim * kTokens / (kThreads * sizeof(uint4));
+    constexpr unsigned tiles = kVisitBytes<false> / (kThreads * sizeof(uint4));
     CopyBlocks<false, Unpack><<<dim3(count, tiles, kNumFullVisits), kThreads, 0, s>>>(
         full, slab, stride, kv->full_kv_token_offset, kv->max_full_seq_len, first);
   } else {

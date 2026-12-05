@@ -122,6 +122,13 @@ inline std::array<std::pair<void*, size_t>, 4> FixedKvRegions(const KvStateArena
            {kv.draft_swa_kv, sizes.draft_swa}}};
 }
 
+inline void ZeroFixedKv(const KvStateArenaView& kv, const KvArenaSizes& sizes,
+                        cudaStream_t stream) {
+  for (auto [dst, bytes] : FixedKvRegions(kv, sizes)) {
+    if (bytes) CheckCuda(cudaMemsetAsync(dst, 0, bytes, stream), "zero fixed KV state");
+  }
+}
+
 inline void CopyFromFixedKv(void* snapshot_base, const KvStateArenaView& kv,
                             const KvArenaSizes& sizes, cudaMemcpyKind kind, cudaStream_t stream) {
   auto* dst = static_cast<std::byte*>(snapshot_base);

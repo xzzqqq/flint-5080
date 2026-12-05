@@ -29,21 +29,21 @@ double Milliseconds(Clock::time_point start) {
 constexpr uint32_t kBlock = model::kDraftConfig.block_size;
 constexpr size_t kTap = 4 * model::kHiddenSize;
 constexpr size_t kVocab = model::kUnpaddedVocabSize;
-PrefixCache AllocatePrefixCache(RuntimeConfig& cfg, const ModelConfig& c, bool with_draft) {
+PrefixCache AllocatePrefixCache(RuntimeConfig& cfg, const ModelConfig& c, bool with_draft,
+                                uint32_t fixed_slots) {
   size_t free, total;
   CheckCuda(cudaMemGetInfo(&free, &total));
   size_t budget = free - std::min(free, cfg.vram_reserve_bytes);
   size_t fixed = ComputeKvArenaSizes(c, with_draft).Fixed();
   if (cfg.prefix_cache_slots > budget / fixed)
     throw std::invalid_argument("prefix_cache_slots exceed free VRAM budget");
-  auto capacity =
-      KvStateArena::MaxFullSeqLenForBudget(c, budget - fixed * cfg.prefix_cache_slots, with_draft,
-                                           cfg.full_kv_format, cfg.max_concurrent);
+  auto capacity = KvStateArena::MaxFullSeqLenForBudget(c, budget - fixed * cfg.prefix_cache_slots,
+                                                       with_draft, cfg.full_kv_format, fixed_slots);
   if (!capacity || cfg.max_context > capacity)
     throw std::invalid_argument("max_context exceeds free KV VRAM budget");
   if (!cfg.max_context) cfg.max_context = capacity;
   return PrefixCache(cfg.prefix_cache_slots, c, cfg.max_context, with_draft, cfg.full_kv_format,
-                     {cfg.host_cache_bytes, cfg.host_cache_min_tokens, cfg.max_concurrent});
+                     {cfg.host_cache_bytes, cfg.host_cache_min_tokens, fixed_slots});
 }
 size_t ScratchBudget(const RuntimeConfig& cfg, bool active, size_t c2_min) {
   if (!active) return cfg.scratch_bytes;
@@ -135,11 +135,11 @@ ModelExecutor::ModelExecutor(RuntimeConfig& cfg, cudaStream_t stream,
       weights_(WeightsArena::Load(cfg.model_dir, stream,
                                   cfg.use_speculative ? cfg.draft_model_dir : "")),
       active_(weights_.view().has_draft),
+      fixed_slots_(cfg.max_context && cfg.max_context < 2 * kNvfp4BlockTokens ? 1
+                                                                              : cfg.max_concurrent),
       rows_(active_ ? std::max(kBlock, cfg.prefill_chunk_size) : cfg.prefill_chunk_size),
-      c2_scratch_min_(active_ && cfg.max_concurrent == 2 &&
-                              (!cfg.max_context || cfg.max_context >= 2 * kNvfp4BlockTokens)
-                          ? C2BatchRunner::SpecScratchBytes(cfg.spec_verify_len)
-                          : 0),
+      c2_scratch_min_(
+          active_ && fixed_slots_ == 2 ? C2BatchRunner::SpecScratchBytes(cfg.spec_verify_len) : 0),
       scratch_(ScratchArena::Allocate(ScratchBudget(cfg, active_, c2_scratch_min_))),
       target_scratch_(scratch_.view()),
       draft_scratch_(active_ ? DFlash2Runner::ReserveScratch(target_scratch_) : ScratchArenaView{}),
@@ -147,12 +147,12 @@ ModelExecutor::ModelExecutor(RuntimeConfig& cfg, cudaStream_t stream,
           rows_ * (model::kHiddenSize * sizeof(uint16_t) + 2 * sizeof(int32_t)) +
           kVocab * sizeof(float) * (active_ ? kBlock : 1) * cfg.max_concurrent + 2048 +
           (active_ ? rows_ * kTap * sizeof(uint16_t) : 0))),
-      cache_(AllocatePrefixCache(cfg, model_config(), active_)),
+      cache_(AllocatePrefixCache(cfg, model_config(), active_, fixed_slots_)),
       host_ids_(AllocatePinned<int32_t>(2 * rows_)),
       host_logits_(AllocatePinned<float>(kVocab)),
       kv_(KvStateArena::Allocate(model_config(), cfg.max_context, active_, cfg.full_kv_format,
-                                 cfg.max_concurrent)),
-      half_cap_(cfg.max_concurrent == 2 ? (cfg.max_context / 2) & ~(kNvfp4BlockTokens - 1) : 0),
+                                 fixed_slots_)),
+      half_cap_(fixed_slots_ == 2 ? (cfg.max_context / 2) & ~(kNvfp4BlockTokens - 1) : 0),
       full_(kv_.slot_view(0, 0, cfg.max_context)),
       windows_{half_cap_ ? kv_.slot_view(0, 0, half_cap_) : full_,
                half_cap_ ? kv_.slot_view(1, half_cap_, cfg.max_context - half_cap_)
@@ -179,8 +179,7 @@ ModelExecutor::ModelExecutor(RuntimeConfig& cfg, cudaStream_t stream,
         throw std::length_error("C2 target overlaps second draft scratch");
       tail = {static_cast<std::byte*>(head.device_ptr) + head.bytes, bytes};
     }
-    runner_[1].emplace(weights_.view(), windows_[1], target_scratch_, stream,
-                       cfg.match_batched_reductions);
+    runner_[1].emplace(weights_.view(), windows_[1], head, stream, cfg.match_batched_reductions);
     if (active_) speculative_[1].emplace(weights_.view(), windows_[1], tail, *runner_[1]);
     c2_.emplace(weights_.view(), windows_,
                 std::array<DFlash2Runner*, 2>{active_ ? &speculative_[0]->draft() : nullptr,
@@ -300,9 +299,7 @@ void ModelExecutor::Begin(int s, ActiveSlot& slot) {
   }
   if (!slot.pos && half_cap_) {
     // InklingRunner's reset covers the entire allocation. Full KV is write-before-read.
-    // A two-window arena stores each slot's complete fixed state contiguously.
-    CheckCuda(cudaMemsetAsync(kv.swa_kv, 0, ComputeKvArenaSizes(model_config(), active_).Fixed(),
-                              stream_));
+    ZeroFixedKv(kv, ComputeKvArenaSizes(model_config(), active_), stream_);
   }
 }
 
