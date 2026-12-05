@@ -17,6 +17,9 @@ class InklingRunner {
   [[nodiscard]] ScratchArenaView scratch_tail() const;
   ForwardRunResult RunVerify(ForwardRunSpec, const ForwardOptions& = {}, bool device_only = false);
   void SetMoeCapture(int* device_ids, unsigned width);
+  void PrepareInGraphVerify(uint32_t pos, uint32_t len);
+  bool RollbackInGraphVerify(uint32_t pos, uint32_t len, uint32_t committed,
+                             uint32_t graph_committed);
   void BeginExternalVerify(uint32_t pos, uint32_t len);
   void CancelExternalVerify();
   void EnqueueVerifyBody(ForwardRunSpec spec, const ForwardOptions&, const int32_t* d_pos);

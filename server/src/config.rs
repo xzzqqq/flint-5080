@@ -28,6 +28,12 @@ pub struct Options {
     #[arg(long)]
     pub api_key: Option<String>,
     #[arg(long)]
+    pub host_cache_mib: Option<u32>,
+    #[arg(long)]
+    pub host_cache_min_tokens: Option<u32>,
+    #[arg(long)]
+    pub max_concurrent: Option<u32>,
+    #[arg(long)]
     pub max_context: Option<u32>,
     #[arg(long)]
     pub prefill_chunk_size: Option<u32>,
@@ -58,6 +64,9 @@ pub struct Config {
     pub draft_dir: Option<PathBuf>,
     pub model_name: String,
     pub api_key: Option<String>,
+    pub host_cache_mib: u32,
+    pub host_cache_min_tokens: u32,
+    pub max_concurrent: u32,
     pub max_context: u32,
     pub prefill_chunk_size: u32,
     pub prefix_cache_slots: u32,
@@ -115,7 +124,17 @@ impl Options {
         if !(2..=8).contains(&spec_verify_len) {
             return Err("spec_verify_len must be in [2, 8]".into());
         }
+        let max_concurrent = self.max_concurrent.or(file.max_concurrent).unwrap_or(2);
+        if !(1..=2).contains(&max_concurrent) {
+            return Err("max_concurrent must be in [1, 2]".into());
+        }
         Ok(Config {
+            max_concurrent,
+            host_cache_min_tokens: self
+                .host_cache_min_tokens
+                .or(file.host_cache_min_tokens)
+                .unwrap_or(512),
+            host_cache_mib: self.host_cache_mib.or(file.host_cache_mib).unwrap_or(4096),
             spec_verify_len,
             full_kv_format: self.full_kv_format.or(file.full_kv_format),
             vram_reserve_mib: self.vram_reserve_mib.or(file.vram_reserve_mib),
@@ -142,7 +161,7 @@ impl Options {
             default_max_tokens: self
                 .default_max_tokens
                 .or(file.default_max_tokens)
-                .unwrap_or(4096),
+                .unwrap_or(16384),
             request_timeout: (seconds != 0).then(|| Duration::from_secs(seconds)),
             log_level: self
                 .log_level
@@ -155,6 +174,7 @@ impl Options {
 impl Config {
     pub fn engine_json(&self) -> String {
         let mut config = json!({"model_dir": self.model_dir, "draft_model_dir": self.draft_dir.as_deref().unwrap_or(std::path::Path::new("")), "max_context": self.max_context,
+            "host_cache_bytes": u64::from(self.host_cache_mib) << 20, "host_cache_min_tokens":self.host_cache_min_tokens, "max_concurrent": self.max_concurrent,
             "prefill_chunk_size": self.prefill_chunk_size, "prefix_cache_slots": self.prefix_cache_slots,
             "spec_verify_len": self.spec_verify_len, "use_speculative": self.use_speculative, "use_cuda_graph": self.use_cuda_graph});
         if let Some(format) = self.full_kv_format {

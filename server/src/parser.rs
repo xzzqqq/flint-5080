@@ -11,10 +11,18 @@ pub struct ParsedToolCall {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallDelta {
+    pub index: usize,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub arguments_delta: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseDelta {
     Reasoning(String),
     Content(String),
-    ToolCall(ParsedToolCall),
+    ToolCall(ToolCallDelta),
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -33,7 +41,19 @@ impl Extend<ParseDelta> for ParsedMessage {
                     .get_or_insert_with(String::new)
                     .push_str(&s),
                 ParseDelta::Content(s) => self.content.get_or_insert_with(String::new).push_str(&s),
-                ParseDelta::ToolCall(call) => self.tool_calls.push(call),
+                ParseDelta::ToolCall(delta) => {
+                    if let Some(call) = self.tool_calls.iter_mut().find(|c| c.index == delta.index)
+                    {
+                        call.arguments.push_str(&delta.arguments_delta);
+                    } else {
+                        self.tool_calls.push(ParsedToolCall {
+                            index: delta.index,
+                            id: delta.id.unwrap_or_default(),
+                            name: delta.name.unwrap_or_default(),
+                            arguments: delta.arguments_delta,
+                        });
+                    }
+                }
             }
         }
     }
@@ -66,7 +86,120 @@ enum State {
     ToolCallJson {
         header: String,
         payload: String,
+        envelope: Envelope,
     },
+    BufferedCall {
+        header: String,
+        payload: String,
+    },
+    Arguments(ArgumentScanner),
+    AfterArguments,
+}
+
+#[derive(Default)]
+enum Member {
+    #[default]
+    Object,
+    Key,
+    Colon,
+    Value,
+    Comma,
+}
+
+#[derive(Default)]
+struct Envelope {
+    member: Member,
+    key: String,
+    offset: usize,
+    token: Option<(usize, ArgumentScanner)>,
+}
+
+impl Envelope {
+    // Scan each byte once. Decode complete keys and skipped values with serde
+    // so escaped keys, nested metadata and malformed prefixes behave like JSON.
+    fn advance(&mut self, payload: &str, name: &mut String) -> Result<Option<usize>, ()> {
+        while self.offset < payload.len() {
+            if let Some((start, scanner)) = &mut self.token {
+                self.offset += scanner.take(&payload[self.offset..]).len();
+                if !scanner.done {
+                    return Ok(None);
+                }
+                let raw = &payload[*start..self.offset];
+                match self.member {
+                    Member::Key => {
+                        self.key = serde_json::from_str(raw).map_err(|_| ())?;
+                        self.member = Member::Colon;
+                    }
+                    Member::Value => {
+                        let value: Value = serde_json::from_str(raw).map_err(|_| ())?;
+                        if self.key == "name" {
+                            *name = value.as_str().ok_or(())?.into();
+                        }
+                        self.member = Member::Comma;
+                    }
+                    _ => unreachable!(),
+                }
+                self.token = None;
+                continue;
+            }
+            match (payload.as_bytes()[self.offset], &self.member) {
+                (b' ' | b'\t' | b'\n' | b'\r', _) => {}
+                (b'{', Member::Object) | (b',', Member::Comma) => self.member = Member::Key,
+                (b':', Member::Colon) => self.member = Member::Value,
+                (_, Member::Value) if self.key == "args" => return Ok(Some(self.offset)),
+                (b'"', Member::Key) | (_, Member::Value) => {
+                    self.token = Some((self.offset, ArgumentScanner::default()));
+                    continue;
+                }
+                _ => return Err(()),
+            }
+            self.offset += 1;
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Default)]
+struct ArgumentScanner {
+    depth: usize,
+    quoted: bool,
+    escaped: bool,
+    scalar: bool,
+    done: bool,
+}
+
+impl ArgumentScanner {
+    fn take<'a>(&mut self, text: &'a str) -> &'a str {
+        for (i, b) in text.bytes().enumerate() {
+            if self.quoted {
+                if self.escaped {
+                    self.escaped = false;
+                } else if b == b'\\' {
+                    self.escaped = true;
+                } else if b == b'"' {
+                    self.quoted = false;
+                }
+            } else if self.scalar {
+                if b.is_ascii_whitespace() || matches!(b, b'}' | b',') {
+                    self.done = true;
+                    return &text[..i];
+                }
+            } else {
+                match b {
+                    b'"' => self.quoted = true,
+                    b'{' | b'[' => self.depth += 1,
+                    b'}' | b']' => self.depth = self.depth.saturating_sub(1),
+                    _ if self.depth == 0 => self.scalar = true,
+                    _ => {}
+                }
+            }
+            if self.depth == 0 && !self.quoted && !self.scalar {
+                self.done = true;
+                return &text[..=i];
+            }
+        }
+        text
+    }
 }
 
 pub struct ResponseParser {
@@ -96,7 +229,62 @@ impl ResponseParser {
         }
         match &mut self.state {
             State::Header(name) => name.push_str(text),
-            State::ToolCallJson { payload, .. } => payload.push_str(text),
+            State::BufferedCall { payload, .. } => payload.push_str(text),
+            State::ToolCallJson {
+                header,
+                payload,
+                envelope,
+            } => {
+                payload.push_str(text);
+                let start = match envelope.advance(payload, header) {
+                    Ok(None) => return,
+                    Ok(Some(start)) if !header.is_empty() => Some(start),
+                    _ => None,
+                };
+                let mut scanner = ArgumentScanner::default();
+                let first = start.map(|start| scanner.take(&payload[start..]));
+                let Some(first) = first.filter(|slice| {
+                    !slice.is_empty()
+                        && match serde_json::from_str::<Value>(slice) {
+                            Ok(_) => true,
+                            Err(e) => e.is_eof() && !scanner.done,
+                        }
+                }) else {
+                    self.state = State::BufferedCall {
+                        header: mem::take(header),
+                        payload: mem::take(payload),
+                    };
+                    return;
+                };
+                let index = self.next_index;
+                self.next_index += 1;
+                out.push(ParseDelta::ToolCall(ToolCallDelta {
+                    index,
+                    id: Some(format!("{}_{index}", self.id_prefix)),
+                    name: Some(mem::take(header)),
+                    arguments_delta: first.into(),
+                }));
+                self.state = if scanner.done {
+                    State::AfterArguments
+                } else {
+                    State::Arguments(scanner)
+                };
+            }
+            State::Arguments(scanner) => {
+                let slice = scanner.take(text);
+                if !slice.is_empty() {
+                    out.push(ParseDelta::ToolCall(ToolCallDelta {
+                        index: self.next_index - 1,
+                        id: None,
+                        name: None,
+                        arguments_delta: slice.into(),
+                    }));
+                }
+                if scanner.done {
+                    self.state = State::AfterArguments;
+                }
+            }
+            State::AfterArguments => {}
             State::Reasoning => out.push(ParseDelta::Reasoning(text.into())),
             State::Idle | State::Content => {
                 self.state = State::Content;
@@ -134,6 +322,7 @@ impl ResponseParser {
                 self.state = State::ToolCallJson {
                     header,
                     payload: String::new(),
+                    envelope: Envelope::default(),
                 };
             }
         }
@@ -141,8 +330,12 @@ impl ResponseParser {
     }
 
     pub fn finish(&mut self) -> Vec<ParseDelta> {
-        let State::ToolCallJson { header, payload } = mem::take(&mut self.state) else {
-            return Vec::new();
+        let (header, payload) = match mem::take(&mut self.state) {
+            State::ToolCallJson {
+                header, payload, ..
+            }
+            | State::BufferedCall { header, payload } => (header, payload),
+            _ => return Vec::new(),
         };
         let call = serde_json::from_str::<Value>(&payload)
             .ok()
@@ -154,11 +347,11 @@ impl ResponseParser {
                 };
                 let arguments = value.get("args")?.to_string();
                 let index = self.next_index;
-                Some(ParsedToolCall {
+                Some(ToolCallDelta {
                     index,
-                    id: format!("{}_{index}", self.id_prefix),
-                    name: name.into(),
-                    arguments,
+                    id: Some(format!("{}_{index}", self.id_prefix)),
+                    name: Some(name.into()),
+                    arguments_delta: arguments,
                 })
             });
         match call {
@@ -203,6 +396,77 @@ mod tests {
         message.extend(parser.finish());
         assert_eq!(message.content.as_deref(), Some("�"));
         assert_eq!(message.reasoning_content.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn arguments_across_every_split_point() {
+        let special = byte_tokenizer().special;
+        for raw in [
+            r#"{"a":[{"brace":"}\"\\["},2], "z":"雪"}"#,
+            r#""escaped \" end""#,
+            "1.25e-4",
+            "false",
+            "null",
+            "[1, 2]",
+        ] {
+            let prefix = r#" { "extra": [{"args":3}], "n\u0061me" : "雪", "args" : "#;
+            let envelope = format!("{prefix}{raw} , ") + r#""tail":3}"#;
+            for (cut, _) in envelope.char_indices() {
+                let mut parser = ResponseParser::new(special.clone());
+                parser.push_token(special.content_invoke_tool_json, "");
+                let mut deltas = parser.push_token(1, &envelope[..cut]);
+                assert_eq!(!deltas.is_empty(), cut > prefix.len());
+                deltas.extend(parser.push_token(2, &envelope[cut..]));
+                assert!(parser.finish().is_empty());
+                let mut collected = ParsedMessage::default();
+                collected.extend(deltas);
+                assert_eq!(
+                    collected.tool_calls,
+                    [ParsedToolCall {
+                        index: 0,
+                        id: "call_0".into(),
+                        name: "雪".into(),
+                        arguments: raw.into()
+                    }]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn buffered_fallback_and_raw_malformed_prefixes() {
+        let special = byte_tokenizer().special;
+        for (payload, valid) in [
+            (r#"{"args":{"a":1},"name":"last"}"#, true),
+            (r#"{"name":0,"args":{}}"#, false),
+            (r#"{"name":"f" "args":{}}"#, false),
+            (r#"{"extra":{"a":],"args":{}}"#, false),
+            (r#"{"name":"f","args":x}"#, false),
+        ] {
+            let mut parser = ResponseParser::new(special.clone());
+            parser.push_token(special.content_invoke_tool_json, "");
+            for byte in payload.as_bytes().chunks(1) {
+                assert!(
+                    parser
+                        .push_token(1, std::str::from_utf8(byte).unwrap())
+                        .is_empty()
+                );
+            }
+            let delta = parser.finish();
+            if valid {
+                assert_eq!(
+                    delta,
+                    [ToolCall(ToolCallDelta {
+                        index: 0,
+                        id: Some("call_0".into()),
+                        name: Some("last".into()),
+                        arguments_delta: r#"{"a":1}"#.into()
+                    })]
+                );
+            } else {
+                assert_eq!(delta, [Content(payload.into())]);
+            }
+        }
     }
 
     #[test]
@@ -264,17 +528,17 @@ mod tests {
         ];
         let reasoning = vec![Reasoning("考".into()), Reasoning("虑".into())];
         let content = vec![Content("a".into()), Content("b".into())];
-        let lookup = ToolCall(ParsedToolCall {
+        let lookup = ToolCall(ToolCallDelta {
             index: 0,
-            id: "call_0".into(),
-            name: "lookup".into(),
-            arguments: r#"{"b":"查"}"#.into(),
+            id: Some("call_0".into()),
+            name: Some("lookup".into()),
+            arguments_delta: r#"{"b": "查"}"#.into(),
         });
-        let ping = ToolCall(ParsedToolCall {
+        let ping = ToolCall(ToolCallDelta {
             index: 1,
-            id: "call_1".into(),
-            name: "ping".into(),
-            arguments: "[]".into(),
+            id: Some("call_1".into()),
+            name: Some("ping".into()),
+            arguments_delta: "[]".into(),
         });
         let cases = [
             ("thinking", thought.to_vec(), reasoning.clone()),
@@ -335,12 +599,7 @@ mod tests {
             let mut parser = ResponseParser::new(s.clone());
             let mut actual = Vec::new();
             for &(id, text) in &tokens {
-                let buffered =
-                    matches!(parser.state, State::Header(_) | State::ToolCallJson { .. });
                 let deltas = parser.push_token(id, text);
-                if !s.is_special(id) && !text.is_empty() {
-                    assert_eq!(deltas.len(), usize::from(!buffered), "{name}");
-                }
                 actual.extend(deltas);
             }
             actual.extend(parser.finish());

@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <tuple>
+#include <utility>
 
 #include "common/cuda_check.h"
 #include "common/splitmix64.h"
@@ -65,7 +66,6 @@ struct SpeculativeRunner::Impl {
   SpecVerifyOutput* host_outputs{};
   cudaEvent_t done_events[2]{};
   const Slot* async_slot{};
-  int oldest{}, pending{};
   const uint32_t capacity;
   ForwardGraphStats stats{};
 
@@ -100,7 +100,6 @@ struct SpeculativeRunner::Impl {
     CheckCuda(cudaMemcpyAsync(host_outputs + slot, &device->output, sizeof(SpecVerifyOutput),
                               cudaMemcpyDeviceToHost, stream));
     CheckCuda(cudaEventRecord(done_events[slot], stream));
-    ++pending;
   }
   void Enqueue(const ForwardSpecRoundSpec& s, SpecSampleMode mode, bool& backed_up) {
     auto stream = target.stream();
@@ -171,57 +170,118 @@ SpeculativeRunner::~SpeculativeRunner() = default;
 DFlash2Runner& SpeculativeRunner::draft() { return impl_->draft; }
 ForwardGraphStats SpeculativeRunner::graph_stats() const { return impl_->stats; }
 
-bool SpeculativeRunner::BeginAsync(const ForwardSpecRoundSpec& request, const ForwardOptions& opts,
-                                   const SpecStopConfig& stops, int slot) {
+SpeculativeRunner::AsyncSession SpeculativeRunner::StartAsync(const ForwardSpecRoundSpec& request,
+                                                              const ForwardOptions& opts,
+                                                              const SpecStopConfig& stops) {
   auto& c = *impl_;
-  if (c.async_slot) throw std::logic_error("async round still active");
-  if (!opts.use_cuda_graph || !request.cache_graph) return false;
+  if (!opts.use_cuda_graph || !request.cache_graph) return {};
+  if (c.async_slot) throw std::logic_error("async session still active");
   auto s = request;
   auto mode = Validate(s, opts, c.vocab);
-  if (slot < 0 || slot > 1 || stops.num_stops < 0 || stops.num_stops > 16 ||
+  if (stops.num_stops < 0 || stops.num_stops > 16 ||
       stops.stochastic != (s.input.temperature > 0) || stops.max_context < s.input.pos ||
       uint32_t(stops.max_context) > c.capacity ||
       s.input.verify_len > uint32_t(stops.max_context - s.input.pos))
     throw std::invalid_argument("invalid async round");
-  c.target.BeginExternalVerify(s.input.pos, s.input.verify_len);
+  c.target.PrepareInGraphVerify(s.input.pos, s.input.verify_len);
   c.draft.ClearStoredContext();
-  try {
-    c.async_slot = &c.Prepare(s, mode);
-    c.oldest = slot;
-    c.Upload(s.input, &stops);
-    c.LaunchAsync(slot, c.async_slot->graph);
-  } catch (...) {
-    c.target.CancelExternalVerify();
-    DrainAsync();
-    throw;
+  c.async_slot = &c.Prepare(s, mode);
+  AsyncSession session(c, s.input.pos, s.input.verify_len);
+  c.Upload(s.input, &stops);
+  c.LaunchAsync(0, c.async_slot->graph);
+  return session;
+}
+
+SpeculativeRunner::AsyncSession::AsyncSession(Impl& runner, uint32_t pos, uint32_t len)
+    : runner_(&runner), state_(AsyncState::kOneInFlight), pos_(pos), len_(len) {}
+
+SpeculativeRunner::AsyncSession::~AsyncSession() { Release(); }
+void SpeculativeRunner::AsyncSession::Release() noexcept {
+  if (!runner_) return;
+  // A failed launch/readback may have queued work without recording its completion event.
+  if (state_ != AsyncState::kIdle) cudaStreamSynchronize(runner_->target.stream());
+  runner_->async_slot = nullptr;
+  runner_ = nullptr;
+}
+SpeculativeRunner::AsyncSession::AsyncSession(AsyncSession&& other) noexcept {
+  *this = std::move(other);
+}
+SpeculativeRunner::AsyncSession& SpeculativeRunner::AsyncSession::operator=(
+    AsyncSession&& other) noexcept {
+  if (this != &other) {
+    Release();
+    runner_ = std::exchange(other.runner_, nullptr);
+    state_ = other.state_;
+    oldest_ = other.oldest_;
+    pos_ = other.pos_;
+    len_ = other.len_;
+    last_committed_ = other.last_committed_;
   }
-  // Async rounds commit on device. Only a shortened final round needs the
-  // host commit protocol, after its trace is known to be the most recent.
-  c.target.CancelExternalVerify();
-  return true;
+  return *this;
 }
 
-void SpeculativeRunner::ChainAsync(int slot) {
-  auto& c = *impl_;
-  if (c.pending != 1 || slot != 1 - c.oldest) throw std::logic_error("invalid async chain");
-  c.LaunchAsync(slot, c.async_slot->chained_graph);
-}
-
-SpecVerifyOutput SpeculativeRunner::WaitAsync(int slot) {
-  auto& c = *impl_;
-  if (!c.pending || slot != c.oldest) throw std::logic_error("invalid async wait");
-  CheckCuda(cudaEventSynchronize(c.done_events[slot]));
-  auto out = c.host_outputs[slot];
-  c.oldest = 1 - slot;
-  if (!--c.pending) c.async_slot = nullptr;
+SpecVerifyOutput SpeculativeRunner::AsyncSession::WaitOldest() {
+  if (!active() || state_ == AsyncState::kIdle)
+    throw std::logic_error("no async round to wait for");
+  CheckCuda(cudaEventSynchronize(runner_->done_events[oldest_]));
+  auto out = runner_->host_outputs[oldest_];
+  oldest_ = 1 - oldest_;
+  state_ = state_ == AsyncState::kTwoInFlight ? AsyncState::kOneInFlight : AsyncState::kIdle;
   return out;
 }
 
-void SpeculativeRunner::DrainAsync() {
+SpeculativeRunner::AsyncRound SpeculativeRunner::AsyncSession::Step(bool chain_next) {
+  if (!active() || state_ != AsyncState::kOneInFlight)
+    throw std::logic_error("async step requires one in-flight round");
+  if (chain_next) {
+    state_ = AsyncState::kTwoInFlight;
+    runner_->LaunchAsync(1 - oldest_, runner_->async_slot->chained_graph);
+  }
+  AsyncRound round{WaitOldest(), pos_, len_, chain_next};
+  last_committed_ = 0;
+  if (round.output.error_code == SPEC_VERIFY_OK) {
+    if (uint32_t(round.output.accepted_draft_count) >= len_)
+      throw std::logic_error("invalid async accepted token count");
+    last_committed_ = round.output.accepted_draft_count + 1;
+    pos_ += last_committed_;
+  }
+  return round;
+}
+
+void SpeculativeRunner::AsyncSession::ExpectLookaheadSkipped() {
+  if (!active() || state_ != AsyncState::kOneInFlight || !last_committed_)
+    throw std::logic_error("no chained lookahead to verify");
+  if (WaitOldest().error_code != SPEC_VERIFY_SKIPPED) {
+    last_committed_ = 0;
+    throw std::logic_error("terminal lookahead executed");
+  }
+}
+
+void SpeculativeRunner::AsyncSession::RollbackShortened(uint32_t pos, uint32_t len,
+                                                        uint32_t committed,
+                                                        uint32_t graph_committed) {
+  if (!active() || state_ != AsyncState::kIdle || !last_committed_ ||
+      pos != pos_ - last_committed_ || len != len_ || graph_committed != last_committed_)
+    throw std::logic_error("rollback requires the most recent completed round");
+  if (runner_->target.RollbackInGraphVerify(pos, len, committed, graph_committed))
+    CheckCuda(cudaStreamSynchronize(runner_->target.stream()));
+  last_committed_ = 0;
+}
+
+void SpeculativeRunner::AsyncSession::DrainLookahead() {
+  if (!active() || state_ != AsyncState::kOneInFlight)
+    throw std::logic_error("no in-flight round to drain");
+  WaitOldest();
+  last_committed_ = 0;
+}
+
+void SpeculativeRunner::CommitSync(uint32_t pos, uint32_t len, uint32_t committed,
+                                   const void* taps) {
   auto& c = *impl_;
-  if (c.async_slot) CheckCuda(cudaStreamSynchronize(c.target.stream()));
-  c.pending = 0;
-  c.async_slot = nullptr;
+  if (c.async_slot) throw std::logic_error("async session still active");
+  const bool target_work = c.target.CommitVerify(pos, len, committed);
+  const bool draft_work = c.draft.StoreContextKv(taps, committed, pos);
+  if (target_work || draft_work) CheckCuda(cudaStreamSynchronize(c.target.stream()));
 }
 
 ForwardSpecRoundResult SpeculativeRunner::Run(const ForwardSpecRoundSpec& request,

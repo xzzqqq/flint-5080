@@ -9,7 +9,7 @@ use crate::{
 };
 use axum::{body::Body, http::Request as HttpRequest};
 use http_body_util::BodyExt;
-use std::{path::PathBuf, sync::Mutex, time::Duration};
+use std::{convert::Infallible, path::PathBuf, sync::Mutex, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -28,6 +28,7 @@ fn state(engine: Engine) -> AppState {
     .resolve(None)
     .unwrap();
     AppState {
+        responses: Default::default(),
         metrics: Default::default(),
         engine: Arc::new(engine),
         config,
@@ -214,7 +215,26 @@ async fn parallel_tools_and_length_priority() {
                             .map(|a| a[0].clone())
                     })
                     .collect::<Vec<_>>();
-                (frame, calls)
+                let mut merged: Vec<Value> = vec![];
+                assert!(calls.len() > 2);
+                for delta in calls {
+                    let i = delta["index"].as_u64().unwrap() as usize;
+                    if i == merged.len() {
+                        merged.push(delta);
+                    } else {
+                        assert_eq!(
+                            delta,
+                            json!({"index":i,"function":{"arguments":delta["function"]["arguments"]}})
+                        );
+                        let args = &mut merged[i]["function"]["arguments"];
+                        *args = json!(format!(
+                            "{}{}",
+                            args.as_str().unwrap(),
+                            delta["function"]["arguments"].as_str().unwrap()
+                        ));
+                    }
+                }
+                (frame, merged)
             } else {
                 let body: Value = serde_json::from_str(&body).unwrap();
                 let calls = body["choices"][0]["message"]["tool_calls"]
@@ -335,7 +355,7 @@ async fn forwards_sampling_and_tools_to_template() {
         let (status, _) = query(
             router.clone(),
             chat_request(
-                json!({"tool_choice":choice,"tools":[{}],"seed":8,"top_k":3,"top_p":0.8}),
+                json!({"tool_choice":choice,"tools":[{"type":"function","function":{"name":"test"}}],"seed":8,"top_k":3,"top_p":0.8}),
                 None,
             ),
         )
@@ -691,6 +711,10 @@ async fn public_metrics_count_completed_responses_by_route_and_status() {
     );
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(
+        text.lines()
+            .any(|line| line == "flint_spec_async_fallbacks_total 0")
+    );
     assert!(text.contains("# TYPE flint_http_requests_total counter\n"));
     for (endpoint, status, count) in [
         ("/v1/chat/completions", "2xx", 1),
@@ -703,5 +727,811 @@ async fn public_metrics_count_completed_responses_by_route_and_status() {
             "flint_http_requests_total{{endpoint=\"{endpoint}\",status=\"{status}\"}} {count}"
         );
         assert!(text.lines().any(|line| line == expected), "{expected}");
+    }
+}
+
+fn post_json(path: &str, body: &Value) -> HttpRequest<Body> {
+    HttpRequest::post(path)
+        .header("content-type", "application/json")
+        .header("x-flint-telemetry", "true")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+async fn api(router: &Router, path: &str, input: &Value, status: u16) -> Value {
+    let (code, body) = query(router.clone(), post_json(path, input)).await;
+    assert_eq!(code, status, "{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+async fn events(router: &Router, path: &str, mut input: Value) -> Vec<Value> {
+    input["stream"] = json!(true);
+    let (status, text) = query(router.clone(), post_json(path, &input)).await;
+    assert_eq!(status, 200, "{text}");
+    text.trim()
+        .split("\n\n")
+        .map(|frame| {
+            let mut lines = frame.lines();
+            let name = lines.next().unwrap().strip_prefix("event: ").unwrap();
+            let data: Value =
+                serde_json::from_str(lines.next().unwrap().strip_prefix("data: ").unwrap())
+                    .unwrap();
+            assert_eq!(data["type"], name);
+            assert!(lines.next().is_none());
+            data
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn cors_keys_and_context_metadata() {
+    let mut app = script("ok");
+    app.config.api_key = Some("key".into());
+    let router = build_router(Arc::new(app));
+    for path in [
+        "/v1/models",
+        "/v1/messages",
+        "/v1/messages/count_tokens",
+        "/v1/responses",
+        "/v1/chat/completions",
+    ] {
+        let res = router
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("OPTIONS")
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 204);
+        assert_eq!(res.headers()["access-control-allow-origin"], "*");
+        assert_eq!(
+            res.headers()["access-control-allow-methods"],
+            "GET, POST, OPTIONS"
+        );
+        assert_eq!(res.headers()["access-control-allow-headers"], "*");
+    }
+    for (key, code) in [("key", 200), ("bad", 401)] {
+        let res = router
+            .clone()
+            .oneshot(
+                HttpRequest::get("/v1/models")
+                    .header("x-api-key", key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), code);
+        assert_eq!(res.headers()["access-control-allow-origin"], "*");
+    }
+    for n in [-1, 0, 131072] {
+        let list = model_list("mini", Some(&json!({"max_context":n})));
+        for key in ["context_window", "max_model_len"] {
+            assert_eq!(list["data"][0][key].as_i64(), (n > 0).then_some(n));
+        }
+    }
+}
+
+fn capture_prompts() -> (Router, Arc<Mutex<Vec<String>>>) {
+    let prompts = Arc::new(Mutex::new(vec![]));
+    let log = prompts.clone();
+    let tok = byte_tokenizer();
+    let mut app = state(Engine::with_stub(move |req, tx| {
+        log.lock()
+            .unwrap()
+            .push(tok.decode(req.token_ids, false).unwrap());
+        tx.send(Ok(EngineEvent::Done(
+            Telemetry {
+                prefill_tokens: req.token_ids.len() as u32,
+                ..Default::default()
+            },
+            EngineStopReason::Eos,
+        )))
+        .unwrap();
+    }));
+    app.template = Arc::new(
+        ChatTemplate::from_str(
+            "{{ messages | tojson }}\n{{ tools | tojson }}\n{{ reasoning_effort | tojson }}",
+        )
+        .unwrap(),
+    );
+    (build_router(Arc::new(app)), prompts)
+}
+fn prompt_fields(prompts: &Mutex<Vec<String>>) -> Vec<Value> {
+    prompts
+        .lock()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn chat_normalizes_history_effort_and_tool_choice() {
+    let (router, log) = capture_prompts();
+    let tools = json!([{"type":"function","function":{"name":"one"}},{"type":"function","function":{"name":"two"}}]);
+    let messages = json!([{"role":"developer","content":"policy"},{"role":"assistant","reasoning":"think","reasoning_content":null},{"role":"assistant","reasoning":"alias","reasoning_content":"original"},{"role":"user","content":"hello"}]);
+    for (choice, options, effort) in [
+        (
+            Value::Null,
+            json!({"reasoning":{"effort":"medium"}}),
+            "medium",
+        ),
+        (
+            json!("auto"),
+            json!({"reasoning_effort":"low","reasoning":{"effort":"high"}}),
+            "low",
+        ),
+        (json!("none"), json!({"enable_thinking":false}), "none"),
+        (
+            Value::Null,
+            json!({"reasoning":{"effort":null},"enable_thinking":false}),
+            "none",
+        ),
+        (
+            Value::Null,
+            json!({"reasoning_effort":null,"reasoning":{"effort":null},"thinking":{"type":"enabled","budget_tokens":2048}}),
+            "medium",
+        ),
+        (
+            json!("required"),
+            json!({"thinking":{"type":"enabled","budget_tokens":500}}),
+            "low",
+        ),
+        (
+            json!({"type":"function","function":{"name":"two"}}),
+            json!({"thinking":{"type":"enabled"}}),
+            "high",
+        ),
+    ] {
+        let mut input = json!({"messages":messages,"tools":tools,"tool_choice":choice});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        api(&router, "/v1/chat/completions", &input, 200).await;
+        let fields = prompt_fields(&log);
+        assert_eq!(fields[0][0]["role"], "system");
+        assert_eq!(fields[0][1]["reasoning_content"], "think");
+        assert_eq!(fields[0][2]["reasoning_content"], "original");
+        assert_eq!(fields[0][3], messages[3]);
+        assert_eq!(fields[2], effort);
+        if choice == "required" || choice.is_object() {
+            assert_eq!(fields[0][4]["role"], "system");
+            assert!(
+                fields[0][4]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains(if choice == "required" { "Call" } else { "two" })
+            );
+        } else {
+            assert_eq!(fields[0].as_array().unwrap().len(), 4);
+        }
+        assert_eq!(
+            fields[1],
+            if choice.is_object() {
+                json!([tools[1]])
+            } else if choice == "none" {
+                Value::Null
+            } else {
+                tools.clone()
+            }
+        );
+    }
+    for choice in [
+        json!("required"),
+        json!({"type":"function","function":{"name":"missing"}}),
+    ] {
+        let input = json!({"messages":messages,"tool_choice":choice,"tools":[]});
+        assert_eq!(
+            api(&router, "/v1/chat/completions", &input, 400).await["error"]["type"],
+            "invalid_request_error"
+        );
+    }
+}
+
+const AGENT_REPLY: &str = r#"<|content_thinking|>why<|end_message|><|content_text|>ok<|end_message|><|message_model|>lookup<|content_invoke_tool_json|>{"args":{"city":"北京"}}<|end_message|>"#;
+
+#[tokio::test]
+async fn responses_items_stream_reconstruction_and_store() {
+    let router = build_router(Arc::new(script(AGENT_REPLY)));
+    let path = "/v1/responses";
+    let input = json!({"input":"hi","previous_response_id":null});
+    let body = api(&router, path, &input, 200).await;
+    assert_eq!(body["object"], "response");
+    assert_eq!(body["status"], "completed");
+    assert!(body["id"].as_str().unwrap().starts_with("resp_"));
+    assert_eq!(
+        body["output"][0]["content"][0],
+        json!({"type":"reasoning_text","text":"why"})
+    );
+    assert_eq!(body["output"][1]["content"][0]["text"], "ok");
+    assert_eq!(body["output"][2]["name"], "lookup");
+    assert_eq!(body["output"][2]["arguments"], r#"{"city":"北京"}"#);
+    assert_eq!(body["usage"]["input_tokens_details"]["cached_tokens"], 2);
+    assert_eq!(
+        body["usage"]["output_tokens"],
+        body["x_flint_telemetry"]["decode_tokens"]
+    );
+    let frames = events(&router, path, input).await;
+    let terminal = &frames.last().unwrap()["response"];
+    for (i, f) in frames.iter().enumerate() {
+        assert_eq!(f["sequence_number"], i);
+    }
+    let names = frames
+        .iter()
+        .map(|e| e["type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    let mut unique = names.clone();
+    unique.dedup();
+    assert_eq!(
+        unique,
+        [
+            "response.created",
+            "response.in_progress",
+            "response.output_item.added",
+            "response.reasoning_text.delta",
+            "response.reasoning_text.done",
+            "response.output_item.done",
+            "response.output_item.added",
+            "response.content_part.added",
+            "response.output_text.delta",
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.output_item.added",
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.done",
+            "response.output_item.done",
+            "response.completed",
+        ]
+    );
+    for (i, kind, expected) in [
+        (0, "response.reasoning_text.delta", "why"),
+        (1, "response.output_text.delta", "ok"),
+        (
+            2,
+            "response.function_call_arguments.delta",
+            r#"{"city":"北京"}"#,
+        ),
+    ] {
+        let parts = frames
+            .iter()
+            .filter(|f| f["type"] == kind)
+            .map(|f| {
+                assert_eq!(f["output_index"], i);
+                assert_eq!(f["item_id"], terminal["output"][i]["id"]);
+                f["delta"].as_str().unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert!(parts.len() > 1);
+        assert_eq!(parts.concat(), expected);
+    }
+    let done_items = frames
+        .iter()
+        .filter(|f| f["type"] == "response.output_item.done")
+        .map(|f| f["item"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(terminal["output"], json!(done_items));
+    for prev in [&body, terminal] {
+        let follow = json!({"previous_response_id":prev["id"],"store":false,"input":[{"type":"function_call_output","call_id":prev["output"][2]["call_id"],"output":"sunny"}]});
+        let result = api(&router, path, &follow, 200).await;
+        let error = api(
+            &router,
+            path,
+            &json!({"input":"hi","previous_response_id":result["id"]}),
+            400,
+        )
+        .await;
+        assert_eq!(error["error"]["type"], "invalid_request_error");
+    }
+}
+
+#[tokio::test]
+async fn responses_empty_reasoning_content_uses_summary_or_skips_turn() {
+    let (router, log) = capture_prompts();
+    let input = json!({"input":[
+        {"type":"reasoning","content":[],"summary":[]},
+        {"role":"user","content":"question"},
+        {"type":"reasoning","content":[],"summary":[{"type":"summary_text","text":"thought"}]},
+        {"role":"assistant","content":"answer"}
+    ]});
+    api(&router, "/v1/responses", &input, 200).await;
+    assert_eq!(
+        prompt_fields(&log)[0],
+        json!([
+            {"role":"user","content":"question"},
+            {"role":"assistant","content":"answer","reasoning_content":"thought"}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn responses_chains_history_without_reusing_instructions_and_translates_tools() {
+    let (router, log) = capture_prompts();
+    let input = json!({"instructions":"first","tools":[{"type":"function","name":"get","parameters":{"type":"object"}},{"type":"function","function":{"name":"other"}}],
+        "tool_choice":{"type":"function","name":"get"},"reasoning":{"effort":"low"},
+        "input":[{"role":"developer","content":[{"type":"input_text","text":"policy"}]},
+        {"role":"user","content":"question"},{"type":"reasoning","summary":[{"type":"summary_text","text":"thought"}]},
+        {"type":"message","role":"assistant","content":[{"type":"output_text","text":"checking"}]},
+        {"type":"function_call","call_id":"id","name":"get","arguments":"{}"},{"type":"function_call_output","call_id":"id","output":[{"type":"text","text":"result"}]}]});
+    let first = api(&router, "/v1/responses", &input, 200).await;
+    let fields = prompt_fields(&log);
+    let msgs = fields[0].as_array().unwrap();
+    assert_eq!(msgs[0]["content"], "first");
+    assert_eq!(msgs[1], json!({"role":"system","content":"policy"}));
+    assert!(msgs.iter().any(|m| m["reasoning_content"] == "thought"));
+    assert!(
+        msgs.iter()
+            .any(|m| m["tool_calls"][0]["function"]["arguments"] == json!({}))
+    );
+    assert_eq!(
+        msgs[msgs.len() - 2],
+        json!({"role":"tool","tool_call_id":"id","content":"result"})
+    );
+    assert_eq!(
+        fields[1],
+        json!([{"type":"function","function":{"name":"get","parameters":{"type":"object"}}}])
+    );
+    assert_eq!(fields[2], "low");
+    api(
+        &router,
+        "/v1/responses",
+        &json!({"instructions":"second","previous_response_id":first["id"],"input":"follow"}),
+        200,
+    )
+    .await;
+    let msgs = prompt_fields(&log).remove(0);
+    assert_eq!(msgs[0]["content"], "second");
+    assert!(!msgs.to_string().contains("first"));
+    assert_eq!(
+        msgs.as_array().unwrap().last().unwrap()["content"],
+        "follow"
+    );
+    assert!(msgs.to_string().contains("question"));
+}
+
+#[tokio::test]
+async fn anthropic_blocks_token_count_and_stops() {
+    let mut app = script(AGENT_REPLY);
+    let golden: Value =
+        serde_json::from_str(include_str!("../../../workloads/chat_golden.json")).unwrap();
+    app.template =
+        Arc::new(ChatTemplate::from_str(golden["chat_template"].as_str().unwrap()).unwrap());
+    let router = build_router(Arc::new(app));
+    let path = "/v1/messages";
+    let mut input = json!({"system":[{"type":"text","text":"policy"}],"messages":[
+        {"role":"user","content":"first"},{"role":"assistant","content":[{"type":"thinking","thinking":"check"},{"type":"tool_use","id":"a","name":"lookup","input":{"a":1}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"found"}]},{"type":"text","text":"again"}]}],
+        "thinking":{"type":"disabled"},"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"lookup"}});
+    let count = api(&router, "/v1/messages/count_tokens", &input, 200).await;
+    let res = api(&router, path, &input, 200).await;
+    assert_eq!(res["stop_reason"], "tool_use");
+    assert!(res["id"].as_str().unwrap().starts_with("msg_"));
+    assert_eq!(
+        res["content"][0],
+        json!({"type":"thinking","thinking":"why"})
+    );
+    assert_eq!(res["content"][1], json!({"type":"text","text":"ok"}));
+    assert_eq!(res["content"][2]["input"], json!({"city":"北京"}));
+    assert_eq!(res["usage"]["cache_read_input_tokens"], 2);
+    assert_eq!(
+        count["input_tokens"].as_u64().unwrap(),
+        res["usage"]["input_tokens"].as_u64().unwrap() + 2
+    );
+    let frames = events(&router, path, input.clone()).await;
+    assert_eq!(frames[0]["type"], "message_start");
+    assert_eq!(frames[0]["message"]["usage"]["output_tokens"], 0);
+    let mut cursor = 1;
+    for (i, (kind, delta, key)) in [
+        ("thinking", "thinking_delta", "thinking"),
+        ("text", "text_delta", "text"),
+        ("tool_use", "input_json_delta", "partial_json"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let start = &frames[cursor];
+        assert_eq!(start["index"], i);
+        assert_eq!(start["type"], "content_block_start");
+        assert_eq!(start["content_block"]["type"], kind);
+        cursor += 1;
+        let mut parts = vec![];
+        while frames[cursor]["type"] == "content_block_delta" {
+            assert_eq!(frames[cursor]["index"], i);
+            assert_eq!(frames[cursor]["delta"]["type"], delta);
+            parts.push(frames[cursor]["delta"][key].as_str().unwrap());
+            cursor += 1;
+        }
+        assert!(parts.len() > 1);
+        if kind == "tool_use" {
+            assert_eq!(
+                serde_json::from_str::<Value>(&parts.concat()).unwrap(),
+                res["content"][i]["input"]
+            );
+        } else {
+            assert_eq!(parts.concat(), res["content"][i][key]);
+        }
+        assert_eq!(
+            frames[cursor],
+            json!({"type":"content_block_stop","index":i})
+        );
+        cursor += 1;
+    }
+    assert_eq!(frames[cursor]["delta"]["stop_reason"], "tool_use");
+    assert_eq!(frames[cursor]["usage"], res["usage"]);
+    assert_eq!(frames[cursor + 1]["type"], "message_stop");
+    input["max_tokens"] = json!(2);
+    assert_eq!(
+        api(&router, path, &input, 200).await["stop_reason"],
+        "max_tokens"
+    );
+    input["max_tokens"] = json!(1000);
+    input["stop_sequences"] = json!(vec!["ok"; 16]);
+    let stopped = api(&router, path, &input, 200).await;
+    assert_eq!(stopped["stop_reason"], "stop_sequence");
+    assert_eq!(stopped["stop_sequence"], "ok");
+    for stops in [json!(vec!["ok"; 17]), json!([""])] {
+        input["stop_sequences"] = stops;
+        api(&router, path, &input, 400).await;
+    }
+}
+
+#[tokio::test]
+async fn agent_terminal_events_on_length_and_engine_error() {
+    let path = "/v1/responses";
+    let router = build_router(Arc::new(script("long")));
+    let input = json!({"input":"hi","max_output_tokens":2});
+    let res = api(&router, path, &input, 200).await;
+    assert_eq!(res["status"], "incomplete");
+    assert_eq!(res["output"][0]["content"][0]["text"], "lo");
+    let terminal = events(&router, path, input).await.pop().unwrap();
+    assert_eq!(terminal["type"], "response.incomplete");
+    assert_eq!(
+        terminal["response"]["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+    let router = build_router(Arc::new(state(Engine::with_stub(|_, tx| {
+        tx.send(Ok(EngineEvent::Tokens(vec![65], Telemetry::default())))
+            .unwrap();
+        tx.send(Err(EngineError {
+            status: EngineStatus::Internal,
+            message: "lost".into(),
+            telemetry: Telemetry::default(),
+        }))
+        .unwrap();
+    }))));
+    let terminal = events(&router, path, json!({"input":"hi"}))
+        .await
+        .pop()
+        .unwrap();
+    assert_eq!(terminal["type"], "response.failed");
+    assert_eq!(terminal["response"]["status"], "failed");
+    let terminal = events(
+        &router,
+        "/v1/messages",
+        json!({"messages":[{"role":"user","content":"hi"}]}),
+    )
+    .await
+    .pop()
+    .unwrap();
+    assert_eq!(terminal["type"], "error");
+}
+
+#[tokio::test]
+async fn response_store_evicts_least_recently_used_chain() {
+    let router = build_router(Arc::new(script("ok")));
+    let path = "/v1/responses";
+    let mut ids = Vec::new();
+    for _ in 0..128 {
+        ids.push(api(&router, path, &json!({"input":"hi"}), 200).await["id"].clone());
+    }
+    api(
+        &router,
+        path,
+        &json!({"input":"follow","previous_response_id":ids[0]}),
+        200,
+    )
+    .await;
+    api(
+        &router,
+        path,
+        &json!({"input":"follow","previous_response_id":ids[1]}),
+        400,
+    )
+    .await;
+    api(
+        &router,
+        path,
+        &json!({"input":"follow","previous_response_id":ids[0]}),
+        200,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn anthropic_count_uses_translated_prompt_without_submitting() {
+    let (router, prompts) = capture_prompts();
+    let path = "/v1/messages";
+    let count_path = "/v1/messages/count_tokens";
+    let mut input = json!({"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"plan"},{"type":"tool_use","name":"lookup","id":"x","input":{"a":1}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"x","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]},{"type":"text","text":"continue"}]}],
+        "tools":[{"name":"lookup","input_schema":{"type":"object"}}],"system":"policy","thinking":{"type":"enabled","budget_tokens":2048}});
+    for (choice, has_tools) in [
+        (json!({"type":"auto"}), true),
+        (json!({"type":"any"}), true),
+        (json!({"type":"none"}), false),
+    ] {
+        input["tool_choice"] = choice;
+        let count = api(&router, count_path, &input, 200).await;
+        assert!(prompts.lock().unwrap().is_empty());
+        let res = api(&router, path, &input, 200).await;
+        assert_eq!(count["input_tokens"], res["usage"]["input_tokens"]);
+        assert_eq!(res["stop_reason"], "end_turn");
+        let fields = prompt_fields(&prompts);
+        assert_eq!(fields[0][0], json!({"role":"system","content":"policy"}));
+        assert_eq!(fields[0][1]["reasoning_content"], "plan");
+        assert_eq!(
+            fields[0][1]["tool_calls"][0]["function"],
+            json!({"name":"lookup","arguments":{"a":1}})
+        );
+        assert_eq!(
+            fields[0][2],
+            json!({"role":"tool","tool_call_id":"x","content":"ab"})
+        );
+        assert_eq!(fields[0][3], json!({"role":"user","content":"continue"}));
+        assert_eq!(fields[1].is_array(), has_tools);
+        if has_tools {
+            assert_eq!(
+                fields[1][0]["function"]["parameters"],
+                json!({"type":"object"})
+            );
+        }
+        assert_eq!(fields[2], "medium");
+    }
+    input["tool_choice"] = json!({"type":"tool","name":"missing"});
+    for path in [path, count_path] {
+        api(&router, path, &input, 400).await;
+    }
+    let metrics = query(
+        router,
+        HttpRequest::get("/metrics").body(Body::empty()).unwrap(),
+    )
+    .await
+    .1;
+    for endpoint in [path, count_path] {
+        assert!(metrics.contains(&format!("endpoint=\"{endpoint}\",status=\"2xx\"}} 3")));
+        assert!(metrics.contains(&format!("endpoint=\"{endpoint}\",status=\"4xx\"}} 1")));
+    }
+}
+
+#[tokio::test]
+async fn anthropic_missing_and_null_tool_result_content_become_empty_text() {
+    let (router, log) = capture_prompts();
+    let input = json!({"messages":[{"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"a"},
+        {"type":"tool_result","tool_use_id":"b","content":null}
+    ]}]});
+    api(&router, "/v1/messages", &input, 200).await;
+    assert_eq!(
+        prompt_fields(&log)[0],
+        json!([
+            {"role":"tool","tool_call_id":"a","content":""},
+            {"role":"tool","tool_call_id":"b","content":""}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn anthropic_rejects_non_object_tool_input() {
+    let reply = r#"<|content_invoke_tool_json|>{"name":"lookup","args":[]}<|end_message|>"#;
+    let router = build_router(Arc::new(script(reply)));
+    let input = json!({"messages":[{"role":"user","content":"hi"}]});
+    let res = api(&router, "/v1/messages", &input, 500).await;
+    assert_eq!(res["error"]["type"], "api_error");
+}
+
+#[tokio::test]
+async fn length_during_anthropic_tool_input_returns_max_tokens() {
+    let reply = r#"<|message_model|>f<|content_invoke_tool_json|>{"args":{"a":"long"}}"#;
+    let limit = byte_tokenizer().encode(reply).unwrap().len() - 3;
+    let router = build_router(Arc::new(script(reply)));
+    let res = api(
+        &router,
+        "/v1/messages",
+        &json!({"messages":[{"role":"user","content":"hi"}],"max_tokens":limit}),
+        200,
+    )
+    .await;
+    assert_eq!(res["stop_reason"], "max_tokens");
+    assert_eq!(res["content"][0]["input"], json!({}));
+}
+
+#[test]
+fn adapters_parse_native_tool_choices() {
+    for (expected, chat, responses, messages) in [
+        (
+            ToolChoice::Auto,
+            json!("auto"),
+            json!("auto"),
+            json!({"type":"auto"}),
+        ),
+        (
+            ToolChoice::None,
+            json!("none"),
+            json!("none"),
+            json!({"type":"none"}),
+        ),
+        (
+            ToolChoice::Required,
+            json!("required"),
+            json!("required"),
+            json!({"type":"any"}),
+        ),
+        (
+            ToolChoice::Function("lookup".into()),
+            json!({"type":"function","function":{"name":"lookup"}}),
+            json!({"type":"function","name":"lookup"}),
+            json!({"type":"tool","name":"lookup"}),
+        ),
+    ] {
+        assert_eq!(chat::tool_choice(&chat).unwrap(), expected);
+        assert_eq!(responses::tool_choice(&responses).unwrap(), expected);
+        assert_eq!(anthropic::tool_choice(&messages).unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn anthropic_pre_stream_error_envelopes() {
+    let mut app = script("ok");
+    app.config.api_key = Some("test".into());
+    let protected = build_router(Arc::new(app));
+    let router = build_router(Arc::new(script("ok")));
+    for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+        let input = json!({"messages":[]});
+        assert_eq!(
+            api(&router, path, &input, 400).await,
+            json!({"type":"error","error":{"type":"invalid_request_error","message":"messages must be non-empty"}})
+        );
+        assert_eq!(
+            api(&protected, path, &input, 401).await,
+            json!({"type":"error","error":{"type":"authentication_error","message":"Invalid API key"}})
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_stream_errors_use_protocol_codes() {
+    for (status, code, kind) in [
+        (
+            Some(EngineStatus::ContextOverflow),
+            "context_length_exceeded",
+            "invalid_request_error",
+        ),
+        (
+            Some(EngineStatus::InvalidInput),
+            "invalid_request_error",
+            "invalid_request_error",
+        ),
+        (Some(EngineStatus::Internal), "server_error", "api_error"),
+        (None, "timeout_error", "timeout_error"),
+    ] {
+        let (app, message) = if let Some(status) = status {
+            (
+                state(Engine::with_stub(move |_, tx| {
+                    tx.send(Ok(EngineEvent::Tokens(vec![65], Telemetry::default())))
+                        .unwrap();
+                    tx.send(Err(EngineError {
+                        status,
+                        message: "generation failed".into(),
+                        telemetry: Telemetry::default(),
+                    }))
+                    .unwrap();
+                })),
+                format!("{status:?}: generation failed"),
+            )
+        } else {
+            let mut app = stalled(true);
+            app.config.request_timeout = Some(Duration::from_secs(1));
+            (app, "request timed out".to_string())
+        };
+        let router = build_router(Arc::new(app));
+        let response = events(&router, "/v1/responses", json!({"input":"hi"}))
+            .await
+            .pop()
+            .unwrap();
+        assert_eq!(response["type"], "response.failed");
+        assert_eq!(response["response"]["error"]["code"], code);
+        let error = events(
+            &router,
+            "/v1/messages",
+            json!({"messages":[{"role":"user","content":"hi"}]}),
+        )
+        .await
+        .pop()
+        .unwrap();
+        assert_eq!(
+            error,
+            json!({"type":"error","error":{"type":kind,"message":message}})
+        );
+    }
+}
+
+#[tokio::test]
+async fn response_store_evicts_by_bytes_and_skips_oversized_histories() {
+    let mut app = script("ok");
+    let size = json!([{"role":"user","content":"x"},{"role":"assistant","content":"ok"}])
+        .to_string()
+        .len();
+    app.responses = ResponseStore::with_byte_limit(3 * size);
+    let router = build_router(Arc::new(app));
+    let path = "/v1/responses";
+    let mut ids = Vec::new();
+    for input in ["a", "b", "c"] {
+        ids.push(api(&router, path, &json!({"input":input}), 200).await["id"].clone());
+    }
+    let follow = |id: &Value| json!({"previous_response_id":id, "input":"next", "store":false});
+    api(&router, path, &follow(&ids[0]), 200).await;
+    // Two small histories must be evicted, leaving the recently accessed one.
+    let large = api(&router, path, &json!({"input":"x".repeat(size + 1)}), 200).await;
+    let oversized = api(&router, path, &json!({"input":"x".repeat(3 * size)}), 200).await;
+    for id in [&ids[1], &ids[2], &oversized["id"]] {
+        api(&router, path, &follow(id), 400).await;
+    }
+    for id in [&ids[0], &large["id"]] {
+        api(&router, path, &follow(id), 200).await;
+    }
+}
+
+#[tokio::test]
+async fn each_stream_logs_one_completion_or_disconnect() {
+    let capture = tempfile::NamedTempFile::new().unwrap();
+    let file = capture.reopen().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || file.try_clone().unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let app = script("ok");
+    // Parallel tests can register the shared log callsite on a thread without a
+    // subscriber. Refresh its interest on this thread after registration.
+    drop(RequestLog::new("warmup".into(), &app.config));
+    tracing::callsite::rebuild_interest_cache();
+    let router = build_router(Arc::new(app));
+    for (path, input) in [
+        (
+            "/v1/chat/completions",
+            json!({"messages":[{"role":"user","content":"hi"}],"stream":true}),
+        ),
+        ("/v1/responses", json!({"input":"hi","stream":true})),
+        (
+            "/v1/messages",
+            json!({"messages":[{"role":"user","content":"hi"}],"stream":true}),
+        ),
+    ] {
+        let mut body = router
+            .clone()
+            .oneshot(post_json(path, &input))
+            .await
+            .unwrap()
+            .into_body();
+        body.frame().await.unwrap().unwrap();
+        drop(body);
+        assert_eq!(query(router.clone(), post_json(path, &input)).await.0, 200);
+    }
+    let logs = std::fs::read_to_string(capture.path()).unwrap();
+    for prefix in ["chatcmpl-", "resp_", "msg_"] {
+        let records: Vec<_> = logs.lines().filter(|line| line.contains(prefix)).collect();
+        assert_eq!(records.len(), 2, "{logs}");
+        assert!(records[0].contains("status=499"));
+        assert!(records[1].contains("status=200"));
+        assert!(records[1].contains("decode_tokens=2"));
     }
 }

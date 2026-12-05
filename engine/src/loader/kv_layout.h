@@ -24,6 +24,13 @@ inline constexpr size_t Nvfp4FullVisitBytes(uint32_t capacity) {
   return 2 * (Nvfp4PlaneBytes(capacity, kNvfp4DataBytesPerToken) +
               Nvfp4PlaneBytes(capacity, kNvfp4ScaleBytesPerToken));
 }
+inline constexpr uint32_t kHostKvBlockTokens = 256;
+inline constexpr size_t HostKvBlockBytes(FlintKvFormat fmt) {
+  return model::kNumFullVisits * (fmt == FLINT_KV_NVFP4
+                                      ? Nvfp4FullVisitBytes(kHostKvBlockTokens)
+                                      : 2 * kHostKvBlockTokens * model::kKvDim * sizeof(uint16_t));
+}
+
 struct KvArenaSizes {
   size_t swa, per_token, kv_conv, sublayer_conv, draft_swa;
   FlintKvFormat full_kv_format = FLINT_KV_BF16;
@@ -72,6 +79,16 @@ inline Nvfp4VisitPointers VisitFullKvNvfp4(void* full_kv_base, uint32_t capacity
   return {k, k + data, k + 2 * data, k + 2 * data + scales, static_cast<int>(capacity)};
 }
 
+inline uint32_t FullKvStride(const KvStateArenaView& kv) {
+  return kv.full_kv_visit_stride ? kv.full_kv_visit_stride : kv.max_full_seq_len;
+}
+inline Nvfp4VisitPointers VisitFullKvNvfp4(const KvStateArenaView& kv, uint32_t kv_slot_idx) {
+  auto p = VisitFullKvNvfp4(kv.full_kv, FullKvStride(kv), kv_slot_idx);
+  size_t offset = kv.full_kv_token_offset;
+  return {p.k + offset * kNvfp4DataBytesPerToken, p.v + offset * kNvfp4DataBytesPerToken,
+          p.scale_k + offset * kNvfp4ScaleBytesPerToken,
+          p.scale_v + offset * kNvfp4ScaleBytesPerToken, static_cast<int>(kv.max_full_seq_len)};
+}
 struct KvVisitPointers {
   uint16_t *k, *v;
   int capacity;
@@ -80,9 +97,11 @@ inline KvVisitPointers VisitKvCache(const KvStateArenaView& kv, const VisitPlanE
   if (visit.is_full_attention && kv.full_kv_format != FLINT_KV_BF16)
     throw std::invalid_argument("BF16 KV access requires a BF16 visit");
   auto capacity = visit.is_full_attention ? kv.max_full_seq_len : kv.swa_window;
-  size_t plane = size_t(capacity) * kv.num_kv_heads * kv.head_dim;
+  size_t plane =
+      size_t(visit.is_full_attention ? FullKvStride(kv) : capacity) * kv.num_kv_heads * kv.head_dim;
   auto k = static_cast<uint16_t*>(visit.is_full_attention ? kv.full_kv : kv.swa_kv) +
            2 * visit.kv_slot_idx * plane;
+  if (visit.is_full_attention) k += size_t(kv.full_kv_token_offset) * kv.num_kv_heads * kv.head_dim;
   return {k, k + plane, static_cast<int>(capacity)};
 }
 inline float* VisitKvConvState(const KvStateArenaView& kv, uint32_t visit_idx, uint32_t plane = 0) {
@@ -103,26 +122,48 @@ inline std::array<std::pair<void*, size_t>, 4> FixedKvRegions(const KvStateArena
            {kv.draft_swa_kv, sizes.draft_swa}}};
 }
 
-inline void CopyFixedKvToSnapshot(void* snapshot_base, const KvStateArenaView& kv,
-                                  const KvArenaSizes& sizes, cudaStream_t stream) {
+inline void ZeroFixedKv(const KvStateArenaView& kv, const KvArenaSizes& sizes,
+                        cudaStream_t stream) {
+  for (auto [dst, bytes] : FixedKvRegions(kv, sizes)) {
+    if (bytes) CheckCuda(cudaMemsetAsync(dst, 0, bytes, stream), "zero fixed KV state");
+  }
+}
+
+inline void CopyFromFixedKv(void* snapshot_base, const KvStateArenaView& kv,
+                            const KvArenaSizes& sizes, cudaMemcpyKind kind, cudaStream_t stream) {
   auto* dst = static_cast<std::byte*>(snapshot_base);
   for (auto [src, bytes] : FixedKvRegions(kv, sizes)) {
     if (!bytes) continue;
-    CheckCuda(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream),
-              "save prefix snapshot");
+    CheckCuda(cudaMemcpyAsync(dst, src, bytes, kind, stream), "save prefix snapshot");
     dst += bytes;
   }
 }
 
-inline void CopySnapshotToFixedKv(const KvStateArenaView& kv, const void* snapshot_base,
-                                  const KvArenaSizes& sizes, cudaStream_t stream) {
+inline void CopyToFixedKv(const KvStateArenaView& kv, const void* snapshot_base,
+                          const KvArenaSizes& sizes, cudaMemcpyKind kind, cudaStream_t stream) {
   auto* src = static_cast<const std::byte*>(snapshot_base);
   for (auto [dst, bytes] : FixedKvRegions(kv, sizes)) {
     if (!bytes) continue;
-    CheckCuda(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream),
-              "restore prefix snapshot");
+    CheckCuda(cudaMemcpyAsync(dst, src, bytes, kind, stream), "restore prefix snapshot");
     src += bytes;
   }
+}
+
+inline void CopyFixedKvToSnapshot(void* dst, const KvStateArenaView& kv, const KvArenaSizes& sizes,
+                                  cudaStream_t stream) {
+  CopyFromFixedKv(dst, kv, sizes, cudaMemcpyDeviceToDevice, stream);
+}
+inline void CopySnapshotToFixedKv(const KvStateArenaView& kv, const void* src,
+                                  const KvArenaSizes& sizes, cudaStream_t stream) {
+  CopyToFixedKv(kv, src, sizes, cudaMemcpyDeviceToDevice, stream);
+}
+inline void CopyFixedKvToHost(void* dst, const KvStateArenaView& kv, const KvArenaSizes& sizes,
+                              cudaStream_t stream) {
+  CopyFromFixedKv(dst, kv, sizes, cudaMemcpyDeviceToHost, stream);
+}
+inline void CopyHostToFixedKv(const KvStateArenaView& kv, const void* src,
+                              const KvArenaSizes& sizes, cudaStream_t stream) {
+  CopyToFixedKv(kv, src, sizes, cudaMemcpyHostToDevice, stream);
 }
 
 enum class KvSliceKind : uint8_t { kKey, kValue, kKeyScale, kValueScale, kKvConv, kSublayerConv };
@@ -158,7 +199,7 @@ inline std::vector<KvByteRange> VisitSnapshotRanges(const KvStateArenaView& kv,
     add(static_cast<const std::byte*>(p) + first * stride, (end - first) * stride, kind, dtype);
   };
   if (packed) {
-    auto cache = VisitFullKvNvfp4(kv.full_kv, kv.max_full_seq_len, visit.kv_slot_idx);
+    auto cache = VisitFullKvNvfp4(kv, visit.kv_slot_idx);
     plane(cache.k, kNvfp4DataBytesPerToken, KvSliceKind::kKey, KvSliceDType::kU8);
     plane(cache.v, kNvfp4DataBytesPerToken, KvSliceKind::kValue, KvSliceDType::kU8);
     plane(cache.scale_k, kNvfp4ScaleBytesPerToken, KvSliceKind::kKeyScale, KvSliceDType::kU8);

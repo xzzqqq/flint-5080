@@ -387,7 +387,7 @@ void TestSpecReplay(const char* host, const char* forward, const char* model, co
   f.Shutdown();
 }
 void Test(const char* host, const char* forward) {
-  static_assert(FLINT_FORWARD_ABI_VERSION == 9);
+  static_assert(FLINT_FORWARD_ABI_VERSION == 10);
   Fixture f;
   f.Launch(host, forward);
   auto status = f.Call({{"command", "status"}});

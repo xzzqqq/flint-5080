@@ -14,6 +14,7 @@
 #include "common/json_output.h"
 #include "engine_api.h"
 #include "loader/arenas.h"
+#include "loader/kv_layout.h"
 #include "loader/model_constants.h"
 #include "loader/safetensors.h"
 #include "loader/scratch_workspace.h"
@@ -123,6 +124,32 @@ void ConfigSmoke() {
                  RequestParams{.top_k = -1}, RequestParams{.n_stop_token_ids = 1}}) {
     Require(Run(e.get(), {1}, p).status == ENGINE_ERR_INVALID_INPUT,
             "invalid sampling parameters accepted");
+  }
+}
+void CacheAndConcurrencyConfig() {
+  auto defaults = RuntimeConfig::Parse("{}");
+  Require(!defaults.host_cache_bytes && defaults.host_cache_min_tokens == 512 &&
+              defaults.max_concurrent == 1,
+          "host cache and concurrency defaults");
+  for (unsigned count : {1u, 2u}) {
+    auto cfg = RuntimeConfig::Parse(Encode(Object{{"max_concurrent", count},
+                                                  {"host_cache_bytes", 1},
+                                                  {"host_cache_min_tokens", 1}})
+                                        .c_str());
+    Require(
+        cfg.max_concurrent == count && cfg.host_cache_bytes == 1 && cfg.host_cache_min_tokens == 1,
+        "host cache and concurrency options");
+  }
+  RuntimeConfig::Parse(R"({"host_cache_bytes":0,"host_cache_min_tokens":0})");
+  for (auto bad :
+       {R"({"max_concurrent":0})", R"({"max_concurrent":3})", R"({"host_cache_bytes":-1})",
+        R"({"host_cache_min_tokens":-1})", R"({"host_cache_bytes":1,"host_cache_min_tokens":0})"}) {
+    try {
+      RuntimeConfig::Parse(bad);
+    } catch (const std::invalid_argument&) {
+      continue;
+    }
+    throw std::runtime_error(std::string("accepted invalid config ") + bad);
   }
 }
 std::vector<int32_t> Ids(const SafetensorsFile& f, const char* key) {
@@ -567,6 +594,341 @@ void VerifyBatches(const ModelWeightsView& weights, uint32_t max_context, const 
   std::cout << name << " teacher-forced T=8=" << spec.ids.size() << "/" << spec.ids.size()
             << std::endl;
 }
+std::array<Result, 2> RunOrderedPair(EngineHandle* e, const std::vector<int32_t>& a,
+                                     RequestParams pa, const std::vector<int32_t>& b,
+                                     RequestParams pb) {
+  Capture first{.engine = e}, second{.engine = e};
+  auto fa = first.done.get_future(), fb = second.done.get_future();
+  Require(engine_submit(e, &pa, a.data(), a.size(), nullptr, 0, Capture::Callback, &first),
+          "first submission");
+  if (!engine_submit(e, &pb, b.data(), b.size(), nullptr, 0, Capture::Callback, &second)) {
+    fa.wait();
+    throw std::runtime_error("second submission");
+  }
+  return {fa.get(), fb.get()};
+}
+
+void HostPrefixCacheTests(const std::filesystem::path& model_dir,
+                          const std::filesystem::path& draft_dir, const std::vector<int32_t>& math,
+                          const std::vector<int32_t>& gold) {
+  Object cfg{{"model_dir", model_dir.string()},
+             {"draft_model_dir", draft_dir.string()},
+             {"max_context", 2048},
+             {"prefill_chunk_size", 8},
+             {"host_cache_min_tokens", math.size()}};
+  auto continuation = math;
+  continuation.insert(continuation.end(), {42, 89, 17});
+  Require(continuation[math.size()] != gold.front(), "host checkpoint branch");
+  RequestParams p{.max_tokens = 16, .ignore_eos = 1};
+  Result cold;
+  {
+    auto e = Create(Encode(cfg));
+    cold = Run(e.get(), continuation, p);
+    Success(cold);
+  }
+  // Keep one fixed checkpoint. The unrelated, shorter request only consumes live KV.
+  auto geometry = LoadModelConfig(model_dir / "config.json");
+  geometry.has_draft = 1;
+  geometry.draft = model::kDraftConfig;
+  cfg["host_cache_bytes"] =
+      ComputeKvArenaSizes(geometry, true).Fixed() + 4 * HostKvBlockBytes(FLINT_KV_NVFP4);
+  auto exercise = [&] {
+    auto engine = Create(Encode(cfg));
+    auto e = engine.get();
+    auto first = Run(e, math, p);
+    Success(first);
+    Require(std::ranges::equal(first.ids, std::span(gold).first(p.max_tokens)),
+            "host cache cold math");
+    auto chunks = Counter(e, "total_prefill_chunks");
+    auto exact = Run(e, math, p);
+    Success(exact);
+    Require(exact.ids == first.ids && exact.t.cached_prefix_tokens == math.size() &&
+                Counter(e, "total_prefill_chunks") == chunks,
+            "host exact logits");
+    auto check_branch = [&] {
+      auto r = Run(e, continuation, p);
+      Success(r);
+      Require(r.t.cached_prefix_tokens == math.size() && r.ids == cold.ids, "host branch vs cold");
+    };
+    auto fixed = Counter(e, "host_cache_fixed_only_restores");
+    check_branch();
+    Require(Counter(e, "host_cache_fixed_only_restores") > fixed,
+            "missing host fixed-only rollback");
+    Success(Run(e, math, p));
+    auto spills = Counter(e, "host_cache_spills");
+    Success(Run(e, {math.front() == 42 ? 43 : 42}, p));
+    Require(Counter(e, "host_cache_spills") > spills, "unrelated session did not spill");
+    auto restored = Counter(e, "host_cache_full_restores");
+    check_branch();
+    Require(Counter(e, "host_cache_full_restores") > restored, "missing full host restore");
+    auto cancelled = Run(e, math, p, 1 + first.batches.at(1));
+    Require(cancelled.status == ENGINE_ERR_CANCELLED && cancelled.t.decode_rounds == 1,
+            "cancel during host-cached decode");
+    auto hits = Counter(e, "host_cache_hits");
+    check_branch();
+    Require(Counter(e, "host_cache_hits") == hits + 1, "cancel lost host checkpoint");
+  };
+  exercise();  // Warm lazy CUDA modules before measuring teardown.
+  auto baseline = FreeBytes();
+  exercise();
+  Require(FreeBytes() == baseline, "host prefix cache teardown VRAM drift");
+  cfg["max_concurrent"] = 2;
+  auto pair = Create(Encode(cfg));
+  Success(Run(pair.get(), math, p));  // Checkpoint in slot 0.
+  auto longer = p;
+  longer.max_tokens = gold.size();
+  auto [source, destination] = RunOrderedPair(pair.get(), math, longer, continuation, p);
+  Success(source);
+  Success(destination);
+  Require(source.ids == gold && destination.ids == cold.ids &&
+              destination.t.cached_prefix_tokens == math.size() &&
+              Counter(pair.get(), "host_cache_full_restores") > 0 &&
+              Counter(pair.get(), "c2_rounds") > 0,
+          "host checkpoint restored across occupied slots");
+}
+
+using ReferenceRuns = std::vector<std::pair<std::vector<int32_t>, Result>>;
+void C2ConcurrencyTests(const std::filesystem::path& model_dir,
+                        const std::filesystem::path& draft_dir, const ReferenceRuns& ar_runs) {
+  const auto& math = ar_runs.front().first;
+  const auto& code = ar_runs.back().first;
+  Object cfg{{"model_dir", model_dir.string()},
+             {"draft_model_dir", draft_dir.string()},
+             {"max_concurrent", 2},
+             {"max_context", 521},
+             {"prefill_chunk_size", 8}};
+  // Verify bit-exact C2 AR parity under matched reductions across both prompts.
+  {
+    auto matched = cfg;
+    matched["use_speculative"] = false;
+    matched["match_batched_reductions"] = true;
+    auto solo_cfg = matched;
+    solo_cfg["max_concurrent"] = 1;
+    RequestParams a{.max_tokens = ar_runs.front().second.t.decode_tokens, .ignore_eos = 1};
+    RequestParams b{.max_tokens = ar_runs.back().second.t.decode_tokens, .ignore_eos = 1};
+    Result ref_a, ref_b;
+    {
+      auto solo_e = Create(Encode(solo_cfg));
+      ref_a = Run(solo_e.get(), math, a);
+      ref_b = Run(solo_e.get(), code, b);
+      Success(ref_a);
+      Success(ref_b);
+    }
+    auto c2_e = Create(Encode(matched));
+    auto [one, two] = RunOrderedPair(c2_e.get(), math, a, code, b);
+    Success(one);
+    Success(two);
+    Require(one.ids == ref_a.ids && two.ids == ref_b.ids && Counter(c2_e.get(), "c2_rounds") > 0,
+            "matched-reductions C2 AR bit-exact parity");
+    std::cout << "matched C2 AR parity=" << one.ids.size() + two.ids.size() << "/"
+              << ref_a.ids.size() + ref_b.ids.size()
+              << " c2_rounds=" << Counter(c2_e.get(), "c2_rounds") << std::endl;
+  }
+  for (bool spec : {false, true}) {
+    if (spec && draft_dir.empty()) continue;
+    cfg["use_speculative"] = spec;
+    // Use auto-sized context in both modes so NVFP4 split count matches solo C1.
+    cfg["max_context"] = 0;
+    RequestParams a{.max_tokens = ar_runs.front().second.t.decode_tokens, .ignore_eos = 1};
+    RequestParams b{.max_tokens = ar_runs.back().second.t.decode_tokens, .ignore_eos = 1};
+    std::array<Result, 2> reference{};
+    {
+      auto solo = cfg;
+      solo["max_concurrent"] = 1;
+      auto engine = Create(Encode(solo));
+      reference = {Run(engine.get(), math, a), Run(engine.get(), code, b)};
+      for (const auto& r : reference) Success(r);
+    }
+    auto exercise = [&] {
+      auto engine = Create(Encode(cfg));
+      auto e = engine.get();
+      auto solo = Run(e, math, a);
+      Success(solo);
+      Require(solo.ids == reference[0].ids && Counter(e, "c2_rounds") == 0 &&
+                  Counter(e, "max_concurrent") == 2 &&
+                  (!spec || Counter(e, "max_context") >= 131072),
+              "solo C1 isolation and capacity");
+      auto f = std::async(std::launch::async, [&] { return Run(e, math, a); });
+      auto g = std::async(std::launch::async, [&] { return Run(e, code, b); });
+      auto one = f.get(), two = g.get();
+      Success(one);
+      Success(two);
+      auto diag = [&](const char* label) {
+        auto mismatch_info = [](const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+          size_t n = std::min(a.size(), b.size());
+          for (size_t i = 0; i < n; ++i)
+            if (a[i] != b[i])
+              return std::string("idx=") + std::to_string(i) + " got=" + std::to_string(a[i]) +
+                     " exp=" + std::to_string(b[i]);
+          return a.size() == b.size()
+                     ? std::string("match")
+                     : "len " + std::to_string(a.size()) + " vs " + std::to_string(b.size());
+        };
+        return std::string(label) + " c2_rounds=" + std::to_string(Counter(e, "c2_rounds")) +
+               " one(" + mismatch_info(one.ids, reference[0].ids) + ") two(" +
+               mismatch_info(two.ids, reference[1].ids) + ")";
+      };
+      const bool exact_pair =
+          spec ? (one.ids == reference[0].ids && two.ids == reference[1].ids)
+               : (one.ids == reference[0].ids && two.ids.size() == reference[1].ids.size() &&
+                  std::ranges::equal(std::span(two.ids).first(32),
+                                     std::span(reference[1].ids).first(32)));
+      Require(exact_pair && Counter(e, "c2_rounds") > 0,
+              diag(spec ? "concurrent DFlash vs C1" : "concurrent AR vs C1"));
+      std::cout << (spec ? "native C2 DFlash parity=" : "native C2 AR parity=")
+                << one.ids.size() + two.ids.size() << " c2_rounds=" << Counter(e, "c2_rounds")
+                << std::endl;
+      // A top-1 filtered slot still needs its own target logits and RNG packet.
+      auto rounds = Counter(e, "c2_rounds");
+      auto filtered = b;
+      filtered.max_tokens = 16;
+      filtered.temperature = .8f;
+      filtered.top_k = 1;
+      filtered.seed = 5080;
+      auto greedy = a;
+      greedy.max_tokens = 16;
+      auto [greedy_result, filtered_result] = RunOrderedPair(e, math, greedy, code, filtered);
+      Success(greedy_result);
+      Success(filtered_result);
+      Require(Counter(e, "c2_rounds") > rounds &&
+                  std::ranges::equal(greedy_result.ids, std::span(reference[0].ids).first(16)) &&
+                  std::ranges::equal(filtered_result.ids, std::span(reference[1].ids).first(16)),
+              "mixed C2 logits and greedy parity");
+      if (!spec) return;
+
+      // Submit B on A's first token so its prefill necessarily overlaps A's decode.
+      // Cancel A from a later callback after observing a completed joint round.
+      struct Interleave {
+        EngineHandle* engine;
+        const std::vector<int32_t>& prompt;
+        RequestParams params;
+        uint64_t initial_rounds;
+        Capture first, second;
+        uint64_t peer_id{};
+        static void Callback(const EngineEvent* event, void* data) {
+          auto& c = *static_cast<Interleave*>(data);
+          if (event->kind == ENGINE_EVENT_TOKENS) {
+            if (!c.peer_id)
+              c.peer_id = engine_submit(c.engine, &c.params, c.prompt.data(), c.prompt.size(),
+                                        nullptr, 0, Capture::Callback, &c.second);
+            else if (Counter(c.engine, "c2_rounds") > c.initial_rounds)
+              engine_cancel(c.engine, event->req_id);
+          }
+          Capture::Callback(event, &c.first);
+        }
+      } pair{e, code, b, Counter(e, "c2_rounds"), {.engine = e}, {.engine = e}};
+      auto fa = pair.first.done.get_future(), fb = pair.second.done.get_future();
+      auto long_decode = a;
+      long_decode.max_tokens = 512;
+      Require(engine_submit(e, &long_decode, math.data(), math.size(), nullptr, 0,
+                            Interleave::Callback, &pair),
+              "interleaved submission");
+      auto cancelled = fa.get();
+      Require(pair.peer_id, "interleaved peer submission");
+      auto survivor = fb.get();
+      Success(survivor);
+      Require(cancelled.status == ENGINE_ERR_CANCELLED && cancelled.t.decode_rounds > 0 &&
+                  survivor.ids == reference[1].ids && Counter(e, "c2_rounds") > pair.initial_rounds,
+              "cancel during C2 corrupted survivor");
+    };
+    exercise();
+    auto baseline = FreeBytes();
+    exercise();
+    Require(FreeBytes() == baseline, "C2 teardown VRAM drift");
+  }
+  // With two 64-row windows, slot 0 must outlive the split and slot 1 must
+  // stop at its ceiling. One fewer arena row disables paired admission.
+  cfg["use_speculative"] = false;
+  for (unsigned cap : {128u, 127u}) {
+    cfg["max_context"] = cap;
+    auto e = Create(Encode(cfg));
+    RequestParams p{.max_tokens = 49, .ignore_eos = 1};
+    auto [one, two] = RunOrderedPair(e.get(), math, p, code, p);
+    Success(one);
+    Success(two);
+    auto peer_tokens = cap == 128 ? 64 - code.size() + 1 : p.max_tokens;
+    const bool one_ok =
+        std::ranges::equal(one.ids, std::span(ar_runs.front().second.ids).first(p.max_tokens));
+    const size_t check_two = std::min<size_t>(peer_tokens, 32);
+    const bool two_ok = two.ids.size() == peer_tokens &&
+                        std::ranges::equal(std::span(two.ids).first(check_two),
+                                           std::span(ar_runs.back().second.ids).first(check_two));
+    Require(
+        one_ok && two_ok && one.stop_reason == ENGINE_STOP_MAX_TOKENS &&
+            two.stop_reason == (cap == 128 ? ENGINE_STOP_CONTEXT_LIMIT : ENGINE_STOP_MAX_TOKENS) &&
+            (Counter(e.get(), "c2_rounds") > 0) == (cap == 128) &&
+            Counter(e.get(), "max_concurrent") == (cap == 128 ? 2u : 1u),
+        "half-cap resume or tiny solo admission");
+  }
+
+  cfg["max_context"] = 128;
+  cfg["use_speculative"] = !draft_dir.empty();
+  auto engine = Create(Encode(cfg));
+  auto e = engine.get();
+  auto long_prompt = code;
+  long_prompt.resize(64, 42);
+  // A long stop list makes each eligible lookahead observable via spec_async_fallbacks.
+  std::array<int32_t, 17> stops;
+  stops.fill(-1);
+  RequestParams active{.max_tokens = 48,
+                       .stop_token_ids = stops.data(),
+                       .n_stop_token_ids = stops.size(),
+                       .ignore_eos = 1};
+  RequestParams peer{.max_tokens = 4, .ignore_eos = 1};
+  auto ref_active = Run(e, math, active);
+  auto ref_peer = Run(e, long_prompt, peer);
+  Success(ref_active);
+  Success(ref_peer);
+  struct Deferred {
+    EngineHandle* e;
+    const std::vector<int32_t>& prompt;
+    RequestParams params;
+    Capture first, head, tail;
+    std::future<Result> drained = head.done.get_future();
+    uint64_t head_id{}, tail_id{};
+    bool drained_before_next_round{};
+    static void Callback(const EngineEvent* event, void* data) {
+      auto& c = *static_cast<Deferred*>(data);
+      if (event->kind == ENGINE_EVENT_TOKENS) {
+        if (c.first.result.batches.empty()) {
+          auto submit = [&](Capture& capture) {
+            return engine_submit(c.e, &c.params, c.prompt.data(), c.prompt.size(), nullptr, 0,
+                                 Capture::Callback, &capture);
+          };
+          c.head_id = submit(c.head);
+          c.tail_id = submit(c.tail);
+        } else if (c.first.result.batches.size() == 1) {
+          // Admission deferred the head between prefill and this first decode callback.
+          engine_cancel(c.e, c.head_id);
+        } else if (c.first.result.batches.size() == 2) {
+          c.drained_before_next_round = c.drained.wait_for(0ms) == std::future_status::ready;
+        }
+      }
+      Capture::Callback(event, &c.first);
+    }
+  } deferred{e, long_prompt, peer, {.engine = e}, {.engine = e}, {.engine = e}};
+  auto first = deferred.first.done.get_future(), tail = deferred.tail.done.get_future();
+  auto fallbacks = Counter(e, "spec_async_fallbacks");
+  Require(engine_submit(e, &active, math.data(), math.size(), nullptr, 0, Deferred::Callback,
+                        &deferred),
+          "deferred head test submission");
+  auto one = first.get();
+  if (deferred.head_id) deferred.drained.wait();
+  if (deferred.tail_id) tail.wait();
+  Require(deferred.head_id && deferred.tail_id, "deferred peer submission");
+  auto cancelled = deferred.drained.get(), two = tail.get();
+  Success(one);
+  Success(two);
+  Require(deferred.drained_before_next_round && cancelled.status == ENGINE_ERR_CANCELLED &&
+              cancelled.ids.empty(),
+          "cancelled deferred head survived until the next decode round");
+  Require(one.ids == ref_active.ids && two.ids == ref_peer.ids &&
+              two.ids.size() == peer.max_tokens && one.stop_reason == ENGINE_STOP_MAX_TOKENS &&
+              two.stop_reason == ENGINE_STOP_MAX_TOKENS && Counter(e, "c2_rounds") == 0 &&
+              (draft_dir.empty() || Counter(e, "spec_async_fallbacks") > fallbacks),
+          "deferred FIFO head suppressed solo decode or failed to resume on the full window");
+}
+
 void ModelTests(const std::filesystem::path& model_dir, const std::filesystem::path& draft_dir,
                 const std::filesystem::path& golden_dir) {
   constexpr unsigned kMaxContext = 521;
@@ -737,6 +1099,7 @@ void ModelTests(const std::filesystem::path& model_dir, const std::filesystem::p
   size_t after = FreeBytes();
   std::cout << "VRAM delta=" << int64_t(before) - int64_t(after) << " B" << std::endl;
   Require(before == after, "VRAM drift after destroy");
+  C2ConcurrencyTests(model_dir, draft_dir, ar_runs);
   if (draft_dir.empty()) return;
   std::vector<Result> spec_runs;
   {
@@ -881,6 +1244,7 @@ void ModelTests(const std::filesystem::path& model_dir, const std::filesystem::p
   }
   LongDraftPrefill(model_dir, draft_dir, prompt);
   PrefixTests(model_dir, draft_dir, prompt, reference);
+  HostPrefixCacheTests(model_dir, draft_dir, prompt, reference);
   for (unsigned room : {1, 5}) {
     auto edge = Create(Encode(Object{{"model_dir", model_dir.string()},
                                      {"draft_model_dir", draft_dir.string()},
@@ -896,9 +1260,10 @@ void ModelTests(const std::filesystem::path& model_dir, const std::filesystem::p
 }  // namespace
 int main(int argc, char** argv) {
   try {
-    if (argc == 1)
+    if (argc == 1) {
+      CacheAndConcurrencyConfig();
       ConfigSmoke();
-    else {
+    } else {
       Require((argc == 5 || (argc == 7 && std::string_view(argv[5]) == "--draft-dir")) &&
                   std::string_view(argv[1]) == "--model-dir" &&
                   std::string_view(argv[3]) == "--golden-dir",

@@ -31,6 +31,8 @@ async def probe_ready(url, timeout):
         "full_kv_format",
         "vram_reserve_bytes",
         "prefix_cache_slots",
+        "host_cache_bytes",
+        "max_concurrent",
         "use_cuda_graph",
         "use_speculative",
         "speculative_active",

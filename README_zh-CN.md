@@ -168,24 +168,24 @@ Kernel 优化本质上是经验搜索；每次改代码都重新编译主程序�
 ./bin/bench run --suite agent48
 ```
 
-服务接口：`POST /v1/chat/completions`（SSE 流式与 JSON，支持 reasoning 与 tool calls）、`GET /ready`、`GET /metrics`。
+服务接口：`POST /v1/chat/completions`（SSE 流式与 JSON，支持 reasoning 与增量 tool calls）、`POST /v1/responses`、`POST /v1/messages`（含 `/count_tokens`）、`GET /ready`、`GET /metrics`。
 
 ---
 
 ## 架构与文档
 
 ```text
-OpenAI HTTP (SSE / JSON, /ready, /metrics)
+OpenAI Chat & Responses + Anthropic Messages HTTP (SSE / JSON, /ready, /metrics)
         │
         ▼
 server/   轻量的单 crate Rust 外壳
-          HTTP、分词、Jinja 模板、reasoning 与 tool-call 流式解析
+          多协议 HTTP、分词、Jinja 模板、reasoning 与增量 tool-call 流式解析
         │
         │  请求级 C ABI (engine/include/engine_api.h)
         ▼
 engine/   自包含 C++/CUDA sm_120a 引擎
           safetensors mmap 加载、静态显存 Arena (NVFP4 Full KV / BF16 SWA KV)、
-          实时前缀复用、调度器、CUDA Graphs、AR + DFlash 2 前向与内核
+          VRAM + 宿主固定内存两级前缀缓存、C1/C2 调度器、CUDA Graphs、AR + DFlash 2
 ```
 
 同一套 `sm_120a` 内核核心编译为两种模式：静态链接 `libengine.a` 的单一原生 **`server`** 二进制，以及常驻显存的 **`forge-host` + `forward.so`** 调优工作台。

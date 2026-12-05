@@ -8,8 +8,7 @@ use crate::{
     tokenizer::Tokenizer,
 };
 use futures_core::Stream;
-use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     pin::Pin,
     sync::{
@@ -20,24 +19,33 @@ use std::{
 use tokio::time::{Instant, timeout_at};
 use tokio_stream::StreamExt;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    Function(String),
+}
+
 pub struct GenerationRequest {
     pub call_id_prefix: String,
     pub messages: Vec<Value>,
     pub tools: Option<Vec<Value>>,
-    pub tool_choice: Option<Value>,
+    pub tool_choice: Option<ToolChoice>,
     pub reasoning_effort: Option<Value>,
     pub max_tokens: u32,
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: i32,
     pub seed: u64,
+    pub max_stop_strings: usize,
     pub stop_strings: Vec<String>,
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum FinishReason {
     Stop,
+    StopSequence(usize),
     Length,
     ToolCalls,
 }
@@ -56,6 +64,8 @@ pub enum GenerationError {
     Template(#[from] TemplateError),
     #[error("{0}")]
     Validation(String),
+    #[error("{0}")]
+    PayloadTooLarge(String),
     #[error("{0}")]
     Engine(#[from] EngineError),
     #[error("{0}")]
@@ -119,7 +129,7 @@ impl Drop for CancelGuard {
 struct StopFilter {
     stops: Vec<String>,
     pending: String,
-    matched: bool,
+    matched: Option<usize>,
 }
 impl StopFilter {
     fn push(&mut self, delta: ParseDelta) -> Option<ParseDelta> {
@@ -130,8 +140,14 @@ impl StopFilter {
             return Some(ParseDelta::Content(text));
         }
         self.pending.push_str(&text);
-        let end = if let Some(pos) = self.stops.iter().filter_map(|s| self.pending.find(s)).min() {
-            self.matched = true;
+        let end = if let Some((pos, index)) = self
+            .stops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| Some((self.pending.find(s)?, i)))
+            .min()
+        {
+            self.matched = Some(index);
             self.pending.truncate(pos);
             pos
         } else {
@@ -202,22 +218,24 @@ async fn drain_cancelled(
     Ok(latest)
 }
 
-pub async fn start_generation(
-    engine: Arc<Engine>,
+pub(crate) async fn encode_prompt(
     tokenizer: Arc<Tokenizer>,
     template: Arc<ChatTemplate>,
-    req: GenerationRequest,
+    mut req: GenerationRequest,
     deadline: Option<Instant>,
-) -> Result<(u64, GenerationStream), GenerationError> {
+) -> Result<(GenerationRequest, Vec<i32>), GenerationError> {
     if req.messages.is_empty() || req.messages.iter().any(|m| m["role"].as_str().is_none()) {
         return Err(GenerationError::Validation(
             "messages must contain chat messages with roles".into(),
         ));
     }
-    if req.stop_strings.len() > 4 || req.stop_strings.iter().any(String::is_empty) {
-        return Err(GenerationError::Validation(
-            "stop accepts up to four non-empty strings".into(),
-        ));
+    if req.stop_strings.len() > req.max_stop_strings
+        || req.stop_strings.iter().any(String::is_empty)
+    {
+        return Err(GenerationError::Validation(format!(
+            "stop accepts up to {} non-empty strings",
+            req.max_stop_strings
+        )));
     }
     if !req.temperature.is_finite()
         || req.temperature < 0.0
@@ -228,23 +246,74 @@ pub async fn start_generation(
             "invalid sampling parameters".into(),
         ));
     }
-    let encoder = tokenizer.clone();
-    let encode = tokio::task::spawn_blocking(move || {
-        let tools = if req.tool_choice.as_ref().is_some_and(|v| v == "none") {
+    let instruction = match req.tool_choice.as_ref() {
+        None | Some(ToolChoice::Auto) => None,
+        Some(ToolChoice::None) => {
+            req.tools = None;
             None
-        } else {
-            req.tools.as_deref()
-        };
-        let prompt = template.render(&req.messages, tools, req.reasoning_effort.as_ref())?;
-        encoder
+        }
+        Some(ToolChoice::Required) => {
+            if req.tools.as_ref().is_none_or(Vec::is_empty) {
+                return Err(GenerationError::Validation(
+                    "required tool_choice needs tools".into(),
+                ));
+            }
+            Some("Call one of the provided tools.".to_owned())
+        }
+        Some(ToolChoice::Function(target)) => {
+            let tool = req
+                .tools
+                .as_ref()
+                .and_then(|tools| {
+                    tools.iter().find(|t| {
+                        t.get("function").unwrap_or(t)["name"] == target.as_str()
+                            && t.get("type").is_none_or(|kind| kind == "function")
+                    })
+                })
+                .ok_or_else(|| GenerationError::Validation(format!("unknown tool: {target}")))?;
+            req.tools = Some(vec![tool.clone()]);
+            Some(format!("Call the {target} tool."))
+        }
+    };
+    if let Some(content) = instruction {
+        req.messages
+            .push(json!({"role":"system","content":content}));
+    }
+    let task = tokio::task::spawn_blocking(move || {
+        let prompt = template.render(
+            &req.messages,
+            req.tools.as_deref(),
+            req.reasoning_effort.as_ref(),
+        )?;
+        let ids = tokenizer
             .encode(&prompt)
-            .map_err(|e| GenerationError::Validation(e.to_string()))
+            .map_err(|e| GenerationError::Validation(e.to_string()))?;
+        Ok((req, ids))
     });
-    // A timed-out or disconnected caller leaves only CPU work behind. Engine
-    // submission stays on this side of the await, under the request's lifetime.
-    let ids = before_deadline(deadline, encode)
+    before_deadline(deadline, task)
         .await?
-        .map_err(|e| GenerationError::Internal(e.to_string()))??;
+        .map_err(|e| GenerationError::Internal(e.to_string()))?
+}
+
+pub async fn start_generation(
+    engine: Arc<Engine>,
+    tokenizer: Arc<Tokenizer>,
+    template: Arc<ChatTemplate>,
+    req: GenerationRequest,
+    deadline: Option<Instant>,
+) -> Result<(u64, GenerationStream), GenerationError> {
+    let (id, _, stream) = start_with_telemetry(engine, tokenizer, template, req, deadline).await?;
+    Ok((id, stream))
+}
+
+pub(crate) async fn start_with_telemetry(
+    engine: Arc<Engine>,
+    tokenizer: Arc<Tokenizer>,
+    template: Arc<ChatTemplate>,
+    req: GenerationRequest,
+    deadline: Option<Instant>,
+) -> Result<(u64, Telemetry, GenerationStream), GenerationError> {
+    let (req, ids) = encode_prompt(tokenizer.clone(), template, req, deadline).await?;
     let (id, mut rx) = engine.submit_stream(&Request {
         token_ids: &ids,
         max_tokens: req.max_tokens,
@@ -259,6 +328,9 @@ pub async fn start_generation(
     // Before committing SSE headers, observe the first worker callback so
     // prompt admission errors and prefill timeouts can set the HTTP status.
     let first = receive(&mut rx, deadline, &mut guard).await?;
+    let initial = match &first {
+        Event::Tokens(_, t) | Event::Done(t, _) => *t,
+    };
     let stream = async_stream::try_stream! {
         let mut event = first;
         let prefix = if req.call_id_prefix.is_empty() {
@@ -268,7 +340,7 @@ pub async fn start_generation(
         };
         let mut parser = ResponseParser::with_id_prefix(tokenizer.special.clone(), prefix);
         let mut decoder = tokenizer.stream_decoder();
-        let mut filter = StopFilter { stops: req.stop_strings, pending: String::new(), matched: false };
+        let mut filter = StopFilter { stops: req.stop_strings, pending: String::new(), matched: None };
         let mut calls = false;
         let (telemetry, finish_reason) = loop {
             let (deltas, telemetry, done) = match event {
@@ -285,23 +357,26 @@ pub async fn start_generation(
                 }
             };
             for delta in deltas {
+                if !matches!(delta,ParseDelta::Content(_)) && !filter.pending.is_empty() {
+                    yield GenerationEvent::Delta(ParseDelta::Content(std::mem::take(&mut filter.pending)));
+                }
                 let filtered = filter.push(delta);
-                if filter.matched {
+                if filter.matched.is_some() {
                     guard.cancel();
                 }
                 if let Some(delta) = filtered {
                     calls |= matches!(delta, ParseDelta::ToolCall(_));
                     yield GenerationEvent::Delta(delta);
                 }
-                if filter.matched { break; }
+                if filter.matched.is_some() { break; }
             }
-            if filter.matched {
+            if let Some(index) = filter.matched {
                 let telemetry = if done.is_some() {
                     telemetry
                 } else {
                     drain_cancelled(&mut rx, telemetry, deadline).await?
                 };
-                break (telemetry, FinishReason::Stop);
+                break (telemetry, FinishReason::StopSequence(index));
             }
             if let Some(reason) = done {
                 let finish_reason = match reason {
@@ -313,12 +388,12 @@ pub async fn start_generation(
             }
             event = receive(&mut rx, deadline, &mut guard).await?;
         };
-        if !filter.pending.is_empty() && !filter.matched {
+        if !filter.pending.is_empty() && filter.matched.is_none() {
             yield GenerationEvent::Delta(ParseDelta::Content(filter.pending));
         }
         yield GenerationEvent::Finished { finish_reason, telemetry };
     };
-    Ok((id, Box::pin(stream)))
+    Ok((id, initial, Box::pin(stream)))
 }
 
 pub async fn collect_generation(

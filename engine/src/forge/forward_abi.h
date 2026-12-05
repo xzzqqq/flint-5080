@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define FLINT_FORWARD_ABI_VERSION 9u
+#define FLINT_FORWARD_ABI_VERSION 10u
 
 typedef struct ForwardContext ForwardContext;
 
