@@ -856,9 +856,77 @@ void C2ConcurrencyTests(const std::filesystem::path& model_dir,
     Require(
         one_ok && two_ok && one.stop_reason == ENGINE_STOP_MAX_TOKENS &&
             two.stop_reason == (cap == 128 ? ENGINE_STOP_CONTEXT_LIMIT : ENGINE_STOP_MAX_TOKENS) &&
-            (Counter(e.get(), "c2_rounds") > 0) == (cap == 128),
+            (Counter(e.get(), "c2_rounds") > 0) == (cap == 128) &&
+            Counter(e.get(), "max_concurrent") == (cap == 128 ? 2u : 1u),
         "half-cap resume or tiny solo admission");
   }
+
+  cfg["max_context"] = 128;
+  cfg["use_speculative"] = !draft_dir.empty();
+  auto engine = Create(Encode(cfg));
+  auto e = engine.get();
+  auto long_prompt = code;
+  long_prompt.resize(64, 42);
+  // A long stop list makes each eligible lookahead observable via spec_async_fallbacks.
+  std::array<int32_t, 17> stops;
+  stops.fill(-1);
+  RequestParams active{.max_tokens = 48,
+                       .stop_token_ids = stops.data(),
+                       .n_stop_token_ids = stops.size(),
+                       .ignore_eos = 1};
+  RequestParams peer{.max_tokens = 4, .ignore_eos = 1};
+  auto ref_active = Run(e, math, active);
+  auto ref_peer = Run(e, long_prompt, peer);
+  Success(ref_active);
+  Success(ref_peer);
+  struct Deferred {
+    EngineHandle* e;
+    const std::vector<int32_t>& prompt;
+    RequestParams params;
+    Capture first, head, tail;
+    std::future<Result> drained = head.done.get_future();
+    uint64_t head_id{}, tail_id{};
+    bool drained_before_next_round{};
+    static void Callback(const EngineEvent* event, void* data) {
+      auto& c = *static_cast<Deferred*>(data);
+      if (event->kind == ENGINE_EVENT_TOKENS) {
+        if (c.first.result.batches.empty()) {
+          auto submit = [&](Capture& capture) {
+            return engine_submit(c.e, &c.params, c.prompt.data(), c.prompt.size(), nullptr, 0,
+                                 Capture::Callback, &capture);
+          };
+          c.head_id = submit(c.head);
+          c.tail_id = submit(c.tail);
+        } else if (c.first.result.batches.size() == 1) {
+          // Admission deferred the head between prefill and this first decode callback.
+          engine_cancel(c.e, c.head_id);
+        } else if (c.first.result.batches.size() == 2) {
+          c.drained_before_next_round = c.drained.wait_for(0ms) == std::future_status::ready;
+        }
+      }
+      Capture::Callback(event, &c.first);
+    }
+  } deferred{e, long_prompt, peer, {.engine = e}, {.engine = e}, {.engine = e}};
+  auto first = deferred.first.done.get_future(), tail = deferred.tail.done.get_future();
+  auto fallbacks = Counter(e, "spec_async_fallbacks");
+  Require(engine_submit(e, &active, math.data(), math.size(), nullptr, 0, Deferred::Callback,
+                        &deferred),
+          "deferred head test submission");
+  auto one = first.get();
+  if (deferred.head_id) deferred.drained.wait();
+  if (deferred.tail_id) tail.wait();
+  Require(deferred.head_id && deferred.tail_id, "deferred peer submission");
+  auto cancelled = deferred.drained.get(), two = tail.get();
+  Success(one);
+  Success(two);
+  Require(deferred.drained_before_next_round && cancelled.status == ENGINE_ERR_CANCELLED &&
+              cancelled.ids.empty(),
+          "cancelled deferred head survived until the next decode round");
+  Require(one.ids == ref_active.ids && two.ids == ref_peer.ids &&
+              two.ids.size() == peer.max_tokens && one.stop_reason == ENGINE_STOP_MAX_TOKENS &&
+              two.stop_reason == ENGINE_STOP_MAX_TOKENS && Counter(e, "c2_rounds") == 0 &&
+              (draft_dir.empty() || Counter(e, "spec_async_fallbacks") > fallbacks),
+          "deferred FIFO head suppressed solo decode or failed to resume on the full window");
 }
 
 void ModelTests(const std::filesystem::path& model_dir, const std::filesystem::path& draft_dir,

@@ -30,15 +30,22 @@ constexpr uint32_t kBlock = model::kDraftConfig.block_size;
 constexpr size_t kTap = 4 * model::kHiddenSize;
 constexpr size_t kVocab = model::kUnpaddedVocabSize;
 PrefixCache AllocatePrefixCache(RuntimeConfig& cfg, const ModelConfig& c, bool with_draft,
-                                uint32_t fixed_slots) {
+                                uint32_t& fixed_slots) {
   size_t free, total;
   CheckCuda(cudaMemGetInfo(&free, &total));
   size_t budget = free - std::min(free, cfg.vram_reserve_bytes);
   size_t fixed = ComputeKvArenaSizes(c, with_draft).Fixed();
   if (cfg.prefix_cache_slots > budget / fixed)
     throw std::invalid_argument("prefix_cache_slots exceed free VRAM budget");
-  auto capacity = KvStateArena::MaxFullSeqLenForBudget(c, budget - fixed * cfg.prefix_cache_slots,
-                                                       with_draft, cfg.full_kv_format, fixed_slots);
+  auto capacity_for = [&](uint32_t slots) {
+    return KvStateArena::MaxFullSeqLenForBudget(c, budget - fixed * cfg.prefix_cache_slots,
+                                                with_draft, cfg.full_kv_format, slots);
+  };
+  auto capacity = capacity_for(fixed_slots);
+  if (fixed_slots == 2 && !cfg.max_context && capacity < 2 * kNvfp4BlockTokens) {
+    fixed_slots = 1;
+    capacity = capacity_for(fixed_slots);
+  }
   if (!capacity || cfg.max_context > capacity)
     throw std::invalid_argument("max_context exceeds free KV VRAM budget");
   if (!cfg.max_context) cfg.max_context = capacity;
@@ -143,10 +150,10 @@ ModelExecutor::ModelExecutor(RuntimeConfig& cfg, cudaStream_t stream,
       scratch_(ScratchArena::Allocate(ScratchBudget(cfg, active_, c2_scratch_min_))),
       target_scratch_(scratch_.view()),
       draft_scratch_(active_ ? DFlash2Runner::ReserveScratch(target_scratch_) : ScratchArenaView{}),
-      io_(ScratchArena::Allocate(
-          rows_ * (model::kHiddenSize * sizeof(uint16_t) + 2 * sizeof(int32_t)) +
-          kVocab * sizeof(float) * (active_ ? kBlock : 1) * cfg.max_concurrent + 2048 +
-          (active_ ? rows_ * kTap * sizeof(uint16_t) : 0))),
+      io_(ScratchArena::Allocate(rows_ *
+                                     (model::kHiddenSize * sizeof(uint16_t) + 2 * sizeof(int32_t)) +
+                                 kVocab * sizeof(float) * (active_ ? kBlock : 1) * fixed_slots_ +
+                                 2048 + (active_ ? rows_ * kTap * sizeof(uint16_t) : 0))),
       cache_(AllocatePrefixCache(cfg, model_config(), active_, fixed_slots_)),
       host_ids_(AllocatePinned<int32_t>(2 * rows_)),
       host_logits_(AllocatePinned<float>(kVocab)),
@@ -160,7 +167,7 @@ ModelExecutor::ModelExecutor(RuntimeConfig& cfg, cudaStream_t stream,
   ScratchWorkspace ws(io_.view());
   ids_ = ws.Take<int32_t>(2 * rows_);
   hidden_ = ws.Take<uint16_t>(rows_ * model::kHiddenSize);
-  logits_ = ws.Take<float>(kVocab * (active_ ? kBlock : 1) * cfg.max_concurrent);
+  logits_ = ws.Take<float>(kVocab * (active_ ? kBlock : 1) * fixed_slots_);
   next_ = ws.Take<int32_t>(active_ ? kBlock : 1);
   runner_[0].emplace(weights_.view(), full_, target_scratch_, stream, cfg.match_batched_reductions);
   if (active_) {
@@ -377,7 +384,7 @@ void ModelExecutor::SpecRound(int s, ActiveSlot& state, uint32_t ceiling, bool p
   const uint32_t len = std::min(config_.spec_verify_len, ceiling - pos);
   auto can_chain = [&] {
     return ceiling - pos >= 2 * len && p.max_tokens - t.decode_tokens > len + 1 && !r.cancelled &&
-           !(config_.max_concurrent > 1 && has_waiting_request_.load(std::memory_order_relaxed));
+           !(half_cap_ && has_waiting_request_.load(std::memory_order_relaxed));
   };
   const ForwardSpecRoundSpec spec{
       .input = {anchor, int(pos), len, p.temperature, std::max(0.f, p.top_p), p.top_k, p.seed},

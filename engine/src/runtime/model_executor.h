@@ -66,6 +66,7 @@ class ModelExecutor {
   [[nodiscard]] const ModelConfig& model_config() const { return weights_.view().config; }
   bool speculative_active() const { return active_; }
   uint32_t half_cap() const { return half_cap_; }
+  uint32_t effective_max_concurrent() const { return half_cap_ ? 2u : 1u; }
   uint64_t c2_rounds() const { return c2_rounds_.load(std::memory_order_relaxed); }
   [[nodiscard]] PrefixCacheStats cache_stats() const { return cache_.stats(); }
   uint64_t spec_async_fallbacks() const {
@@ -103,7 +104,7 @@ class ModelExecutor {
   cudaStream_t stream_;
   WeightsArena weights_;
   const bool active_;
-  const uint32_t fixed_slots_;
+  uint32_t fixed_slots_;
   const size_t rows_, c2_scratch_min_;
   ScratchArena scratch_;
   ScratchArenaView target_scratch_, draft_scratch_;

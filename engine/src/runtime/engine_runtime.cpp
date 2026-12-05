@@ -29,6 +29,7 @@ struct EngineRuntime::Impl {
   RuntimeConfig config;
   cudaDeviceProp gpu{};
   Stream stream;
+  // Admission hint for the worker. Queue transitions and deferrals are serialized by mutex.
   std::atomic<bool> has_waiting_request_{false};
   std::optional<ModelExecutor> model;
   std::optional<ScratchArena> smoke;
@@ -54,6 +55,7 @@ void EngineRuntime::Impl::Finish(Request& r, int s, const ActiveSlot& slot) {
   {
     std::lock_guard lock(mutex);
     pending.erase(r.id);
+    has_waiting_request_.store(!queue.empty(), std::memory_order_relaxed);
     ++completed;
     total_prefill_chunks += r.prefill_chunks;
     total_prefill_tokens += r.telemetry.prefill_tokens;
@@ -87,10 +89,13 @@ bool EngineRuntime::Impl::Admit(Slots& slots) {
   auto& front = *queue.front();
   if (!idle && !front.cancelled && front.status == ENGINE_OK && front.params.max_tokens) {
     const auto& peer = slots[1 - s];
-    if (peer.phase == Phase::kEmpty || peer.paused_for_half_cap ||
+    if (peer.phase == Phase::kEmpty) return true;
+    if (peer.paused_for_half_cap ||
         uint64_t(peer.pos) + model::kDraftConfig.block_size + 1 > model->half_cap() ||
-        front.prompt.size() >= model->half_cap())
+        front.prompt.size() >= model->half_cap()) {
+      has_waiting_request_.store(false, std::memory_order_relaxed);
       return true;
+    }
   }
   slots[s].req = std::move(queue.front());
   queue.pop_front();
@@ -229,7 +234,7 @@ uint64_t EngineRuntime::Submit(const RequestParams* params, const int32_t* ids, 
     impl_->pending.erase(id);
     throw;
   }
-  impl_->has_waiting_request_.store(true, std::memory_order_relaxed);
+  if (impl_->queue.size() == 1) impl_->has_waiting_request_.store(true, std::memory_order_relaxed);
   impl_->submitted = id;
   impl_->ready.notify_one();
   return id;
@@ -239,6 +244,8 @@ void EngineRuntime::Cancel(uint64_t id) {
   if (!id || id > impl_->submitted) return;
   ++impl_->cancellations;
   if (auto it = impl_->pending.find(id); it != impl_->pending.end()) it->second->cancelled = true;
+  if (!impl_->queue.empty() && impl_->queue.front()->id == id)
+    impl_->has_waiting_request_.store(true, std::memory_order_relaxed);
 }
 std::string EngineRuntime::StatsJson() const {
   size_t free, total;
@@ -247,6 +254,8 @@ std::string EngineRuntime::StatsJson() const {
   auto& e = *impl_;
   std::lock_guard lock(e.mutex);
   const auto graphs = e.model ? e.model->graph_stats() : ForwardGraphStats{};
+  const auto max_concurrent =
+      e.model ? e.model->effective_max_concurrent() : e.config.max_concurrent;
   const char* full_kv_format = e.config.full_kv_format == FLINT_KV_NVFP4 ? "nvfp4" : "bf16";
   return Encode(Object{{"abi_version", FLINT_ENGINE_ABI_VERSION},
                        {"mode", e.model ? "model" : "smoke"},
@@ -257,7 +266,7 @@ std::string EngineRuntime::StatsJson() const {
                        {"vram_free_bytes", free},
                        {"vram_reserve_bytes", e.config.vram_reserve_bytes},
                        {"max_context", e.config.max_context},
-                       {"max_concurrent", e.config.max_concurrent},
+                       {"max_concurrent", max_concurrent},
                        {"c2_rounds", e.model ? e.model->c2_rounds() : 0},
                        {"host_cache_bytes", e.cache_stats.host_cache_bytes},
                        {"host_cache_used_bytes", e.cache_stats.host_cache_used_bytes},
