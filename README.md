@@ -13,7 +13,7 @@
 <p align="center">
   <strong>English</strong> · <a href="README_zh-CN.md">简体中文</a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="#benchmarks">Benchmarks</a> · <a href="#design-philosophy">Design Philosophy</a> · <a href="#under-the-hood">Under the Hood</a> · <a href="#quick-start">Quick Start</a> · <a href="#architecture">Architecture</a>
+  <a href="#design-philosophy">Design Philosophy</a> · <a href="#under-the-hood">Under the Hood</a> · <a href="#quick-start">Quick Start</a> · <a href="#architecture">Architecture</a>
 </p>
 
 <p align="center">
@@ -24,13 +24,18 @@
   </picture>
 </p>
 
----
+<p align="center">
+  <sub>48 real SWE-bench Verified sessions (<code>agent48</code>, 3.4K–77.9K ctx, client-side median, C1 greedy, <strong>0 GB</strong> RAM offload, <strong>266K</strong> max context) on one RTX 5080 16 GB — <strong>1.72×</strong> decode vs. Basalt, <strong>2.07×</strong> vs. Strata, <strong>4.72×</strong> vs. <code>llama.cpp</code>.</sub>
+</p>
 
-## Benchmarks
+<details>
+<summary><strong>Full benchmark tables, server telemetry &amp; numerical audit</strong></summary>
 
-Evaluated on 48 real **SWE-bench Verified** coding-agent sessions (`agent48`, 3.4K–77.9K context, 1.33M prompt tokens, C1 greedy) on a single **RTX 5080 16 GB** (`sm_120a`, 960 GB/s GDDR7).
+<br />
 
 ### Same-GPU Comparison (`agent48`, client-side per-case median)
+
+Single **RTX 5080 16 GB** (`sm_120a`, 960 GB/s GDDR7), 48 **SWE-bench Verified** coding-agent sessions (3.4K–77.9K context, 1.33M prompt tokens, C1 greedy).
 
 | Engine | Weights / KV / Spec | RAM Offload | Max Context | Prefill (tok/s) | Decode (tok/s) | Q4 Decode (38K–78K) | Wall Time |
 |---|---|---|---:|---:|---:|---:|---:|
@@ -46,10 +51,7 @@ Evaluated on 48 real **SWE-bench Verified** coding-agent sessions (`agent48`, 3.
 
 *\*Per-case medians give all 48 tasks equal weight regardless of completion length (pooled prefill / decode: Flint-5080 `9,726 / 461.8`, Basalt `8,851 / 294.9`, Strata `3,333 / 245.7`, `llama.cpp` `2,123 / 102.9`). Basalt keeps the 19.6 GB official NVFP4/MXFP8 experts by offloading 6.5 GiB (1,060 experts + embedding) to host RAM (96.8% GPU cache hit rate); the other engines run 100% in VRAM. All 48/48 Flint-5080 cases finish cleanly with `tool_calls`.*
 
-*Full archives: [protocol](docs/benchmark.md) · [external comparison](docs/findings/2026-12-05-external-agent48-comparison.md) · [decode residual opt](docs/findings/2026-12-05-kld-decode-residual-opt.md) · [prefill SOL round 2](docs/findings/2026-12-05-prefill-sol-round2.md) · [decode SOL](docs/findings/2026-12-04-track-a-decode-sol-optimization.md)*
-
-<details>
-<summary><strong>Server telemetry breakdown &amp; numerical audit</strong></summary>
+### Server Telemetry Breakdown
 
 | Workload | Context | Decode (tok/s) | ms/round | tok/round | Prefill (tok/s) |
 |---|---:|---:|---:|---:|---:|
@@ -60,9 +62,13 @@ Evaluated on 48 real **SWE-bench Verified** coding-agent sessions (`agent48`, 3.
 
 *Isolated Forge `T=2048` prefill reaches **12,027 tok/s** Nsight wall (`170.3 ms`) / **11,871 tok/s** paired (`172.5 ms`).*
 
+### Model Setup & Numerical Audit
+
 - **16 GB VRAM Residency**: `3.3 bpw` EXL3 target (`Maxrio/Inkling-2-Mini-exl3`, segmented MMA repack) + block-128 FP8 DFlash 2 drafter (`incoai/Inkling-2-Mini-DFlash2`) and shared unembed (`12.60 GB` / `11.74 GiB` total weights) + NVFP4 Full KV (`9 KiB/tok`) / BF16 SWA rings → **265,536 tokens** resident in 16 GB with the default 2,048-token prefill chunk ([VRAM budget](docs/model.md)).
 - **Numerical Fidelity**: `3.3 bpw` EXL3 sits at `0.0121` teacher-forced FP64 KL from the ~20 GB official checkpoint; block-128 FP8 drafter/unembed adds `5.1e-5` agent KL; wide `T > 32` prefill adds `0.00145` agent continuation KL (`99.82%` top-1 agreement) while `T <= 32` decode and short prefill remain bit-exact.
 - **Scope**: Linux, single RTX 5080 (`sm_120a`), low concurrency (C1 first, C2 when feasible), text-only.
+
+*Full archives: [protocol](docs/benchmark.md) · [external comparison](docs/findings/2026-12-05-external-agent48-comparison.md) · [decode residual opt](docs/findings/2026-12-05-kld-decode-residual-opt.md) · [prefill SOL round 2](docs/findings/2026-12-05-prefill-sol-round2.md) · [decode SOL](docs/findings/2026-12-04-track-a-decode-sol-optimization.md)*
 
 </details>
 

@@ -13,7 +13,7 @@
 <p align="center">
   <a href="README.md">English</a> · <strong>简体中文</strong>
   &nbsp;&nbsp;|&nbsp;&nbsp;
-  <a href="#基准测试">基准测试</a> · <a href="#设计哲学">设计哲学</a> · <a href="#核心技术实现">核心技术</a> · <a href="#快速开始">快速开始</a> · <a href="#架构与文档">架构与文档</a>
+  <a href="#设计哲学">设计哲学</a> · <a href="#核心技术实现">核心技术</a> · <a href="#快速开始">快速开始</a> · <a href="#架构与文档">架构与文档</a>
 </p>
 
 <p align="center">
@@ -24,13 +24,18 @@
   </picture>
 </p>
 
----
+<p align="center">
+  <sub>单张 RTX 5080 16 GB · 48 例真实 SWE-bench Verified 会话（<code>agent48</code>，3.4K–77.9K 上下文，客户端单任务中位数，C1 贪心，<strong>0 GB</strong> 内存卸载，<strong>266K</strong> 最大上下文）—— Decode 较 Basalt 快 <strong>1.72×</strong>、较 Strata 快 <strong>2.07×</strong>、较 <code>llama.cpp</code> 快 <strong>4.72×</strong>。</sub>
+</p>
 
-## 基准测试
+<details>
+<summary><strong>完整基准测试对比表、服务端遥测与数值精度审计</strong></summary>
 
-基于 48 例真实 **SWE-bench Verified** 编程 Agent 会话（`agent48`，3.4K–77.9K 上下文，共 133 万 prompt tokens，C1 贪心解码），运行在单张 **RTX 5080 16 GB**（`sm_120a`，960 GB/s GDDR7）。
+<br />
 
 ### 同卡横向对比（`agent48`，客户端单任务中位数）
+
+单张 **RTX 5080 16 GB**（`sm_120a`，960 GB/s GDDR7），48 例真实 **SWE-bench Verified** 编程 Agent 会话（3.4K–77.9K 上下文，共 133 万 prompt tokens，C1 贪心解码）。
 
 | 引擎 | 权重 / KV / 投机解码 | 内存卸载 | 最大上下文 | Prefill (tok/s) | Decode (tok/s) | Q4 长上下文 Decode (38K–78K) | 总耗时 |
 |---|---|---|---:|---:|---:|---:|---:|
@@ -46,10 +51,7 @@
 
 *\*单任务中位数对全部 48 例等权统计，不受个别超长输出轨迹偏移影响（全量汇总 Prefill / Decode：Flint-5080 `9,726 / 461.8`，Basalt `8,851 / 294.9`，Strata `3,333 / 245.7`，`llama.cpp` `2,123 / 102.9`）。Basalt 通过将 6.5 GiB（1,060 个专家与 embedding）卸载到主机内存来保留 19.6 GB 官方 NVFP4/MXFP8 专家权重（GPU 缓存命中率 96.8%）；其余引擎均 100% 驻留显存。Flint-5080 全部 48/48 例均以 `tool_calls` 正常结束。*
 
-*完整档案：[评测协议](docs/benchmark.md) · [外部引擎同卡对比](docs/findings/2026-12-05-external-agent48-comparison.md) · [Decode 残差优化](docs/findings/2026-12-05-kld-decode-residual-opt.md) · [Prefill SOL 第二轮](docs/findings/2026-12-05-prefill-sol-round2.md) · [Decode SOL 优化](docs/findings/2026-12-04-track-a-decode-sol-optimization.md)*
-
-<details>
-<summary><strong>服务端遥测细分数据与数值精度审计</strong></summary>
+### 服务端遥测细分数据
 
 | 负载 | 上下文长度 | Decode (tok/s) | ms/round | tok/round | Prefill (tok/s) |
 |---|---:|---:|---:|---:|---:|
@@ -60,9 +62,13 @@
 
 *独立 Forge `T=2048` Prefill 吞吐达 **12,027 tok/s**（Nsight 实测 `170.3 ms`）/ **11,871 tok/s**（配对 `172.5 ms`）。*
 
+### 模型配置与数值精度审计
+
 - **16 GB 全显存驻留**：`3.3 bpw` EXL3 主模型（`Maxrio/Inkling-2-Mini-exl3`，分段 MMA 重排）+ block-128 FP8 量化 DFlash 2 草稿模型（`incoai/Inkling-2-Mini-DFlash2`）与共享 unembed（总权重 `12.60 GB` / `11.74 GiB`）+ NVFP4 Full KV（`9 KiB/tok`）/ BF16 SWA 环形缓冲——默认 2,048 prefill chunk 下纯显存容纳 **265,536 tokens**（[显存预算](docs/model.md)）。
 - **数值精度审计**：`3.3 bpw` EXL3 相对约 20 GB 官方权重的 FP64 teacher-forced KL 为 `0.0121`；block-128 FP8 草稿与 unembed 仅引入 `5.1e-5` agent KL；宽块 `T > 32` Prefill 引入 `0.00145` 续写 KL（`99.82%` top-1 一致），同时 `T <= 32` 解码与短 Prefill 保持逐 bit 精确。
 - **适用范围**：Linux、单张 RTX 5080（`sm_120a`）、低并发（C1 优先，可行时支持 C2）、纯文本推理。
+
+*完整档案：[评测协议](docs/benchmark.md) · [外部引擎同卡对比](docs/findings/2026-12-05-external-agent48-comparison.md) · [Decode 残差优化](docs/findings/2026-12-05-kld-decode-residual-opt.md) · [Prefill SOL 第二轮](docs/findings/2026-12-05-prefill-sol-round2.md) · [Decode SOL 优化](docs/findings/2026-12-04-track-a-decode-sol-optimization.md)*
 
 </details>
 
