@@ -243,9 +243,9 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
   };
   auto residual_ws = ws;
   auto* residual_scratch =
-      fast ? residual_ws.Take<char>(flint_block_residual_scratch_bytes(t)) : nullptr;
+      fast && t == 1 ? residual_ws.Take<char>(flint_block_residual_scratch_bytes(t)) : nullptr;
   auto* message_scratch =
-      fast && t <= 16 ? residual_ws.Take<char>(flint_block_residual_scratch_bytes(t)) : nullptr;
+      fast && t == 1 ? residual_ws.Take<char>(flint_block_residual_scratch_bytes(t)) : nullptr;
   auto aggregate = [&](const uint16_t* blocks, int nb, const void* x, FlintType type,
                        const float* query, int q, float* dst, float* inv = nullptr,
                        uint16_t* output = nullptr, std::array<const void*, 3> norms = {},
@@ -288,7 +288,7 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
     std::array<const void*, 3> norms{nq == 1 ? l.attn_norm : l.q_input_norm, l.k_input_norm,
                                      l.v_input_norm};
     const bool fused_norm = fast && !visit.has_messages && visit.physical_layer;
-    const bool overlap = message_scratch && visit.has_messages && visit.physical_layer;
+    const bool overlap = fast && t <= 16 && visit.has_messages && visit.physical_layer;
     DualStream::Branch branch(overlap ? &dual : nullptr, stream);
     if (visit.physical_layer)
       aggregate(

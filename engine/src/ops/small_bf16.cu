@@ -196,10 +196,10 @@ __global__ void WrDuSinkSplit(AttnRelSinkParams p, float* rel, float* sink) {
 }
 
 __global__ void MsgGateUpMix(MessageGateFusedParams p, const float* parts, float* tmp) {
-  __shared__ __align__(16) B z[16][Rank];
+  __shared__ __align__(16) B z[16][Rank + 8];
   constexpr int warps = GateTile / 8;
   __shared__ Panel weights[warps];
-  __shared__ float projection[2][16][GateTile];
+  __shared__ float projection[2][16][GateTile + 4];
   int g = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32, tokens = p.tokens;
   const auto& gate = p.gates[g];
   if (tokens == 8) {
@@ -212,7 +212,8 @@ __global__ void MsgGateUpMix(MessageGateFusedParams p, const float* parts, float
         sum.x += val.x;
         sum.y += val.y;
       }
-      reinterpret_cast<__nv_bfloat162*>(z)[i] = __floats2bfloat162_rn(sum.x, sum.y);
+      reinterpret_cast<__nv_bfloat162*>(z[i / (Rank / 2)])[i % (Rank / 2)] =
+          __floats2bfloat162_rn(sum.x, sum.y);
     }
   } else
     for (int i = threadIdx.x; i < tokens * Rank; i += blockDim.x) {
