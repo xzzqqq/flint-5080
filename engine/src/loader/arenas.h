@@ -57,14 +57,21 @@ class KvStateArena : public detail::DeviceArena<KvStateArenaView> {
  public:
   static KvStateArena Allocate(const ModelConfig& config, uint32_t max_full_seq_len,
                                bool with_draft = false,
-                               FlintKvFormat full_kv_format = FLINT_KV_BF16);
+                               FlintKvFormat full_kv_format = FLINT_KV_BF16,
+                               uint32_t num_fixed_slots = 1);
   static uint32_t MaxFullSeqLenForBudget(const ModelConfig& config, size_t budget_bytes,
                                          bool with_draft = false,
-                                         FlintKvFormat full_kv_format = FLINT_KV_BF16);
+                                         FlintKvFormat full_kv_format = FLINT_KV_BF16,
+                                         uint32_t num_fixed_slots = 1);
+  [[nodiscard]] KvStateArenaView slot_view(uint32_t fixed_slot, uint32_t token_offset,
+                                           uint32_t capacity) const;
+  uint32_t num_fixed_slots() const { return num_fixed_slots_; }
   void Reset(cudaStream_t stream = nullptr);
 
  private:
   KvStateArena() = default;
+  uint32_t num_fixed_slots_ = 0;
+  size_t fixed_bytes_ = 0;
 };
 
 class ScratchArena : public detail::DeviceArena<ScratchArenaView> {

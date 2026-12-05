@@ -123,6 +123,8 @@ typedef struct KvStateArenaView {
   uint8_t full_kv_format;
   uint32_t draft_swa_window;
   void* draft_swa_kv;
+  uint32_t full_kv_token_offset; /* 64-token aligned offset in shared Full KV planes. */
+  uint32_t full_kv_visit_stride; /* Full arena capacity in tokens, or zero for max_full_seq_len. */
 } KvStateArenaView;
 
 typedef struct ScratchArenaView {

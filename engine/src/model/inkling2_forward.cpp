@@ -636,7 +636,7 @@ ForwardRunResult InklingRunner::RunVerify(ForwardRunSpec s, const ForwardOptions
     throw;
   }
 }
-void InklingRunner::BeginExternalVerify(uint32_t pos, uint32_t len) {
+void InklingRunner::PrepareInGraphVerify(uint32_t pos, uint32_t len) {
   auto& c = *impl_;
   if (!c.backup || c.verify_len || !len || len > 8 || pos > c.kv.max_full_seq_len ||
       len > c.kv.max_full_seq_len - pos)
@@ -644,7 +644,10 @@ void InklingRunner::BeginExternalVerify(uint32_t pos, uint32_t len) {
   ++c.forward_generation;
   c.graph_committed.reset();
   c.verify_pos = pos;
-  c.verify_len = len;
+}
+void InklingRunner::BeginExternalVerify(uint32_t pos, uint32_t len) {
+  PrepareInGraphVerify(pos, len);
+  impl_->verify_len = len;
 }
 void InklingRunner::CancelExternalVerify() { impl_->verify_len = 0; }
 void InklingRunner::EnqueueVerifyBody(ForwardRunSpec s, const ForwardOptions& o,
@@ -686,6 +689,22 @@ void InklingRunner::MarkInGraphCommitted(uint32_t pos, uint32_t len, uint32_t co
   if (!len || len != c.verify_len || pos != c.verify_pos || committed > len)
     throw std::logic_error("invalid device commit");
   c.graph_committed = committed;
+}
+bool InklingRunner::RollbackInGraphVerify(uint32_t pos, uint32_t len, uint32_t committed,
+                                          uint32_t graph_committed) {
+  auto& c = *impl_;
+  if (!c.backup || c.verify_len || !len || len > 8 || pos > c.kv.max_full_seq_len ||
+      len > c.kv.max_full_seq_len - pos || committed > graph_committed || graph_committed > len)
+    throw std::invalid_argument("invalid in-graph verify rollback");
+  if (committed == graph_committed) return false;
+  CheckCuda(flint_swa_kv_restore_range(c.kv.swa_kv, c.backup, pos, len, committed, graph_committed,
+                                       c.stream));
+  CheckCuda(flint_sconv_commit_trace(c.kv_trace, c.kv.kv_conv_state, 2 * model::kNumLogicalVisits,
+                                     model::kKvDim, len, committed, c.stream));
+  CheckCuda(flint_sconv_commit_trace(c.sub_trace, c.kv.sublayer_conv_state,
+                                     2 * model::kNumLogicalVisits, model::kHiddenSize, len,
+                                     committed, c.stream));
+  return true;
 }
 bool InklingRunner::CommitVerify(uint32_t pos, uint32_t len, uint32_t accepted) {
   auto& c = *impl_;

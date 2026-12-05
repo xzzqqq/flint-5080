@@ -319,8 +319,7 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
                                                            FLINT_ATTENTION_PARTIAL);
   std::optional<DualStream::Branch> cache_branch;
   if (full && cache.full_kv_format == FLINT_KV_NVFP4) {
-    auto [ck, cv, sk, sv, cap] =
-        VisitFullKvNvfp4(cache.full_kv, cache.max_full_seq_len, b.visit.kv_slot_idx);
+    auto [ck, cv, sk, sv, cap] = VisitFullKvNvfp4(cache, b.visit.kv_slot_idx);
     CheckCuda(flint_kv_cache_write_nvfp4(
         {k, v, ck, cv, sk, sv, t, b.position, cap, b.d_pos, chunk_offset}, s));
     Nvfp4AttentionParams params{

@@ -11,6 +11,8 @@ struct RuntimeConfig {
   size_t scratch_bytes = 450ull << 20, vram_reserve_bytes = 512ull << 20;
   FlintKvFormat full_kv_format = FLINT_KV_NVFP4;
   uint32_t prefix_cache_slots = 0;
+  size_t host_cache_bytes = 0;
+  uint32_t host_cache_min_tokens = 512, max_concurrent = 1;
   uint32_t spec_verify_len = 8;
   bool use_cuda_graph = true;
   bool use_speculative = true;
@@ -42,6 +44,13 @@ struct RuntimeConfig {
     read("scratch_bytes", c.scratch_bytes);
     read("vram_reserve_bytes", c.vram_reserve_bytes);
     read("prefix_cache_slots", c.prefix_cache_slots);
+    read("host_cache_bytes", c.host_cache_bytes);
+    read("host_cache_min_tokens", c.host_cache_min_tokens);
+    read("max_concurrent", c.max_concurrent);
+    if (c.host_cache_bytes && !c.host_cache_min_tokens)
+      throw std::invalid_argument("host_cache_min_tokens must be positive with a host cache");
+    if (c.max_concurrent < 1 || c.max_concurrent > 2)
+      throw std::invalid_argument("max_concurrent must be in [1, 2]");
     read("spec_verify_len", c.spec_verify_len);
     read("use_cuda_graph", c.use_cuda_graph);
     read("use_speculative", c.use_speculative);

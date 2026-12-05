@@ -353,29 +353,37 @@ WeightsArena WeightsArena::Load(const std::filesystem::path& dir, cudaStream_t s
 }
 
 uint32_t KvStateArena::MaxFullSeqLenForBudget(const ModelConfig& c, size_t budget, bool with_draft,
-                                              FlintKvFormat full_kv_format) {
+                                              FlintKvFormat full_kv_format,
+                                              uint32_t num_fixed_slots) {
+  if (num_fixed_slots != 1 && num_fixed_slots != 2)
+    throw std::invalid_argument("invalid fixed slot count");
   auto l = ComputeKvArenaSizes(c, with_draft, full_kv_format);
-  if (budget < l.Fixed()) return 0;
-  size_t available = budget - l.Fixed();
+  if (budget < num_fixed_slots * l.Fixed()) return 0;
+  size_t available = budget - num_fixed_slots * l.Fixed();
   uint32_t tokens = std::min<size_t>(UINT32_MAX, available / l.per_token);
   // The unpadded byte rate gives an upper bound. Only the last few rows can overlap padding.
   while (l.FullBytes(tokens) > available) --tokens;
   return tokens;
 }
 KvStateArena KvStateArena::Allocate(const ModelConfig& c, uint32_t tokens, bool with_draft,
-                                    FlintKvFormat full_kv_format) {
+                                    FlintKvFormat full_kv_format, uint32_t num_fixed_slots) {
+  if (num_fixed_slots != 1 && num_fixed_slots != 2)
+    throw std::invalid_argument("invalid fixed slot count");
   if (!tokens) throw std::invalid_argument("empty full KV context");
   auto l = ComputeKvArenaSizes(c, with_draft, full_kv_format);
   KvStateArena result;
   auto& v = result.view_;
   v.full_kv_format = full_kv_format;
   size_t full_bytes = l.FullBytes(tokens);
-  v.arena_bytes = l.Fixed() + full_bytes;
+  result.num_fixed_slots_ = num_fixed_slots;
+  result.fixed_bytes_ = l.Fixed();
+  v.arena_bytes = num_fixed_slots * l.Fixed() + full_bytes;
   result.allocation_ = AllocateDeviceBuffer(v.arena_bytes);
   auto* base = static_cast<std::byte*>(result.allocation_.get());
   v.arena_base = v.swa_kv = base;
-  v.full_kv = base + l.swa;
-  auto* conv = base + l.swa + full_bytes;
+  // Preserve the original single-slot layout used by forge snapshots.
+  v.full_kv = base + (num_fixed_slots == 1 ? l.swa : num_fixed_slots * l.Fixed());
+  auto* conv = base + l.swa + (num_fixed_slots == 1 ? full_bytes : 0);
   v.kv_conv_state = reinterpret_cast<float*>(conv);
   v.sublayer_conv_state = reinterpret_cast<float*>(conv + l.kv_conv);
   if (with_draft) {
@@ -393,6 +401,22 @@ KvStateArena KvStateArena::Allocate(const ModelConfig& c, uint32_t tokens, bool 
   v.head_dim = c.head_dim;
   v.conv_state_len = c.sconv_kernel_size - 1;
   return result;
+}
+KvStateArenaView KvStateArena::slot_view(uint32_t fixed_slot, uint32_t token_offset,
+                                         uint32_t capacity) const {
+  if (!view_.arena_base || fixed_slot >= num_fixed_slots_ || token_offset % kNvfp4BlockTokens ||
+      token_offset > view_.max_full_seq_len || capacity > view_.max_full_seq_len - token_offset)
+    throw std::out_of_range("invalid KV slot window");
+  auto kv = view_;
+  size_t offset = fixed_slot * fixed_bytes_;
+  kv.swa_kv = static_cast<std::byte*>(kv.swa_kv) + offset;
+  kv.kv_conv_state += offset / sizeof(float);
+  kv.sublayer_conv_state += offset / sizeof(float);
+  if (kv.draft_swa_kv) kv.draft_swa_kv = static_cast<std::byte*>(kv.draft_swa_kv) + offset;
+  kv.full_kv_token_offset = token_offset;
+  kv.full_kv_visit_stride = view_.max_full_seq_len;
+  kv.max_full_seq_len = capacity;
+  return kv;
 }
 void KvStateArena::Reset(cudaStream_t stream) {
   CheckCuda(cudaMemsetAsync(view_.arena_base, 0, view_.arena_bytes, stream), "reset KV state");

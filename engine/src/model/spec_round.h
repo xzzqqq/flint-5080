@@ -5,23 +5,56 @@
 
 namespace flint {
 class SpeculativeRunner {
+  struct Impl;
+
  public:
   SpeculativeRunner(const ModelWeightsView&, const KvStateArenaView&,
                     ScratchArenaView draft_scratch, InklingRunner&);
   ~SpeculativeRunner();
   DFlash2Runner& draft();
   ForwardSpecRoundResult Run(const ForwardSpecRoundSpec&, const ForwardOptions&);
-  // At most two launches outstanding. Wait in launch order. A skipped lookahead preserves
-  // the preceding round's backup and trace for host truncation.
-  bool BeginAsync(const ForwardSpecRoundSpec&, const ForwardOptions&, const SpecStopConfig&,
-                  int slot);
-  void ChainAsync(int slot);
-  SpecVerifyOutput WaitAsync(int slot);
-  void DrainAsync();
+  void CommitSync(uint32_t pos, uint32_t len, uint32_t committed, const void* taps);
+
+  struct AsyncRound {
+    SpecVerifyOutput output;
+    uint32_t pos{}, len{};
+    bool lookahead_launched{};
+  };
+
+  // Holds exclusive use of the runner and its rollback traces, including after the final wait.
+  class AsyncSession {
+   public:
+    AsyncSession() = default;
+    ~AsyncSession();
+    AsyncSession(AsyncSession&& other) noexcept;
+    AsyncSession& operator=(AsyncSession&& other) noexcept;
+    AsyncSession(const AsyncSession&) = delete;
+    AsyncSession& operator=(const AsyncSession&) = delete;
+
+    [[nodiscard]] bool active() const { return runner_ != nullptr; }
+    [[nodiscard]] AsyncRound Step(bool chain_next);
+    void ExpectLookaheadSkipped();
+    void RollbackShortened(uint32_t pos, uint32_t len, uint32_t committed,
+                           uint32_t graph_committed);
+    void DrainLookahead();
+
+   private:
+    friend class SpeculativeRunner;
+    enum class AsyncState { kIdle, kOneInFlight, kTwoInFlight };
+    AsyncSession(Impl& runner, uint32_t pos, uint32_t len);
+    void Release() noexcept;
+    SpecVerifyOutput WaitOldest();
+
+    Impl* runner_{};
+    AsyncState state_ = AsyncState::kIdle;
+    int oldest_{};
+    uint32_t pos_{}, len_{}, last_committed_{};
+  };
+  [[nodiscard]] AsyncSession StartAsync(const ForwardSpecRoundSpec&, const ForwardOptions&,
+                                        const SpecStopConfig&);
   [[nodiscard]] ForwardGraphStats graph_stats() const;
 
  private:
-  struct Impl;
   std::unique_ptr<Impl> impl_;
 };
 

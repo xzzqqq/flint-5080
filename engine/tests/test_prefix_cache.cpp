@@ -1,6 +1,9 @@
+#include <array>
 #include <iostream>
 #include <numeric>
+#include <random>
 
+#include "ops/kv_pack_ops.h"
 #include "runtime/prefix_cache.h"
 
 namespace {
@@ -152,14 +155,288 @@ void Eviction() {
               c.Match(tokens.first(3)).use_cached_logits,
           "evict least recently used");
 }
+constexpr auto kConfig = model::MakeDefaultInklingConfig();
+static_assert(HostKvBlockBytes(FLINT_KV_BF16) == 8388608);
+static_assert(HostKvBlockBytes(FLINT_KV_NVFP4) == 2359296);
+
+void HostPolicy() {
+  auto fixed = ComputeKvArenaSizes(kConfig).Fixed();
+  PrefixCache c(1, 1, {6 * fixed, 256, 2});
+  Tokens path(300);
+  std::iota(path.begin(), path.end(), 0);
+  auto prefix = std::span(path).first(256);
+  std::array logits{1.f};
+  Require(!c.ShouldSaveHost(255) && c.ShouldSaveHost(256), "host threshold");
+  c.SaveHost(prefix, {}, 0, logits, nullptr);
+  c.AppendLive(prefix);
+  Require(c.Match(path).host_entry < 0, "live wins host tie");
+  c.DiscardLive();
+  int a = c.Match(path).host_entry;
+  Require(a >= 0 && !c.Match(path).restore_full_kv, "cancel preserves resident checkpoint");
+  c.Save(prefix, {}, logits, nullptr);
+  Require(c.Match(path).restore_slot >= 0 && c.Match(path, 1).host_entry == a, "slot-local L1");
+  c.SaveHost(path, {}, 0, {}, nullptr);
+  Require(c.Match(path, 1).matched_tokens == 256, "exact without host logits falls back");
+  auto extended = path;
+  extended.push_back(300);
+  int b = c.Match(extended).host_entry;
+  Require(b >= 0 && b != a && c.HostEntryLogits(b).empty(), "longest host checkpoint");
+  auto diverged = path;
+  diverged.back()++;
+  Require(c.Match(diverged, 1).pin_pos == 299, "adaptive pin from host");
+  c.SpillBeforeKvWrite(0, 0, {}, {}, nullptr);
+  c.OnKvWrite(0);
+  Require(c.stats().host_spills == 2 && c.stats().host_blocks_used == 2, "shared prefix block");
+  c.RestoreHost(a, {}, 1, true, {}, nullptr);
+  Require(c.Match(prefix, 1).host_exact_logits && !c.Match(prefix, 1).restore_full_kv &&
+              c.HostEntryLogits(a)[0] == 1.f,
+          "restored exact host logits");
+  c.RestoreHost(a, {}, 1, false, {}, nullptr);
+  c.SaveHost(diverged, {}, 0, {}, nullptr);  // Evict b, which references a's block.
+  Require(c.stats().host_blocks_used == 1 && c.Match(extended).matched_tokens == 256 &&
+              c.stats().host_used_fixed_slots == 2,
+          "fixed LRU releases private tail");
+  c.InvalidateSlot(1);
+  Require(c.Match(prefix, 1).restore_full_kv && c.stats().host_saved_tokens == 512 &&
+              c.stats().host_full_restores == 1 && c.stats().host_fixed_only_restores == 1,
+          "slot invalidation");
+  c.InvalidateAll();
+  Require(!c.stats().host_cache_used_bytes && !c.stats().host_blocks_used &&
+              !c.stats().host_used_fixed_slots,
+          "host refcount cleanup");
+}
+
+void HostSlotTiesAndChainedHashes() {
+  PrefixCache cache(0, 1, {6 * ComputeKvArenaSizes(kConfig).Fixed(), 1, 2});
+  Tokens tokens(512, 7);
+  std::array logits{1.f};
+  cache.SaveHost(tokens, {}, 0, logits, nullptr);
+  cache.SaveHost(tokens, {}, 1, logits, nullptr);
+  auto a = cache.Match(tokens), b = cache.Match(tokens, 1);
+  Require(a.host_entry != b.host_entry && !a.restore_full_kv && !b.restore_full_kv,
+          "prefer an intact copy in the matching window");
+  cache.SpillBeforeKvWrite(0, 0, {}, {}, nullptr);
+  cache.SpillBeforeKvWrite(1, 0, {}, {}, nullptr);
+  Require(cache.stats().host_blocks_used == 2, "identical checkpoints share all host blocks");
+  tokens[0]++;
+  cache.SaveHost(tokens, {}, 0, logits, nullptr);
+  cache.SpillBeforeKvWrite(0, 0, {}, {}, nullptr);
+  Require(cache.stats().host_blocks_used == 4, "equal suffix depends on earlier prefix tokens");
+}
+
+void BlockPressure() {
+  auto fixed = ComputeKvArenaSizes(kConfig).Fixed();
+  PrefixCache c(0, 1, {6 * fixed, 1, 2});
+  size_t capacity = c.stats().host_blocks_total;
+  Tokens path(capacity * kHostKvBlockTokens, 1);
+  auto shorter = std::span(path).first(path.size() - 1);
+  std::array logits{0.f};
+  c.SaveHost(shorter, {}, 0, logits, nullptr);
+  c.SaveHost(path, {}, 0, logits, nullptr);
+  c.SpillBeforeKvWrite(0, 0, {}, {}, nullptr);
+  Require(c.stats().host_used_fixed_slots == 1 && c.stats().host_blocks_used == capacity &&
+              c.Match(path).host_exact_logits && !c.Match(shorter).matched_tokens,
+          "MRU spill priority");
+  Tokens other{2};
+  c.SaveHost(other, {}, 1, logits, nullptr);
+  c.SpillBeforeKvWrite(1, 0, {}, {}, nullptr);
+  Require(c.stats().host_blocks_used == 1 && !c.Match(path).matched_tokens &&
+              c.Match(other).restore_full_kv,
+          "block-pool LRU evicts older checkpoint");
+  path.push_back(1);
+  c.SaveHost(path, {}, 0, logits, nullptr);
+  c.SpillBeforeKvWrite(0, 0, {}, {}, nullptr);
+  Require(!c.Match(path).matched_tokens && c.stats().host_blocks_used == 1, "oversized entry");
+  PrefixCache small(0, 1, {fixed, 1, 2});
+  small.SaveHost(other, {}, 0, logits, nullptr);
+  Require(small.Match(other).host_exact_logits && !small.Match(other, 1).matched_tokens,
+          "fixed-only pool");
+  small.SpillBeforeKvWrite(0, 0, {}, {}, nullptr);
+  Cold(small.Match(other));
+}
+
+// Enumerate logical rows independently of the CUDA tile indexing. Keep the
+// full backing allocation in the comparison to catch writes outside a window.
+void BlockRoundTrip(FlintKvFormat fmt) {
+  constexpr unsigned capacity = 323, offset = 64, length = 259;
+  const bool packed = fmt == FLINT_KV_NVFP4;
+  const unsigned stride = packed ? 384 : capacity;
+  auto full_bytes = ComputeKvArenaSizes(kConfig, false, fmt).FullBytes(capacity);
+  auto block_bytes = HostKvBlockBytes(fmt);
+  std::vector<uint8_t> input(full_bytes), expected_full(full_bytes, 0xcc),
+      expected_packed(2 * block_bytes), readback(2 * block_bytes);
+  std::mt19937 rng(17);
+  for (auto& byte : input) byte = static_cast<uint8_t>(rng());
+  size_t plane = 0;
+  for (unsigned v = 0; v < model::kNumFullVisits; ++v) {
+    size_t packed_plane = v * block_bytes / model::kNumFullVisits;
+    for (unsigned p = 0; p < (packed ? 4u : 2u); ++p) {
+      unsigned row = packed ? (p < 2 ? 64 : 8) : 256;
+      auto index = [&](unsigned t, unsigned h) -> size_t {
+        return packed ? ((t / 64 * 8 + h) * 64 + t % 64) * row : (t * 8 + h) * row;
+      };
+      for (unsigned t = 0; t < length; ++t) {
+        for (unsigned h = 0; h < 8; ++h) {
+          size_t src = plane + index(offset + t, h);
+          size_t dst = (t / 256) * block_bytes + packed_plane + index(t % 256, h);
+          std::copy_n(input.begin() + src, row, expected_packed.begin() + dst);
+          std::copy_n(input.begin() + src, row, expected_full.begin() + src);
+        }
+      }
+      plane += stride * 8 * row;
+      packed_plane += 256 * 8 * row;
+    }
+  }
+  auto full = AllocateDeviceBuffer(full_bytes);
+  auto staging = AllocateDeviceBuffer(readback.size());
+  KvStateArenaView kv{.max_full_seq_len = length,
+                      .full_kv = full.get(),
+                      .full_kv_format = uint8_t(fmt),
+                      .full_kv_token_offset = offset,
+                      .full_kv_visit_stride = capacity};
+  CheckCuda(cudaMemcpy(full.get(), input.data(), input.size(), cudaMemcpyHostToDevice));
+  CheckCuda(cudaMemset(staging.get(), 0xee, readback.size()));
+  CheckCuda(flint_kv_pack_full_blocks(&kv, 0, 2, staging.get(), nullptr));
+  CheckCuda(cudaMemcpy(readback.data(), staging.get(), readback.size(), cudaMemcpyDeviceToHost));
+  Require(readback == expected_packed, "packed visit and tail layout");
+  CheckCuda(cudaMemset(full.get(), 0xcc, full_bytes));
+  CheckCuda(flint_kv_unpack_full_blocks(&kv, 0, 2, staging.get(), nullptr));
+  CheckCuda(cudaMemcpy(input.data(), full.get(), input.size(), cudaMemcpyDeviceToHost));
+  Require(input == expected_full, "unpack changed padding or adjacent window");
+}
+
+void HostTransfers(FlintKvFormat fmt) {
+  constexpr uint32_t capacity = 640;
+  const auto sizes = ComputeKvArenaSizes(kConfig, false, fmt);
+  auto arena = KvStateArena::Allocate(kConfig, capacity, false, fmt, 2);
+  auto src = arena.slot_view(0, 0, 319);
+  auto dst = arena.slot_view(1, 320, 320);
+  Require(arena.num_fixed_slots() == 2 && src.full_kv == dst.full_kv &&
+              static_cast<std::byte*>(dst.swa_kv) - static_cast<std::byte*>(src.swa_kv) ==
+                  ptrdiff_t(sizes.Fixed()) &&
+              dst.full_kv_visit_stride == capacity && dst.full_kv_token_offset == 320 &&
+              KvStateArena::MaxFullSeqLenForBudget(kConfig, arena.view().arena_bytes, false, fmt,
+                                                   2) == capacity,
+          "two-slot arena layout and budget");
+  for (auto args :
+       {std::array{2u, 0u, 1u}, std::array{0u, 1u, 1u}, std::array{1u, 64u, UINT32_MAX}}) {
+    try {
+      (void)arena.slot_view(args[0], args[1], args[2]);
+    } catch (const std::out_of_range&) {
+      continue;
+    }
+    throw std::runtime_error("invalid slot window accepted");
+  }
+  const auto block = HostKvBlockBytes(fmt);
+  auto scratch = ScratchArena::Allocate(block);
+  PrefixCache cache(0, kConfig, capacity, false, fmt, {sizes.Fixed() + 2 * block, 1, 2});
+  Tokens prefix(259, 1), prompt(260, 1);
+  CheckCuda(cudaMemset(src.full_kv, 0x81, sizes.FullBytes(capacity)));
+  CheckCuda(cudaMemset(src.swa_kv, 0x25, sizes.Fixed()));
+  cache.SaveHost(prefix, src, 0, {}, nullptr);
+  cache.DiscardLive();
+  auto plan = cache.Match(prompt);
+  Require(!plan.restore_full_kv && !cache.stats().host_blocks_used, "lazy fixed-only save");
+  CheckCuda(cudaMemset(src.swa_kv, 0, sizes.Fixed()));
+  cache.RestoreHost(plan.host_entry, src, 0, false, {}, nullptr);
+  auto check_fixed = [&](const KvStateArenaView& kv) {
+    for (auto [ptr, bytes] : FixedKvRegions(kv, sizes)) {
+      if (!bytes) continue;
+      uint8_t val{};
+      CheckCuda(
+          cudaMemcpy(&val, static_cast<uint8_t*>(ptr) + bytes - 1, 1, cudaMemcpyDeviceToHost));
+      Require(val == 0x25, "host fixed restore");
+    }
+  };
+  check_fixed(src);
+  cache.SpillBeforeKvWrite(0, 17, src, scratch.view(), nullptr);
+  cache.OnKvWrite(17);
+  CheckCuda(cudaMemset(src.full_kv, 0xee, sizes.FullBytes(capacity)));
+  plan = cache.Match(prompt, 1);
+  Require(plan.restore_full_kv && cache.stats().host_blocks_used == 2,
+          "lazy spill before overwrite");
+  cache.RestoreHost(plan.host_entry, dst, 1, true, scratch.view(), nullptr);
+  check_fixed(dst);
+  auto last = fmt == FLINT_KV_BF16
+                  ? reinterpret_cast<uint8_t*>(
+                        VisitKvCache(dst, {.is_full_attention = 1, .kv_slot_idx = 7}).v) +
+                        258 * 2048
+                  : VisitFullKvNvfp4(dst, 7).scale_v + ((4 * 8 + 7) * 64 + 2) * 8;
+  std::array<uint8_t, 2> pair{};
+  size_t step = fmt == FLINT_KV_BF16 ? 2048 : 8;
+  CheckCuda(cudaMemcpy(&pair[0], last, 1, cudaMemcpyDeviceToHost));
+  CheckCuda(cudaMemcpy(&pair[1], last + step, 1, cudaMemcpyDeviceToHost));
+  Require(pair == std::array<uint8_t, 2>{0x81, 0xee}, "cross-slot partial tail restore");
+}
+
+void HostDedupTransfers() {
+  auto sizes = ComputeKvArenaSizes(kConfig, false, FLINT_KV_NVFP4);
+  auto arena = KvStateArena::Allocate(kConfig, 640, false, FLINT_KV_NVFP4, 2);
+  auto a = arena.slot_view(0, 0, 320), b = arena.slot_view(1, 320, 320);
+  auto scratch = ScratchArena::Allocate(2 * HostKvBlockBytes(FLINT_KV_NVFP4));
+  PrefixCache cache(0, kConfig, 320, false, FLINT_KV_NVFP4, {6 * sizes.Fixed(), 1, 2});
+  Tokens path(257, 1);
+  std::vector<float> logits(kConfig.unpadded_vocab_size, 0.75f);
+  auto prefix = std::span(path).first(256);
+  CheckCuda(cudaMemset(a.full_kv, 0x32, sizes.FullBytes(640)));
+  CheckCuda(cudaMemset(a.swa_kv, 0x73, sizes.Fixed()));
+  cache.SaveHost(prefix, a, 0, logits, nullptr);
+  CheckCuda(cudaMemset(a.swa_kv, 0x56, 1));
+  cache.SaveHost(path, a, 0, {}, nullptr);
+  // Cross-slot restore while both checkpoints are still resident in window 0.
+  auto plan = cache.Match(prefix, 1);
+  Require(plan.host_exact_logits && plan.restore_full_kv, "cross-slot resident match");
+  cache.RestoreHost(plan.host_entry, b, 1, true, scratch.view(), nullptr);
+  cache.SpillBeforeKvWrite(0, 0, a, scratch.view(), nullptr);
+  Require(cache.stats().host_blocks_used == 2 && cache.stats().host_spills == 2,
+          "lazy cross-slot spill shares full block");
+  cache.OnKvWrite(0);
+  CheckCuda(cudaMemset(a.full_kv, 0, sizes.FullBytes(640)));
+  cache.InvalidateSlot(1);
+  auto probe = path;
+  probe.push_back(2);
+  plan = cache.Match(probe);
+  cache.RestoreHost(plan.host_entry, a, 0, true, scratch.view(), nullptr);
+  auto plane = VisitFullKvNvfp4(a, 7);
+  for (size_t pos : {0u, 256u * 512}) {
+    uint8_t byte{};
+    CheckCuda(cudaMemcpy(&byte, plane.v + pos, 1, cudaMemcpyDeviceToHost));
+    Require(byte == 0x32, "restored shared block and private tail");
+  }
+  uint8_t state{};
+  CheckCuda(cudaMemcpy(&state, a.swa_kv, 1, cudaMemcpyDeviceToHost));
+  Require(state == 0x56, "deduplicated checkpoints retain separate fixed images");
+  cache.SaveHost(probe, a, 0, logits, nullptr);
+  Require(!cache.Match(prefix).matched_tokens && cache.stats().host_blocks_used == 2,
+          "fixed-slot LRU preserves shared block referenced by surviving checkpoint");
+}
+bool HasDevice() {
+  int count = 0;
+  auto status = cudaGetDeviceCount(&count);
+  if (status == cudaErrorNoDevice || status == cudaErrorInsufficientDriver) return false;
+  CheckCuda(status);
+  return count > 0;
+}
 }  // namespace
 int main() {
   try {
     ZeroSnapshotsLiveContinuation();
     WatermarkAndLogits();
-    DraftSnapshot();
     Pinning();
     Eviction();
+    HostPolicy();
+    BlockPressure();
+    HostSlotTiesAndChainedHashes();
+    if (HasDevice()) {
+      DraftSnapshot();
+      HostDedupTransfers();
+      for (auto fmt : {FLINT_KV_NVFP4, FLINT_KV_BF16}) {
+        BlockRoundTrip(fmt);
+        HostTransfers(fmt);
+      }
+    } else {
+      std::cout << "Prefix policy passed. GPU checks skipped (no CUDA device).\n";
+    }
     return 0;
   } catch (const std::exception& err) {
     std::cerr << err.what() << '\n';
