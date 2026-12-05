@@ -8,7 +8,6 @@ use crate::{
     tokenizer::Tokenizer,
 };
 use futures_core::Stream;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     pin::Pin,
@@ -20,11 +19,19 @@ use std::{
 use tokio::time::{Instant, timeout_at};
 use tokio_stream::StreamExt;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    Function(String),
+}
+
 pub struct GenerationRequest {
     pub call_id_prefix: String,
     pub messages: Vec<Value>,
     pub tools: Option<Vec<Value>>,
-    pub tool_choice: Option<Value>,
+    pub tool_choice: Option<ToolChoice>,
     pub reasoning_effort: Option<Value>,
     pub max_tokens: u32,
     pub temperature: f32,
@@ -41,44 +48,6 @@ pub enum FinishReason {
     StopSequence(usize),
     Length,
     ToolCalls,
-}
-
-impl Serialize for FinishReason {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(match self {
-            Self::Stop | Self::StopSequence(_) => "stop",
-            Self::Length => "length",
-            Self::ToolCalls => "tool_calls",
-        })
-    }
-}
-
-#[derive(Default, Deserialize)]
-pub struct ReasoningOptions {
-    pub reasoning_effort: Option<Value>,
-    pub reasoning: Option<Value>,
-    pub enable_thinking: Option<bool>,
-    pub thinking: Option<Value>,
-}
-
-impl ReasoningOptions {
-    pub fn effort(self) -> Option<Value> {
-        self.reasoning_effort
-            .or_else(|| self.reasoning?.get("effort").cloned())
-            .or_else(|| (self.enable_thinking == Some(false)).then(|| json!("none")))
-            .or_else(|| {
-                let thinking = self.thinking?;
-                Some(json!(match thinking["type"].as_str()? {
-                    "disabled" => "none",
-                    "enabled" => match thinking["budget_tokens"].as_u64() {
-                        Some(0..=1024) => "low",
-                        Some(1025..=4096) => "medium",
-                        _ => "high",
-                    },
-                    _ => return None,
-                }))
-            })
-    }
 }
 
 pub enum GenerationEvent {
@@ -277,24 +246,13 @@ pub(crate) async fn encode_prompt(
             "invalid sampling parameters".into(),
         ));
     }
-    for message in &mut req.messages {
-        if message["role"] == "developer" {
-            message["role"] = json!("system");
-        } else if message["role"] == "assistant"
-            && message["reasoning_content"].is_null()
-            && message["reasoning"].as_str().is_some_and(|s| !s.is_empty())
-        {
-            message["reasoning_content"] = message["reasoning"].clone();
-        }
-    }
     let instruction = match req.tool_choice.as_ref() {
-        None => None,
-        Some(v) if v == "auto" => None,
-        Some(v) if v == "none" => {
+        None | Some(ToolChoice::Auto) => None,
+        Some(ToolChoice::None) => {
             req.tools = None;
             None
         }
-        Some(v) if v == "required" => {
+        Some(ToolChoice::Required) => {
             if req.tools.as_ref().is_none_or(Vec::is_empty) {
                 return Err(GenerationError::Validation(
                     "required tool_choice needs tools".into(),
@@ -302,17 +260,13 @@ pub(crate) async fn encode_prompt(
             }
             Some("Call one of the provided tools.".to_owned())
         }
-        Some(v) => {
-            let target = v["function"]["name"]
-                .as_str()
-                .filter(|n| !n.is_empty() && v["type"] == "function")
-                .ok_or_else(|| GenerationError::Validation("invalid tool_choice".into()))?;
+        Some(ToolChoice::Function(target)) => {
             let tool = req
                 .tools
                 .as_ref()
                 .and_then(|tools| {
                     tools.iter().find(|t| {
-                        t.get("function").unwrap_or(t)["name"] == target
+                        t.get("function").unwrap_or(t)["name"] == target.as_str()
                             && t.get("type").is_none_or(|kind| kind == "function")
                     })
                 })

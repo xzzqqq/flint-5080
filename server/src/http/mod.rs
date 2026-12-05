@@ -1,4 +1,5 @@
 mod anthropic;
+mod blocks;
 mod chat;
 mod responses;
 
@@ -6,11 +7,10 @@ use crate::{
     config::Config,
     engine_ffi::{Engine, EngineStatus, Telemetry},
     generation::{
-        FinishReason, GenerationError, GenerationEvent, GenerationRequest, GenerationStream,
-        ReasoningOptions, before_deadline, collect_generation, start_with_telemetry,
+        FinishReason, GenerationError, GenerationRequest, GenerationStream, ToolChoice,
+        before_deadline, start_with_telemetry,
     },
     metrics::{self, HttpMetrics},
-    parser::{ParseDelta, ToolCallDelta},
     template::ChatTemplate,
     tokenizer::Tokenizer,
 };
@@ -19,13 +19,12 @@ use axum::{
     extract::{DefaultBodyLimit, FromRequest, Request, State},
     http::StatusCode,
     middleware::{self, Next},
-    response::{IntoResponse, Response, Sse, sse::Event},
+    response::{IntoResponse, Response, sse::Event},
     routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    convert::Infallible,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -33,7 +32,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::time::Instant;
-use tokio_stream::StreamExt;
 
 pub struct AppState {
     pub responses: ResponseStore,
@@ -80,6 +78,13 @@ async fn authorize(State(s): State<Arc<AppState>>, req: Request, next: Next) -> 
                 .get("x-api-key")
                 .is_none_or(|v| v.as_bytes() != key.as_bytes())
         {
+            if req
+                .extensions()
+                .get::<axum::extract::OriginalUri>()
+                .is_some_and(|uri| uri.path().starts_with("/v1/messages"))
+            {
+                return anthropic::error_response(StatusCode::UNAUTHORIZED, "Invalid API key");
+            }
             let error = json!({
                 "message": "Invalid API key",
                 "type": "authentication_error",
@@ -192,6 +197,70 @@ impl RequestMeta {
     }
 }
 
+struct RequestLog {
+    id: String,
+    model: String,
+    streaming: bool,
+    snapshot: Telemetry,
+    logged: bool,
+}
+
+impl RequestLog {
+    fn new(id: String, cfg: &Config) -> Self {
+        Self {
+            id,
+            model: cfg.model_name.clone(),
+            streaming: false,
+            snapshot: Telemetry::default(),
+            logged: false,
+        }
+    }
+
+    fn record(&mut self, status: u16, reason: Option<FinishReason>, t: Telemetry) {
+        self.logged = true;
+        tracing::info!(
+            req_id = %self.id, model = %self.model, stream = self.streaming,
+            prompt_tokens = t.prefill_tokens, cached_tokens = t.cached_prefix_tokens,
+            decode_tokens = t.decode_tokens, prefill_ms = t.prefill_ms, decode_ms = t.decode_ms,
+            finish_reason = ?reason, status, "generation request"
+        );
+    }
+
+    fn error(&mut self, error: &GenerationError) {
+        let t = match error {
+            GenerationError::Engine(e) => e.telemetry,
+            _ => self.snapshot,
+        };
+        self.record(classify_error(error).0.as_u16(), None, t);
+    }
+}
+
+impl Drop for RequestLog {
+    fn drop(&mut self) {
+        if !self.logged {
+            self.record(499, None, self.snapshot);
+        }
+    }
+}
+
+fn named_choice(object: &Value) -> Result<ToolChoice, GenerationError> {
+    object["name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| ToolChoice::Function(s.into()))
+        .ok_or_else(|| invalid("invalid tool_choice"))
+}
+
+fn openai_choice(value: &Value, function: &Value) -> Result<ToolChoice, GenerationError> {
+    match value.as_str() {
+        Some("auto") => Ok(ToolChoice::Auto),
+        Some("none") => Ok(ToolChoice::None),
+        Some("required") => Ok(ToolChoice::Required),
+        None if value["type"] == "function" => named_choice(function),
+        _ => Err(invalid("invalid tool_choice")),
+    }
+}
+
 fn invalid(message: impl Into<String>) -> GenerationError {
     GenerationError::Validation(message.into())
 }
@@ -244,7 +313,15 @@ impl IntoResponse for GenerationError {
 }
 
 fn error_body(error: &GenerationError) -> (StatusCode, Value) {
-    let (status, kind, code) = match error {
+    let (status, kind, code) = classify_error(error);
+    (
+        status,
+        json!({"error":{"type":kind,"code":code,"message":error.to_string()}}),
+    )
+}
+
+fn classify_error(error: &GenerationError) -> (StatusCode, &'static str, Option<&'static str>) {
+    match error {
         GenerationError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "server_error", None),
         GenerationError::PayloadTooLarge(_) => (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -261,15 +338,39 @@ fn error_body(error: &GenerationError) -> (StatusCode, Value) {
             (StatusCode::INTERNAL_SERVER_ERROR, "server_error", None)
         }
         _ => (StatusCode::BAD_REQUEST, "invalid_request_error", None),
-    };
-    (
-        status,
-        json!({"error":{"type":kind,"code":code,"message":error.to_string()}}),
-    )
+    }
 }
 
 #[cfg(all(test, not(feature = "link-engine")))]
 mod tests;
+
+#[derive(Default, Deserialize)]
+struct ReasoningOptions {
+    reasoning_effort: Option<Value>,
+    reasoning: Option<Value>,
+    enable_thinking: Option<bool>,
+    thinking: Option<Value>,
+}
+
+impl ReasoningOptions {
+    fn effort(self) -> Option<Value> {
+        self.reasoning_effort
+            .or_else(|| self.reasoning?.get("effort").cloned())
+            .or_else(|| (self.enable_thinking == Some(false)).then(|| json!("none")))
+            .or_else(|| {
+                let thinking = self.thinking?;
+                Some(json!(match thinking["type"].as_str()? {
+                    "disabled" => "none",
+                    "enabled" => match thinking["budget_tokens"].as_u64() {
+                        Some(0..=1024) => "low",
+                        Some(1025..=4096) => "medium",
+                        _ => "high",
+                    },
+                    _ => return None,
+                }))
+            })
+    }
+}
 
 #[derive(Default, Deserialize)]
 struct Parameters {
@@ -288,10 +389,20 @@ impl Parameters {
         self,
         cfg: &Config,
         call_id_prefix: String,
-        messages: Vec<Value>,
+        mut messages: Vec<Value>,
         tools: Option<Vec<Value>>,
-        tool_choice: Option<Value>,
+        tool_choice: Option<ToolChoice>,
     ) -> GenerationRequest {
+        for message in &mut messages {
+            if message["role"] == "developer" {
+                message["role"] = json!("system");
+            } else if message["role"] == "assistant"
+                && message["reasoning_content"].is_null()
+                && message["reasoning"].as_str().is_some_and(|s| !s.is_empty())
+            {
+                message["reasoning_content"] = message["reasoning"].clone();
+            }
+        }
         GenerationRequest {
             call_id_prefix,
             messages,
@@ -310,97 +421,6 @@ impl Parameters {
             stop_strings: vec![],
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Field {
-    Reasoning,
-    Text,
-    Arguments,
-}
-
-struct OutputBlock {
-    field: Field,
-    call: Option<(String, String)>,
-    text: String,
-}
-
-enum BlockEvent {
-    Start(usize, OutputBlock),
-    Delta(usize, Field, String),
-    Done(usize, OutputBlock),
-    Finished(FinishReason, Telemetry),
-}
-
-// Both agent protocols delimit consecutive content blocks. Keep a single
-// accumulator so the done payload exactly matches the deltas sent to clients.
-fn blocks(
-    mut input: GenerationStream,
-) -> impl futures_core::Stream<Item = Result<BlockEvent, GenerationError>> {
-    async_stream::try_stream! {
-        let mut active: Option<OutputBlock> = None;
-        let mut index = 0;
-        while let Some(event) = input.next().await {
-            match event? {
-                GenerationEvent::Delta(delta) => {
-                    let (field, call, text) = match delta {
-                        ParseDelta::Reasoning(s) => (Field::Reasoning, None, s),
-                        ParseDelta::Content(s) => (Field::Text, None, s),
-                        ParseDelta::ToolCall(c) => {
-                            (Field::Arguments, c.id.zip(c.name), c.arguments_delta)
-                        }
-                    };
-                    if active.as_ref().is_none_or(|b| b.field != field) || call.is_some() {
-                        if let Some(block) = active.take() {
-                            yield BlockEvent::Done(index, block);
-                            index += 1;
-                        }
-                        yield BlockEvent::Start(
-                            index,
-                            OutputBlock {
-                                field,
-                                call: call.clone(),
-                                text: String::new(),
-                            },
-                        );
-                        active = Some(OutputBlock {
-                            field,
-                            call,
-                            text: String::new(),
-                        });
-                    }
-                    active.as_mut().unwrap().text.push_str(&text);
-                    yield BlockEvent::Delta(index, field, text);
-                }
-                GenerationEvent::Finished {
-                    finish_reason,
-                    telemetry,
-                } => {
-                    if let Some(block) = active.take() {
-                        yield BlockEvent::Done(index, block);
-                    }
-                    yield BlockEvent::Finished(finish_reason, telemetry);
-                    return;
-                }
-            }
-        }
-        Err(GenerationError::Internal("missing terminal event".into()))?;
-    }
-}
-
-async fn collect_blocks(
-    stream: GenerationStream,
-) -> Result<(Vec<OutputBlock>, FinishReason, Telemetry), GenerationError> {
-    let mut events = Box::pin(blocks(stream));
-    let mut output = Vec::new();
-    while let Some(event) = events.next().await {
-        match event? {
-            BlockEvent::Done(_, block) => output.push(block),
-            BlockEvent::Finished(reason, t) => return Ok((output, reason, t)),
-            _ => {}
-        }
-    }
-    Err(GenerationError::Internal("missing terminal event".into()))
 }
 
 impl AppState {

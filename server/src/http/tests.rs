@@ -9,7 +9,7 @@ use crate::{
 };
 use axum::{body::Body, http::Request as HttpRequest};
 use http_body_util::BodyExt;
-use std::{path::PathBuf, sync::Mutex, time::Duration};
+use std::{convert::Infallible, path::PathBuf, sync::Mutex, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -711,6 +711,10 @@ async fn public_metrics_count_completed_responses_by_route_and_status() {
     );
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(
+        text.lines()
+            .any(|line| line == "flint_spec_async_fallbacks_total 0")
+    );
     assert!(text.contains("# TYPE flint_http_requests_total counter\n"));
     for (endpoint, status, count) in [
         ("/v1/chat/completions", "2xx", 1),
@@ -1292,4 +1296,187 @@ async fn length_during_anthropic_tool_input_returns_max_tokens() {
     .await;
     assert_eq!(res["stop_reason"], "max_tokens");
     assert_eq!(res["content"][0]["input"], json!({}));
+}
+
+#[test]
+fn adapters_parse_native_tool_choices() {
+    for (expected, chat, responses, messages) in [
+        (
+            ToolChoice::Auto,
+            json!("auto"),
+            json!("auto"),
+            json!({"type":"auto"}),
+        ),
+        (
+            ToolChoice::None,
+            json!("none"),
+            json!("none"),
+            json!({"type":"none"}),
+        ),
+        (
+            ToolChoice::Required,
+            json!("required"),
+            json!("required"),
+            json!({"type":"any"}),
+        ),
+        (
+            ToolChoice::Function("lookup".into()),
+            json!({"type":"function","function":{"name":"lookup"}}),
+            json!({"type":"function","name":"lookup"}),
+            json!({"type":"tool","name":"lookup"}),
+        ),
+    ] {
+        assert_eq!(chat::tool_choice(&chat).unwrap(), expected);
+        assert_eq!(responses::tool_choice(&responses).unwrap(), expected);
+        assert_eq!(anthropic::tool_choice(&messages).unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn anthropic_pre_stream_error_envelopes() {
+    let mut app = script("ok");
+    app.config.api_key = Some("test".into());
+    let protected = build_router(Arc::new(app));
+    let router = build_router(Arc::new(script("ok")));
+    for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+        let input = json!({"messages":[]});
+        assert_eq!(
+            api(&router, path, &input, 400).await,
+            json!({"type":"error","error":{"type":"invalid_request_error","message":"messages must be non-empty"}})
+        );
+        assert_eq!(
+            api(&protected, path, &input, 401).await,
+            json!({"type":"error","error":{"type":"authentication_error","message":"Invalid API key"}})
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_stream_errors_use_protocol_codes() {
+    for (status, code, kind) in [
+        (
+            Some(EngineStatus::ContextOverflow),
+            "context_length_exceeded",
+            "invalid_request_error",
+        ),
+        (
+            Some(EngineStatus::InvalidInput),
+            "invalid_request_error",
+            "invalid_request_error",
+        ),
+        (Some(EngineStatus::Internal), "server_error", "api_error"),
+        (None, "timeout_error", "timeout_error"),
+    ] {
+        let (app, message) = if let Some(status) = status {
+            (
+                state(Engine::with_stub(move |_, tx| {
+                    tx.send(Ok(EngineEvent::Tokens(vec![65], Telemetry::default())))
+                        .unwrap();
+                    tx.send(Err(EngineError {
+                        status,
+                        message: "generation failed".into(),
+                        telemetry: Telemetry::default(),
+                    }))
+                    .unwrap();
+                })),
+                format!("{status:?}: generation failed"),
+            )
+        } else {
+            let mut app = stalled(true);
+            app.config.request_timeout = Some(Duration::from_secs(1));
+            (app, "request timed out".to_string())
+        };
+        let router = build_router(Arc::new(app));
+        let response = events(&router, "/v1/responses", json!({"input":"hi"}))
+            .await
+            .pop()
+            .unwrap();
+        assert_eq!(response["type"], "response.failed");
+        assert_eq!(response["response"]["error"]["code"], code);
+        let error = events(
+            &router,
+            "/v1/messages",
+            json!({"messages":[{"role":"user","content":"hi"}]}),
+        )
+        .await
+        .pop()
+        .unwrap();
+        assert_eq!(
+            error,
+            json!({"type":"error","error":{"type":kind,"message":message}})
+        );
+    }
+}
+
+#[tokio::test]
+async fn response_store_evicts_by_bytes_and_skips_oversized_histories() {
+    let mut app = script("ok");
+    let size = json!([{"role":"user","content":"x"},{"role":"assistant","content":"ok"}])
+        .to_string()
+        .len();
+    app.responses = ResponseStore::with_byte_limit(3 * size);
+    let router = build_router(Arc::new(app));
+    let path = "/v1/responses";
+    let mut ids = Vec::new();
+    for input in ["a", "b", "c"] {
+        ids.push(api(&router, path, &json!({"input":input}), 200).await["id"].clone());
+    }
+    let follow = |id: &Value| json!({"previous_response_id":id, "input":"next", "store":false});
+    api(&router, path, &follow(&ids[0]), 200).await;
+    // Two small histories must be evicted, leaving the recently accessed one.
+    let large = api(&router, path, &json!({"input":"x".repeat(size + 1)}), 200).await;
+    let oversized = api(&router, path, &json!({"input":"x".repeat(3 * size)}), 200).await;
+    for id in [&ids[1], &ids[2], &oversized["id"]] {
+        api(&router, path, &follow(id), 400).await;
+    }
+    for id in [&ids[0], &large["id"]] {
+        api(&router, path, &follow(id), 200).await;
+    }
+}
+
+#[tokio::test]
+async fn each_stream_logs_one_completion_or_disconnect() {
+    let capture = tempfile::NamedTempFile::new().unwrap();
+    let file = capture.reopen().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || file.try_clone().unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let app = script("ok");
+    // Parallel tests can register the shared log callsite on a thread without a
+    // subscriber. Refresh its interest on this thread after registration.
+    drop(RequestLog::new("warmup".into(), &app.config));
+    tracing::callsite::rebuild_interest_cache();
+    let router = build_router(Arc::new(app));
+    for (path, input) in [
+        (
+            "/v1/chat/completions",
+            json!({"messages":[{"role":"user","content":"hi"}],"stream":true}),
+        ),
+        ("/v1/responses", json!({"input":"hi","stream":true})),
+        (
+            "/v1/messages",
+            json!({"messages":[{"role":"user","content":"hi"}],"stream":true}),
+        ),
+    ] {
+        let mut body = router
+            .clone()
+            .oneshot(post_json(path, &input))
+            .await
+            .unwrap()
+            .into_body();
+        body.frame().await.unwrap().unwrap();
+        drop(body);
+        assert_eq!(query(router.clone(), post_json(path, &input)).await.0, 200);
+    }
+    let logs = std::fs::read_to_string(capture.path()).unwrap();
+    for prefix in ["chatcmpl-", "resp_", "msg_"] {
+        let records: Vec<_> = logs.lines().filter(|line| line.contains(prefix)).collect();
+        assert_eq!(records.len(), 2, "{logs}");
+        assert!(records[0].contains("status=499"));
+        assert!(records[1].contains("status=200"));
+        assert!(records[1].contains("decode_tokens=2"));
+    }
 }

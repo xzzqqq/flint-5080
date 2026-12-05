@@ -84,6 +84,7 @@ struct EngineStats {
     total_decode_tokens: u64,
     total_decode_rounds: u64,
     total_spec_accepted: u64,
+    spec_async_fallbacks: u64,
     prefix_cache_hits: u64,
     prefix_cache_misses: u64,
     prefix_cache_saved_tokens: u64,
@@ -279,6 +280,11 @@ impl HttpMetrics {
                 s.total_decode_rounds,
             ),
             (
+                "spec_async_fallbacks_total",
+                "Speculative rounds forced to synchronous execution due to stop-token count.",
+                s.spec_async_fallbacks,
+            ),
+            (
                 "spec_accepted_tokens_total",
                 "Draft tokens accepted during speculative decoding.",
                 s.total_spec_accepted,
@@ -361,6 +367,7 @@ mod tests {
             "host_cache_spills": 30,
             "host_cache_saved_tokens": 31,
             "c2_rounds": 32,
+            "spec_async_fallbacks": 33,
             "speculative_active": true
         }"#;
         let text = body(HttpMetrics::default().response(Some(json))).await;
@@ -379,6 +386,7 @@ mod tests {
             ("host_cache_fixed_only_restores_total", "counter", 29),
             ("host_cache_spills_total", "counter", 30),
             ("host_cache_saved_tokens_total", "counter", 31),
+            ("spec_async_fallbacks_total", "counter", 33),
             ("c2_rounds_total", "counter", 32),
             ("vram_total_bytes", "gauge", 17179869184u64),
             ("vram_free_bytes", "gauge", 17),

@@ -1,26 +1,102 @@
-use super::*;
-use std::{collections::VecDeque, sync::Mutex};
+use super::{
+    AppState, Parameters, RequestLog, RequestMeta, append_text,
+    blocks::{BlockEvent, BlockMeta, Field, blocks, collect_blocks},
+    classify_error, function_call, invalid, named_event, openai_choice, string_field, text_parts,
+};
+use crate::{
+    engine_ffi::Telemetry,
+    generation::{FinishReason, GenerationError, GenerationStream, ToolChoice},
+};
+use axum::{
+    Json,
+    extract::{Request, State},
+    response::{IntoResponse, Response, Sse},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    convert::Infallible,
+    io,
+    sync::{Arc, Mutex},
+};
+use tokio_stream::StreamExt;
+
+struct HistoryEntry {
+    id: String,
+    messages: Arc<Vec<Value>>,
+    bytes: usize,
+}
 
 #[derive(Default)]
-pub struct ResponseStore(Mutex<VecDeque<(String, Arc<Vec<Value>>)>>);
+struct Histories {
+    entries: VecDeque<HistoryEntry>,
+    bytes: usize,
+}
+
+pub struct ResponseStore {
+    histories: Mutex<Histories>,
+    byte_limit: usize,
+}
+
+impl Default for ResponseStore {
+    fn default() -> Self {
+        Self::with_byte_limit(64 * 1024 * 1024)
+    }
+}
+
+// Measure the wire size without allocating a second copy of the history.
+#[derive(Default)]
+struct ByteCount(usize);
+
+impl io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl ResponseStore {
+    pub(super) fn with_byte_limit(byte_limit: usize) -> Self {
+        Self {
+            histories: Mutex::default(),
+            byte_limit,
+        }
+    }
+
     fn get(&self, id: &str) -> Result<Arc<Vec<Value>>, GenerationError> {
-        let mut entries = self.0.lock().unwrap();
-        let index = entries
+        let mut store = self.histories.lock().unwrap_or_else(|e| e.into_inner());
+        let index = store
+            .entries
             .iter()
-            .position(|(key, _)| key == id)
+            .position(|entry| entry.id == id)
             .ok_or_else(|| invalid("unknown previous_response_id"))?;
-        let entry = entries.remove(index).unwrap();
-        let messages = entry.1.clone();
-        entries.push_back(entry);
+        let entry = store.entries.remove(index).unwrap();
+        let messages = entry.messages.clone();
+        store.entries.push_back(entry);
         Ok(messages)
     }
+
     fn insert(&self, id: String, history: Vec<Value>) {
-        let mut entries = self.0.lock().unwrap();
-        if entries.len() == 128 {
-            entries.pop_front();
+        let mut size = ByteCount::default();
+        if serde_json::to_writer(&mut size, &history).is_err() || size.0 > self.byte_limit {
+            return;
         }
-        entries.push_back((id, Arc::new(history)));
+        let mut store = self.histories.lock().unwrap_or_else(|e| e.into_inner());
+        while store.entries.len() >= 128 || store.bytes > self.byte_limit - size.0 {
+            let oldest = store.entries.pop_front().unwrap();
+            store.bytes -= oldest.bytes;
+        }
+        store.bytes += size.0;
+        store.entries.push_back(HistoryEntry {
+            id,
+            messages: Arc::new(history),
+            bytes: size.0,
+        });
     }
 }
 
@@ -120,17 +196,21 @@ impl ResponseOutput {
         };
         format!("{prefix}_{}_{}", self.body["id"].as_str().unwrap(), index)
     }
-    fn item(&self, index: usize, block: &OutputBlock, done: bool) -> Value {
+    fn item(&self, index: usize, block: &BlockMeta, text: Option<&str>) -> Value {
         let id = self.item_id(index, block.field);
-        let status = if done { "completed" } else { "in_progress" };
+        let status = if text.is_some() {
+            "completed"
+        } else {
+            "in_progress"
+        };
         match &block.call {
             Some((call_id, name)) => {
-                json!({"type":"function_call","id":id,"call_id":call_id,"name":name,"arguments":block.text,"status":status})
+                json!({"type":"function_call","id":id,"call_id":call_id,"name":name,"arguments":text.unwrap_or_default(),"status":status})
             }
             None => {
                 let mut content = vec![];
-                if done {
-                    content.push(part(block.field, &block.text));
+                if let Some(text) = text {
+                    content.push(part(block.field, text));
                 }
                 match block.field {
                     Field::Reasoning => {
@@ -168,7 +248,7 @@ impl ResponseOutput {
         Ok(())
     }
 
-    fn sse(mut self, stream: GenerationStream) -> Response {
+    fn sse(mut self, stream: GenerationStream, mut log: RequestLog) -> Response {
         let events = async_stream::stream! {
             let mut sequence = 0;
             let mut frame = |kind: &str, mut data: Value| {
@@ -183,7 +263,7 @@ impl ResponseOutput {
             while let Some(event) = events.next().await {
                 match event {
                     Ok(BlockEvent::Start(i, b)) => {
-                        let item = self.item(i, &b, false);
+                        let item = self.item(i, &b, None);
                         yield frame(
                             "response.output_item.added",
                             json!({"output_index":i,"item":item}),
@@ -200,13 +280,13 @@ impl ResponseOutput {
                         yield frame(kind, data);
                     }
                     Ok(BlockEvent::Done(i, b)) => {
-                        let item = self.item(i, &b, true);
-                        let (kind, mut data) = self.text_event(i, b.field, true, b.text);
-                        if b.field == Field::Arguments {
+                        let item = self.item(i, &b.meta, Some(&b.text));
+                        let (kind, mut data) = self.text_event(i, b.meta.field, true, b.text);
+                        if b.meta.field == Field::Arguments {
                             data["name"] = item["name"].clone();
                         }
                         yield frame(kind, data);
-                        if b.field == Field::Text {
+                        if b.meta.field == Field::Text {
                             yield frame(
                                 "response.content_part.done",
                                 json!({"output_index":i,"item_id":item["id"],"content_index":0,"part":item["content"][0]}),
@@ -220,15 +300,17 @@ impl ResponseOutput {
                     }
                     Ok(BlockEvent::Finished(reason, t)) => {
                         let kind = match self.finish(reason, t) {
-                            Ok(()) if reason == FinishReason::Length => "response.incomplete",
-                            Ok(()) => "response.completed",
-                            Err(e) => self.fail(e),
+                            Ok(()) => {
+                                log.record(200, Some(reason), t);
+                                if reason == FinishReason::Length { "response.incomplete" } else { "response.completed" }
+                            }
+                            Err(e) => self.fail(e, &mut log),
                         };
                         yield frame(kind, json!({"response":self.body}));
                         break;
                     }
                     Err(e) => {
-                        let kind = self.fail(e);
+                        let kind = self.fail(e, &mut log);
                         yield frame(kind, json!({"response":self.body}));
                         break;
                     }
@@ -237,9 +319,14 @@ impl ResponseOutput {
         };
         Sse::new(events).into_response()
     }
-    fn fail(&mut self, e: GenerationError) -> &'static str {
+    fn fail(&mut self, e: GenerationError, log: &mut RequestLog) -> &'static str {
+        log.error(&e);
+        let (_, kind, detail) = classify_error(&e);
+        let code = detail
+            .filter(|&d| d == "context_length_exceeded")
+            .unwrap_or(kind);
         self.body["status"] = json!("failed");
-        self.body["error"] = json!({"code":"server_error","message":e.to_string()});
+        self.body["error"] = json!({"code":code,"message":e.to_string()});
         "response.failed"
     }
     fn text_event(
@@ -275,12 +362,20 @@ fn part(field: Field, text: &str) -> Value {
     }
 }
 
-pub(super) async fn respond(
-    State(s): State<Arc<AppState>>,
-    request: Request,
-) -> Result<Response, GenerationError> {
-    let meta = RequestMeta::new(&s, &request);
-    let body: ResponseRequest = meta.read(request, &s).await?;
+pub(super) fn tool_choice(value: &Value) -> Result<ToolChoice, GenerationError> {
+    let function = value
+        .get("function")
+        .filter(|f| !f.is_null())
+        .unwrap_or(value);
+    openai_choice(value, function)
+}
+
+async fn prepare(
+    s: Arc<AppState>,
+    meta: &RequestMeta,
+    id: &str,
+    body: ResponseRequest,
+) -> Result<(ResponseOutput, Telemetry, GenerationStream), GenerationError> {
     let mut history = match &body.previous_response_id {
         Some(id) => s.responses.get(id)?.as_ref().clone(),
         None => vec![],
@@ -297,13 +392,7 @@ pub(super) async fn respond(
     if let Some(instructions) = &body.instructions {
         history.insert(0, json!({"role":"system","content":instructions}));
     }
-    let choice = body.tool_choice.clone().map(|v| {
-        if v["type"] == "function" && v["function"].is_null() {
-            json!({"type":"function","function":{"name":v["name"]}})
-        } else {
-            v
-        }
-    });
+    let choice = body.tool_choice.as_ref().map(tool_choice).transpose()?;
     let has_tools = body.tools.is_some();
     let mut flat_tools = Vec::new();
     let mut tools = Vec::new();
@@ -323,7 +412,6 @@ pub(super) async fn respond(
         flat_tools.push(flat);
         tools.push(json!({"type":"function","function":function}));
     }
-    let id = format!("resp_{}_{}", meta.created, meta.seq);
     let req = body.params.generation(
         &s.config,
         format!("call_{}_{}", meta.created, meta.seq),
@@ -335,8 +423,8 @@ pub(super) async fn respond(
     let top_p = req.top_p;
     let max_output_tokens = req.max_tokens;
     let reasoning = json!({"effort":req.reasoning_effort});
-    let (_, stream) = s.generate(req, meta.deadline).await?;
-    let mut output = ResponseOutput {
+    let (snapshot, stream) = s.generate(req, meta.deadline).await?;
+    let output = ResponseOutput {
         body: json!({"object":"response","id":id,"created_at":meta.created,"model":s.config.model_name,"status":"in_progress",
             "output":[],"error":null,"incomplete_details":null,"instructions":body.instructions,"previous_response_id":body.previous_response_id,
             "store":store,"usage":null,"parallel_tool_calls":true,"tools":flat_tools,"tool_choice":body.tool_choice.unwrap_or(json!("auto")),
@@ -345,13 +433,29 @@ pub(super) async fn respond(
         history: stored,
         telemetry: meta.telemetry,
     };
-    if body.stream {
-        return Ok(output.sse(stream));
+    Ok((output, snapshot, stream))
+}
+
+pub(super) async fn respond(
+    State(s): State<Arc<AppState>>,
+    request: Request,
+) -> Result<Response, GenerationError> {
+    let meta = RequestMeta::new(&s, &request);
+    let mut log = RequestLog::new(format!("resp_{}_{}", meta.created, meta.seq), &s.config);
+    let body: ResponseRequest = meta.read(request, &s).await.inspect_err(|e| log.error(e))?;
+    log.streaming = body.stream;
+    let (mut output, snapshot, stream) = prepare(s, &meta, &log.id, body)
+        .await
+        .inspect_err(|e| log.error(e))?;
+    log.snapshot = snapshot;
+    if log.streaming {
+        return Ok(output.sse(stream, log));
     }
-    let (blocks, reason, t) = collect_blocks(stream).await?;
+    let (blocks, reason, t) = collect_blocks(stream).await.inspect_err(|e| log.error(e))?;
     for (i, block) in blocks.iter().enumerate() {
-        output.push(output.item(i, block, true));
+        output.push(output.item(i, &block.meta, Some(&block.text)));
     }
-    output.finish(reason, t)?;
+    output.finish(reason, t).inspect_err(|e| log.error(e))?;
+    log.record(200, Some(reason), t);
     Ok(Json(output.body).into_response())
 }

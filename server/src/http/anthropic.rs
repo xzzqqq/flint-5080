@@ -1,5 +1,50 @@
-use super::*;
-use crate::generation::encode_prompt;
+use super::{
+    AppState, Parameters, RequestLog, RequestMeta, append_text,
+    blocks::{BlockEvent, CompletedBlock, Field, blocks, collect_blocks},
+    classify_error, function_call, invalid, named_choice, named_event, string_field, text_parts,
+};
+use crate::{
+    engine_ffi::Telemetry,
+    generation::{FinishReason, GenerationError, GenerationRequest, ToolChoice, encode_prompt},
+};
+use axum::{
+    Json,
+    extract::{Request, State},
+    http::StatusCode,
+    response::{IntoResponse, Response, Sse},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{convert::Infallible, sync::Arc};
+use tokio_stream::StreamExt;
+
+pub(super) struct AnthropicError(GenerationError);
+
+impl From<GenerationError> for AnthropicError {
+    fn from(error: GenerationError) -> Self {
+        Self(error)
+    }
+}
+
+fn error_envelope(status: StatusCode, message: &str) -> Value {
+    let kind = match status {
+        StatusCode::UNAUTHORIZED => "authentication_error",
+        StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => "invalid_request_error",
+        StatusCode::GATEWAY_TIMEOUT => "timeout_error",
+        _ => "api_error",
+    };
+    json!({"type":"error","error":{"type":kind,"message":message}})
+}
+
+pub(super) fn error_response(status: StatusCode, message: &str) -> Response {
+    (status, Json(error_envelope(status, message))).into_response()
+}
+
+impl IntoResponse for AnthropicError {
+    fn into_response(self) -> Response {
+        error_response(classify_error(&self.0).0, &self.0.to_string())
+    }
+}
 
 #[derive(Deserialize)]
 struct MessagesRequest {
@@ -74,6 +119,16 @@ fn translate_tool(tool: Value) -> Result<Value, GenerationError> {
     )
 }
 
+pub(super) fn tool_choice(value: &Value) -> Result<ToolChoice, GenerationError> {
+    match value["type"].as_str() {
+        Some("auto") => Ok(ToolChoice::Auto),
+        Some("none") => Ok(ToolChoice::None),
+        Some("any") => Ok(ToolChoice::Required),
+        Some("tool") => named_choice(value),
+        _ => Err(invalid("invalid tool_choice")),
+    }
+}
+
 impl MessagesRequest {
     fn generation(
         self,
@@ -99,19 +154,7 @@ impl MessagesRequest {
                     .collect::<Result<_, _>>()
             })
             .transpose()?;
-        let choice = self
-            .tool_choice
-            .map(|c| {
-                Ok(match c["type"].as_str() {
-                    Some("auto" | "none") => c["type"].clone(),
-                    Some("any") => json!("required"),
-                    Some("tool") => {
-                        json!({"type":"function","function":{"name":string_field(&c,"name")?}})
-                    }
-                    _ => return Err(invalid("invalid tool_choice")),
-                })
-            })
-            .transpose()?;
+        let choice = self.tool_choice.as_ref().map(tool_choice).transpose()?;
         let mut req = self.params.generation(
             &s.config,
             format!("toolu_{}_{}", meta.created, meta.seq),
@@ -128,7 +171,7 @@ impl MessagesRequest {
 pub(super) async fn count_tokens(
     State(s): State<Arc<AppState>>,
     request: Request,
-) -> Result<Json<Value>, GenerationError> {
+) -> Result<Json<Value>, AnthropicError> {
     let meta = RequestMeta::new(&s, &request);
     let body: MessagesRequest = meta.read(request, &s).await?;
     let req = body.generation(&s, &meta)?;
@@ -141,8 +184,8 @@ fn usage(t: Telemetry) -> Value {
     json!({"input_tokens":t.prefill_tokens.saturating_sub(t.cached_prefix_tokens),"output_tokens":t.decode_tokens,"cache_read_input_tokens":t.cached_prefix_tokens})
 }
 
-fn content(block: OutputBlock, reason: FinishReason) -> Result<Value, GenerationError> {
-    Ok(match block.call {
+fn content(block: CompletedBlock, reason: FinishReason) -> Result<Value, GenerationError> {
+    Ok(match block.meta.call {
         Some((id, name)) => {
             let input: Value = match serde_json::from_str(&block.text) {
                 Ok(value) => value,
@@ -155,7 +198,9 @@ fn content(block: OutputBlock, reason: FinishReason) -> Result<Value, Generation
             };
             json!({"type":"tool_use","id":id,"name":name,"input":input})
         }
-        None if block.field == Field::Reasoning => json!({"type":"thinking","thinking":block.text}),
+        None if block.meta.field == Field::Reasoning => {
+            json!({"type":"thinking","thinking":block.text})
+        }
         None => json!({"type":"text","text":block.text}),
     })
 }
@@ -175,26 +220,33 @@ fn stop(reason: FinishReason, sequences: &[String]) -> Value {
 pub(super) async fn messages(
     State(s): State<Arc<AppState>>,
     request: Request,
-) -> Result<Response, GenerationError> {
+) -> Result<Response, AnthropicError> {
     let meta = RequestMeta::new(&s, &request);
-    let body: MessagesRequest = meta.read(request, &s).await?;
-    let streaming = body.stream;
-    let req = body.generation(&s, &meta)?;
+    let mut log = RequestLog::new(format!("msg_{}_{}", meta.created, meta.seq), &s.config);
+    let body: MessagesRequest = meta.read(request, &s).await.inspect_err(|e| log.error(e))?;
+    log.streaming = body.stream;
+    let req = body.generation(&s, &meta).inspect_err(|e| log.error(e))?;
     let sequences = req.stop_strings.clone();
-    let (snapshot, stream) = s.generate(req, meta.deadline).await?;
-    let mut message = json!({"id":format!("msg_{}_{}",meta.created,meta.seq),"type":"message","model":s.config.model_name,"role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"usage":usage(snapshot)});
-    if !streaming {
-        let (blocks, reason, t) = collect_blocks(stream).await?;
+    let (snapshot, stream) = s
+        .generate(req, meta.deadline)
+        .await
+        .inspect_err(|e| log.error(e))?;
+    log.snapshot = snapshot;
+    let mut message = json!({"id":log.id,"type":"message","model":s.config.model_name,"role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"usage":usage(snapshot)});
+    if !log.streaming {
+        let (blocks, reason, t) = collect_blocks(stream).await.inspect_err(|e| log.error(e))?;
         message["content"] = json!(
             blocks
                 .into_iter()
                 .map(|block| content(block, reason))
-                .collect::<Result<Vec<_>, _>>()?
+                .collect::<Result<Vec<_>, _>>()
+                .inspect_err(|e| log.error(e))?
         );
         let stop = stop(reason, &sequences);
         message["stop_reason"] = stop["stop_reason"].clone();
         message["stop_sequence"] = stop["stop_sequence"].clone();
         message["usage"] = usage(t);
+        log.record(200, Some(reason), t);
         return Ok(Json(message).into_response());
     }
     message["usage"]["output_tokens"] = json!(0);
@@ -224,6 +276,7 @@ pub(super) async fn messages(
                 }
                 Ok(BlockEvent::Done(i, _)) => ("content_block_stop", json!({"index":i})),
                 Ok(BlockEvent::Finished(reason, t)) => {
+                    log.record(200, Some(reason), t);
                     yield Ok(named_event(
                         "message_delta",
                         json!({"delta":stop(reason,&sequences),"usage":usage(t)}),
@@ -232,9 +285,10 @@ pub(super) async fn messages(
                     break;
                 }
                 Err(e) => {
+                    log.error(&e);
                     yield Ok(named_event(
                         "error",
-                        json!({"error":{"type":"api_error","message":e.to_string()}}),
+                        error_envelope(classify_error(&e).0, &e.to_string()),
                     ));
                     break;
                 }
