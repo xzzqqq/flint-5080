@@ -216,7 +216,7 @@ void DFlash2Runner::RunBlock(const ForwardDraftSpec* spec, DFlash2Capture* cap,
   auto filtered = layer.Take<uint16_t>(8 * H);
   auto ss = layer.Take<float>(8 * (H / 16));
   auto scores_workspace = static_cast<float*>(layer.rest.device_ptr);
-  const bool use_q4 = w.weights_q4 && !cap;
+  const bool use_q4 = w.weights_q4 && (!cap || !w.layers[0].q_proj_fp8.data);
   const bool fuse_norm = (w.weights_fp8 || w.weights_q4) && !cap;
   for (int i = 0; i < 5; ++i) {
     const auto& l = w.layers[i];

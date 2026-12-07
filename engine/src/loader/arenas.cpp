@@ -32,6 +32,7 @@ struct Binding {
   D dtype;
   Shape shape;
   std::function<void(const void*)> set;
+  bool streamed = false;
 };
 using Schema = std::unordered_map<std::string, Binding>;
 class Fields {
@@ -63,6 +64,20 @@ class Fields {
     packed = {.k = k, .n = n, .block_k = static_cast<uint16_t>(block)};
     Add(name, D::kF8E4M3, {n, k}, packed.data);
     Add(scale_name, D::kF32, {n, k / block}, packed.scale);
+  }
+  uint16_t ValidateFp8Only(const SafetensorsFile& file, const std::string& name, uint32_t n,
+                           uint32_t k) {
+    const auto scale_name = name + "_scale";
+    const auto* scales = file.Find(prefix_ + scale_name);
+    if (!scales || scales->dtype != D::kF32 || scales->shape.size() != 2 || scales->shape[0] != n ||
+        scales->shape[1] <= 0 || k % scales->shape[1] != 0)
+      throw std::runtime_error("invalid FP8 scale " + prefix_ + scale_name);
+    const auto block = k / scales->shape[1];
+    if (block != 64 && block != 128)
+      throw std::runtime_error("unsupported FP8 block size for " + prefix_ + name);
+    Insert(name, {D::kF8E4M3, {n, k}, {}, true});
+    Insert(scale_name, {D::kF32, {n, k / block}, {}, true});
+    return static_cast<uint16_t>(block);
   }
   void Matrix(const std::string& name, uint32_t k, uint32_t n, uint8_t k2, Exl3MatrixView& dst,
               bool segmented = false) {
@@ -187,7 +202,15 @@ Schema WeightSchema(const SafetensorsFile& file, ModelWeightsView& model, bool s
   return schema;
 }
 
-Schema DraftSchema(const SafetensorsFile& file, DraftWeightsView& w) {
+struct StreamQ4Spec {
+  std::string name;
+  uint32_t n, k;
+  uint16_t block_k;
+  Q4MatrixView* dst;
+};
+
+Schema DraftSchema(const SafetensorsFile& file, DraftWeightsView& w,
+                   std::vector<StreamQ4Spec>& streamed_q4) {
   Schema schema;
   Fields f(schema, "");
   w.weights_fp8 = IsFp8(file, "fc.weight");
@@ -200,25 +223,34 @@ Schema DraftSchema(const SafetensorsFile& file, DraftWeightsView& w) {
   f.Add("candidate_selector.predecessor_codebook", D::kBF16, {201024, 256}, w.predecessor);
   f.Add("candidate_selector.successor_codebook", D::kBF16, {201024, 256}, w.successor);
   for (int i = 0; i < 5; ++i) {
-    Fields layer(schema, "layers." + std::to_string(i) + ".");
+    const auto prefix = "layers." + std::to_string(i) + ".";
+    Fields layer(schema, prefix);
     auto& l = w.layers[i];
+    auto& ql = w.layers_q4[i];
+    auto stream_or_bf16 = [&](const std::string& rel, uint32_t n, uint32_t k, const void*& bf16,
+                              Q4MatrixView& q4_dst) {
+      if (!w.weights_fp8) {
+        layer.Add(rel, D::kBF16, {n, k}, bf16);
+      } else {
+        uint16_t blk = layer.ValidateFp8Only(file, rel, n, k);
+        streamed_q4.push_back({prefix + rel, n, k, blk, &q4_dst});
+      }
+    };
     layer.Add("attention_conv.base_kernel", D::kBF16, {2, 2, 2304}, l.attention_base);
     layer.Add("attention_conv.kernel_projection.weight", D::kBF16, {576, 2304}, l.attention_kernel);
     layer.Add("mlp_conv.base_kernel", D::kBF16, {2, 2, 2304}, l.mlp_base);
     layer.Add("mlp_conv.kernel_projection.weight", D::kBF16, {576, 2304}, l.mlp_kernel);
     layer.Add("input_layernorm.weight", D::kBF16, {2304}, l.input_layernorm);
     layer.Add("post_attention_layernorm.weight", D::kBF16, {2304}, l.post_attention_layernorm);
-    layer.Dense(file, "self_attn.q_proj.weight", 4096, 2304, w.weights_fp8, l.q_proj, l.q_proj_fp8);
+    stream_or_bf16("self_attn.q_proj.weight", 4096, 2304, l.q_proj, ql.q_proj);
     layer.Dense(file, "self_attn.k_proj.weight", 1024, 2304, w.weights_fp8, l.k_proj, l.k_proj_fp8);
     layer.Dense(file, "self_attn.v_proj.weight", 1024, 2304, w.weights_fp8, l.v_proj, l.v_proj_fp8);
-    layer.Dense(file, "self_attn.o_proj.weight", 2304, 4096, w.weights_fp8, l.o_proj, l.o_proj_fp8);
+    stream_or_bf16("self_attn.o_proj.weight", 2304, 4096, l.o_proj, ql.o_proj);
     layer.Add("self_attn.q_norm.weight", D::kBF16, {128}, l.q_norm);
     layer.Add("self_attn.k_norm.weight", D::kBF16, {128}, l.k_norm);
-    layer.Dense(file, "mlp.gate_proj.weight", 6912, 2304, w.weights_fp8, l.gate_proj,
-                l.gate_proj_fp8);
-    layer.Dense(file, "mlp.up_proj.weight", 6912, 2304, w.weights_fp8, l.up_proj, l.up_proj_fp8);
-    layer.Dense(file, "mlp.down_proj.weight", 2304, 6912, w.weights_fp8, l.down_proj,
-                l.down_proj_fp8);
+    stream_or_bf16("mlp.gate_proj.weight", 6912, 2304, l.gate_proj, ql.gate_proj);
+    stream_or_bf16("mlp.up_proj.weight", 6912, 2304, l.up_proj, ql.up_proj);
+    stream_or_bf16("mlp.down_proj.weight", 2304, 6912, l.down_proj, ql.down_proj);
   }
   return schema;
 }
@@ -243,7 +275,7 @@ void PlanWeights(const SafetensorsFile& file, ModelWeightsView& model, Schema sc
       size_t offset = Align(model.arena_bytes);
       plan.push_back({bytes, offset, std::move(binding.set)});
       model.arena_bytes = offset + bytes.size();
-    } else {
+    } else if (!binding.streamed) {
       uint32_t magic;
       std::memcpy(&magic, bytes.data(), sizeof(magic));
       if (magic != FLINT_EXL3_MUL1_MAGIC)
@@ -333,16 +365,15 @@ WeightsArena WeightsArena::Load(const std::filesystem::path& dir, cudaStream_t s
   PlanWeights(file, view, WeightSchema(file, view, segmented, attention), plan);
   view.mapped_tensor_count = file.tensors().size();
   std::optional<SafetensorsFile> draft;
+  std::vector<StreamQ4Spec> streamed_q4;
   if (!draft_dir.empty()) {
     view.config.draft = LoadDraftConfig(draft_dir / "config.json");
     view.config.has_draft = 1;
     draft.emplace(SafetensorsFile::Open(draft_dir / "model.safetensors"));
-    PlanWeights(*draft, view, DraftSchema(*draft, view.draft), plan);
+    PlanWeights(*draft, view, DraftSchema(*draft, view.draft, streamed_q4), plan);
     view.has_draft = 1;
     view.mapped_tensor_count += draft->tensors().size();
   }
-  const size_t table_offset = Align(view.arena_bytes);
-  view.arena_bytes = table_offset + kExpertCount * sizeof(Exl3ExpertDesc);
   const bool build_q2 = view.has_draft && (view.draft.unembed_fp8.n || view.unembed_fp8.n);
   size_t q2_data_off = 0, q2_scale_off = 0;
   if (build_q2) {
@@ -359,35 +390,45 @@ WeightsArena WeightsArena::Load(const std::filesystem::path& dir, cudaStream_t s
     Q4MatrixView* dst;
     size_t data_off, scale_off;
   };
+  struct StreamQ4Slot {
+    StreamQ4Spec spec;
+    size_t data_off, scale_off;
+  };
   std::vector<Q4Slot> q4_slots;
+  std::vector<StreamQ4Slot> stream_q4_slots;
   if (build_q4) {
-    auto add_q4 = [&](const Fp8MatrixView& src, Q4MatrixView& dst) {
+    auto alloc_q4 = [&](int n, int k) -> std::pair<size_t, size_t> {
       size_t d_off = Align(view.arena_bytes);
-      view.arena_bytes = d_off + flint_q4_data_bytes(int(src.n), int(src.k));
+      view.arena_bytes = d_off + flint_q4_data_bytes(n, k);
       size_t s_off = Align(view.arena_bytes);
-      view.arena_bytes = s_off + flint_q4_scale_bytes(int(src.n), int(src.k));
-      q4_slots.push_back({&src, &dst, d_off, s_off});
+      view.arena_bytes = s_off + flint_q4_scale_bytes(n, k);
+      return {d_off, s_off};
     };
     for (int i = 0; i < 5; ++i) {
       const auto& fl = view.draft.layers[i];
       auto& ql = view.draft.layers_q4[i];
-      add_q4(fl.q_proj_fp8, ql.q_proj);
-      add_q4(fl.k_proj_fp8, ql.k_proj);
-      add_q4(fl.v_proj_fp8, ql.v_proj);
-      add_q4(fl.o_proj_fp8, ql.o_proj);
-      add_q4(fl.gate_proj_fp8, ql.gate_proj);
-      add_q4(fl.up_proj_fp8, ql.up_proj);
-      add_q4(fl.down_proj_fp8, ql.down_proj);
+      auto [kd, ks] = alloc_q4(int(fl.k_proj_fp8.n), int(fl.k_proj_fp8.k));
+      q4_slots.push_back({&fl.k_proj_fp8, &ql.k_proj, kd, ks});
+      auto [vd, vs] = alloc_q4(int(fl.v_proj_fp8.n), int(fl.v_proj_fp8.k));
+      q4_slots.push_back({&fl.v_proj_fp8, &ql.v_proj, vd, vs});
+    }
+    for (const auto& s : streamed_q4) {
+      auto [d_off, s_off] = alloc_q4(int(s.n), int(s.k));
+      stream_q4_slots.push_back({s, d_off, s_off});
     }
   }
+  const size_t table_offset = Align(view.arena_bytes);
+  view.arena_bytes = table_offset + kExpertCount * sizeof(Exl3ExpertDesc);
   result.allocation_ = AllocateDeviceBuffer(view.arena_bytes);
   view.arena_base = result.allocation_.get();
   auto* base = static_cast<std::byte*>(view.arena_base);
   for (const auto& copy : plan) copy.set(base + copy.offset);
   const auto table = BuildExpertTable(view);
   view.expert_table = reinterpret_cast<const Exl3ExpertDesc*>(base + table_offset);
-  plan.push_back({std::as_bytes(std::span(table)), table_offset, {}});
   result.transfer_ms_ = Upload(plan, base, stream);
+  CheckCuda(cudaMemcpyAsync(base + table_offset, table.data(),
+                            table.size() * sizeof(Exl3ExpertDesc), cudaMemcpyHostToDevice, stream),
+            "upload expert table");
   if (build_q2) {
     const auto src = view.draft.unembed_fp8.data ? view.draft.unembed_fp8 : view.unembed_fp8;
     void* q2_data = base + q2_data_off;
@@ -406,7 +447,41 @@ WeightsArena WeightsArena::Load(const std::filesystem::path& dir, cudaStream_t s
       *slot.dst = {d_ptr, static_cast<const uint32_t*>(s_ptr), int32_t(slot.src->n),
                    int32_t(slot.src->k)};
     }
-    CheckCuda(cudaStreamSynchronize(stream), "sync draft q4");
+    if (!stream_q4_slots.empty()) {
+      size_t max_stage = 0;
+      for (const auto& sl : stream_q4_slots) {
+        size_t w_bytes = size_t(sl.spec.n) * sl.spec.k;
+        size_t s_bytes = size_t(sl.spec.n) * (sl.spec.k / sl.spec.block_k) * sizeof(float);
+        max_stage = std::max(max_stage, Align(w_bytes) + s_bytes);
+      }
+      auto stage = AllocateDeviceBuffer(max_stage);
+      auto* stage_base = static_cast<std::byte*>(stage.get());
+      for (const auto& sl : stream_q4_slots) {
+        const auto* wt = draft->Find(sl.spec.name);
+        const auto* st = draft->Find(sl.spec.name + "_scale");
+        auto wb = draft->Bytes(*wt);
+        auto sb = draft->Bytes(*st);
+        size_t s_off = Align(wb.size());
+        CheckCuda(cudaMemcpyAsync(stage_base, wb.data(), wb.size(), cudaMemcpyHostToDevice, stream),
+                  "stage draft fp8 weight");
+        CheckCuda(cudaMemcpyAsync(stage_base + s_off, sb.data(), sb.size(), cudaMemcpyHostToDevice,
+                                  stream),
+                  "stage draft fp8 scale");
+        Fp8MatrixView staged{.data = reinterpret_cast<const uint8_t*>(stage_base),
+                             .scale = reinterpret_cast<const float*>(stage_base + s_off),
+                             .k = sl.spec.k,
+                             .n = sl.spec.n,
+                             .block_k = sl.spec.block_k};
+        void* d_ptr = base + sl.data_off;
+        void* s_ptr = base + sl.scale_off;
+        CheckCuda(flint_q4_build_from_fp8(staged, d_ptr, s_ptr, stream), "build streamed draft q4");
+        *sl.spec.dst = {d_ptr, static_cast<const uint32_t*>(s_ptr), int32_t(sl.spec.n),
+                        int32_t(sl.spec.k)};
+      }
+      CheckCuda(cudaStreamSynchronize(stream), "sync streamed draft q4");
+    } else {
+      CheckCuda(cudaStreamSynchronize(stream), "sync draft q4");
+    }
     view.draft.weights_q4 = 1;
   }
   return result;
