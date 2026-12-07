@@ -172,7 +172,7 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
   auto rel_sink = [&](void* scratch, cudaStream_t stream) {
     CheckCuda(flint_attn_rel_sink_fused(
         {b.q, l.wr_du, l.attn_sink_proj, l.rel_l2_clip_scale, l.rel_logits_proj, bias, sink, t,
-         full, b.position, chunk_offset, b.d_pos},
+         full, b.position, chunk_offset, b.d_pos, b.tree},
         scratch, stream));
   };
   auto* overlap = dense_mma && small_bf16 ? b.dual : nullptr;
@@ -215,7 +215,8 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
                             .position = b.position,
                             .pos_offset = chunk_offset,
                             .full = full,
-                            .d_pos = b.d_pos};
+                            .d_pos = b.d_pos,
+                            .tree = b.tree};
     for (int j = 0; j < 2; ++j) {
       auto* input = j ? b.v : b.k;
       auto* projected = j ? projected_v : projected_k;
@@ -325,7 +326,8 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
     Nvfp4AttentionParams params{
         q,          ck,   cv,      sk,           sv,
         bias,       sink, gated,   partials,     t,
-        b.position, cap,  b.d_pos, chunk_offset, g.match_batched_reductions()};
+        b.position, cap,  b.d_pos, chunk_offset, g.match_batched_reductions(),
+        b.tree};
     CheckCuda(dense_input.fragments ? flint_attention_verify_nvfp4_prepared(params, dense_input, s)
               : inline_rel
                   ? flint_nvfp4_prefill_relative(params, l.rel_logits_proj, l.rel_l2_clip_scale, s)
@@ -334,7 +336,8 @@ void AttentionChunk(const Gemm& g, ScratchArenaView scratch, const LayerWeightsV
     auto [ck, cv, cap] = VisitKvCache(cache, b.visit);
     AttentionParams params{
         q,          ck,  cv,    bias,    sink, gated, partials,     t,
-        b.position, cap, !full, b.d_pos, k,    v,     chunk_offset, g.match_batched_reductions()};
+        b.position, cap, !full, b.d_pos, k,    v,     chunk_offset, g.match_batched_reductions(),
+        b.tree};
     CacheParams write{k, v, ck, cv, t, b.position, cap, !full, b.d_pos, chunk_offset};
     if (!full && dense_mma && t == 8 && b.kv_trace && b.dual && splits > 1) {
       CheckCuda(flint_swa_verify_partials(params, splits, s));
@@ -402,7 +405,7 @@ void Attention(const Gemm& g, ScratchArenaView scratch, const LayerWeightsView& 
         g, scratch, l, cache,
         {static_cast<const uint16_t*>(b.q) + offset, static_cast<const uint16_t*>(b.k) + offset,
          static_cast<const uint16_t*>(b.v) + offset, static_cast<uint16_t*>(b.y) + offset, count,
-         b.position + row, b.visit, b.d_pos, b.kv_trace, b.dual, conv},
+         b.position + row, b.visit, b.d_pos, b.kv_trace, b.dual, conv, b.tree},
         full, row, small_bf16);
     if (b.output_conv && !conv) CheckCuda(flint_fused_sublayer_sconv(chunk, g.stream()));
     row += count;
@@ -410,7 +413,7 @@ void Attention(const Gemm& g, ScratchArenaView scratch, const LayerWeightsView& 
 }
 void GroupedMoe(cudaStream_t stream, ScratchWorkspace ws, const ExpertProjection* experts,
                 const void* x, void* y, const int* ids, const float* weights, int t, bool use_mma,
-                bool packed, const MoeConvParams* conv) {
+                bool packed, const MoeConvParams* conv, bool fp8_prefill) {
   using namespace model;
   const int rows = t * kTopKExperts;
   const int tile_rows = use_mma ? flint_moe_mma_tile_rows(t) : flint_exl3_grouped_gemm_tile_rows();
@@ -439,7 +442,7 @@ void GroupedMoe(cudaStream_t stream, ScratchWorkspace ws, const ExpertProjection
     CheckCuda(flint_moe_mma_layout(
         {experts, group.tile_expert, group.tile_begin, group.tile_end, group.num_tiles,
          group.grouped_source, x, y, kHiddenSize, kHiddenSize, parts},
-        experts + kNumExperts, weights, rotated, group, stream, conv));
+        experts + kNumExperts, weights, rotated, group, stream, conv, fp8_prefill));
     return;
   }
   CheckCuda(flint_moe_group_tokens(group, stream));
@@ -546,7 +549,8 @@ void RunMessageGate(const Gemm& g, ScratchArenaView w, const ControllerWeightsVi
 }
 bool RunSparseMoeBlock(const Gemm& g, ScratchArenaView w, const LayerWeightsView& l, const void* x,
                        void* y, int t, const ExpertProjection* experts, float* logits, int* ids,
-                       float* weights, int* capture_ids, const MoeConvParams* conv) {
+                       float* weights, int* capture_ids, const MoeConvParams* conv,
+                       bool fp8_prefill) {
   if (!experts) throw std::invalid_argument("missing expert projection table");
   ScratchWorkspace ws(w);
   // Matched reductions must use the same accumulation path at every batch width.
@@ -641,7 +645,8 @@ bool RunSparseMoeBlock(const Gemm& g, ScratchArenaView w, const LayerWeightsView
     }
     GroupedMoe(g.stream(), ws, experts, static_cast<const uint16_t*>(x) + offset, out,
                ids + size_t(row) * model::kTopKExperts, weights + size_t(row) * model::kTopKExperts,
-               count, use_grouped_mma, l.gate_up_proj[0].trellis_segmented, fused_conv);
+               count, use_grouped_mma, l.gate_up_proj[0].trellis_segmented, fused_conv,
+               fp8_prefill && count > 32);
     if (conv && !fused_conv) {
       ConvParams params{out,   chunk.weight,       nullptr,    chunk.state, out,
                         count, model::kHiddenSize, FLINT_BF16, FLINT_BF16};

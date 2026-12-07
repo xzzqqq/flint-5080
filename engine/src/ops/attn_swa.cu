@@ -41,7 +41,8 @@ __global__ void Flash(Params p, int first) {
   int first_tile = tile_begin / kKeyTile;
   int start = (first_tile + (split - first_tile % splits + splits) % splits) * kKeyTile;
   int end = tile_end;
-  int pos = base + row;
+  int q_depth = (!draft && p.tree && row < p.tokens) ? int(p.tree->depth[row]) : row;
+  int pos = base + q_depth;
   int begin = sliding ? max(0, pos + 1 - window) : tile_begin;
 
   bool active = row < p.tokens;
@@ -73,8 +74,21 @@ __global__ void Flash(Params p, int first) {
       __syncthreads();
       if (active) {
         int lo = max(0, begin - key_tile);
-        int hi = draft ? count : min(count, pos - key_tile + 1);
+        int hi = (draft || (!draft && p.tree)) ? count : min(count, pos - key_tile + 1);
         for (int j = lo; j < hi; ++j) {
+          int key = key_tile + j;
+          int tree_dist = pos - key;
+          if constexpr (!draft) {
+            if (p.tree) {
+              if (key >= base) {
+                int k_tok = key - base;
+                if (!((p.tree->mask[row] >> k_tok) & 1)) continue;
+                tree_dist = q_depth - int(p.tree->depth[k_tok]);
+              } else if (tree_dist < 0) {
+                continue;
+              }
+            }
+          }
           Channels k = reinterpret_cast<const Channels*>(keys[j])[lane];
           float dot = 0.f;
 #pragma unroll
@@ -87,7 +101,7 @@ __global__ void Flash(Params p, int first) {
             if constexpr (draft) {
               score = dot * scale;
             } else {
-              int dist = pos - (key_tile + j);
+              int dist = tree_dist;
               float bias = dist < 1024 ? Get(p.rel, query * 1024 + dist) : 0.f;
               score = Round(Round(Round(dot) * scale) + bias);
             }
@@ -206,7 +220,7 @@ __device__ void StageSwaTile(SwaTile<Keys>& tile, AttentionParams p, int start, 
 }
 
 // Warps 0/2 and 1/3 process the same query rows and disjoint 64-channel PV halves.
-template <bool draft>
+template <bool draft, bool Tree = false>
 __global__ void SwaDecodeMma(AttentionParams p) {
   constexpr int Keys = 16, Columns = 8;
   constexpr int heads = draft ? 4 : 3;
@@ -230,7 +244,14 @@ __global__ void SwaDecodeMma(AttentionParams p) {
     }
     return;
   }
+  uint32_t packed_depths = 0x00fac688u;
+  if constexpr (!draft && Tree) {
+    packed_depths = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) packed_depths |= (uint32_t(p.tree->depth[i]) & 7u) << (3 * i);
+  }
   int query[2], pos[2];
+  uint8_t qmask[2];
   float peak[2], denom[2];
   FragA q[8]{};
   int column_base = (threadIdx.x / 64) * Columns;
@@ -238,7 +259,9 @@ __global__ void SwaDecodeMma(AttentionParams p) {
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     int qr = row + r * 8;
-    pos[r] = base + qr / heads;
+    int tok = qr / heads;
+    pos[r] = base + ((!draft && Tree && qr < rows) ? int(p.tree->depth[tok]) : tok);
+    qmask[r] = (!draft && Tree && qr < rows) ? p.tree->mask[tok] : 0xffu;
     query[r] = (qr / heads * 8 + kv) * heads + qr % heads;
     bool valid = qr < rows;
     bool sink = !draft && valid && split == 0;
@@ -273,6 +296,7 @@ __global__ void SwaDecodeMma(AttentionParams p) {
 #pragma unroll
       for (int k = 0; k < 8; ++k) MmaBf16(scores[n], q[k], {{key[k * 8], key[k * 8 + 4]}});
     }
+    const bool tree_tile = (!draft && Tree) && (start + Keys > base);
     float old[2];
     FragA prob;
 #pragma unroll
@@ -282,9 +306,22 @@ __global__ void SwaDecodeMma(AttentionParams p) {
       for (int n = 0; n < 2; ++n) {
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-          int key = start + n * 8 + pair * 2 + j, dist = pos[r] - key;
+          int key = start + n * 8 + pair * 2 + j;
+          int dist = pos[r] - key;
+          bool masked = row + 8 * r >= rows || key >= end;
+          if constexpr (!draft && Tree) {
+            if (tree_tile && key >= base && key < end) {
+              int k_tok = key - base;
+              masked = masked || !((qmask[r] >> k_tok) & 1);
+              dist = (pos[r] - base) - int((packed_depths >> (3 * k_tok)) & 7u);
+            } else {
+              masked = masked || dist >= window || dist < 0;
+            }
+          } else {
+            masked = masked || dist >= window || (!draft && dist < 0);
+          }
           float& x = scores[n].x[2 * r + j];
-          if (row + 8 * r >= rows || key >= end || dist >= window || (!draft && dist < 0))
+          if (masked)
             x = -CUDART_INF_F;
           else if constexpr (draft)
             x *= 0.08838834764831845f;
@@ -620,9 +657,12 @@ int LaunchFlash(Params p, int first, int splits, void* stream) {
   int rows = p.tokens < kQueryTile ? p.tokens : kQueryTile;
   dim3 grid(8, (p.tokens + kQueryTile - 1) / kQueryTile, splits);
   constexpr int group = mode == Mode::Draft ? 4 : 3;
-  if (mode != Mode::Prewritten && p.sliding && p.tokens >= 2 && p.tokens <= 8 && splits > 1 &&
+  if (mode != Mode::Prewritten && p.sliding && p.tokens >= 1 && p.tokens <= 8 && splits > 1 &&
       !first && !p.match_batched_reductions)
-    SwaDecodeMma<mode == Mode::Draft><<<dim3(8, 1, splits), 128, 0, s>>>(p);
+    if (mode == Mode::Target && p.tree)
+      SwaDecodeMma<false, true><<<dim3(8, 1, splits), 128, 0, s>>>(p);
+    else
+      SwaDecodeMma<mode == Mode::Draft, false><<<dim3(8, 1, splits), 128, 0, s>>>(p);
   else
     Flash<mode><<<grid, rows * group * 32, 0, s>>>(p, first);
   auto status = cudaGetLastError();
@@ -646,7 +686,11 @@ int flint_swa_verify_partials(AttentionParams p, int splits, void* stream) {
   if (p.tokens != 8 || !p.sliding || !p.scores || !p.k_new || !p.v_new || splits <= 1 ||
       splits > kMaxSplits || p.match_batched_reductions)
     return cudaErrorInvalidValue;
-  SwaDecodeMma<false><<<dim3(8, 1, splits), 128, 0, static_cast<cudaStream_t>(stream)>>>(p);
+  if (p.tree)
+    SwaDecodeMma<false, true><<<dim3(8, 1, splits), 128, 0, static_cast<cudaStream_t>(stream)>>>(p);
+  else
+    SwaDecodeMma<false, false>
+        <<<dim3(8, 1, splits), 128, 0, static_cast<cudaStream_t>(stream)>>>(p);
   return cudaGetLastError();
 }
 int flint_swa_verify_combine(AttentionParams p, int splits, DenseAttentionInput dst, void* stream) {

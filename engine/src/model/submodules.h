@@ -5,6 +5,7 @@
 #include "ops/loop_res_ops.h"
 #include "ops/moe_ops.h"
 #include "ops/sconv_ops.h"
+#include "ops/spec_tree.h"
 namespace flint {
 // FP32 accumulation and output for C = A @ B^T.
 void RunFp32Linear(const Gemm&, ScratchArenaView, const void* x, FlintType input,
@@ -24,6 +25,7 @@ struct AttentionBatch {
   float* kv_trace{};
   DualStream* dual{};
   const FusedSublayerSconvParams* output_conv{};
+  const SpecTreeMeta* tree{};
 };
 void RunSlidingAttention(const Gemm&, ScratchArenaView, const LayerWeightsView&,
                          const KvStateArenaView&, AttentionBatch);
@@ -34,7 +36,8 @@ void RunFullAttention(const Gemm&, ScratchArenaView, const LayerWeightsView&,
 bool RunSparseMoeBlock(const Gemm&, ScratchArenaView, const LayerWeightsView&, const void* x,
                        void* y, int tokens, const ExpertProjection* experts,
                        float* logits = nullptr, int* ids = nullptr, float* weights = nullptr,
-                       int* capture_ids = nullptr, const MoeConvParams* conv = nullptr);
+                       int* capture_ids = nullptr, const MoeConvParams* conv = nullptr,
+                       bool fp8_prefill = false);
 void RunBlockResidual(const Gemm&, ScratchArenaView, ResidualParams);
 struct PrefillMessage {
   const void *prepared, *block, *hidden;

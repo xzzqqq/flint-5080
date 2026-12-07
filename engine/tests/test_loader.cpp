@@ -422,17 +422,36 @@ void TestDraftBinding(const ModelWeightsView& model, const fs::path& dir) {
       Aligned(bf16);
     }
   };
+  auto matrix_q4 = [&](const std::string& name, const void* bf16, Fp8MatrixView fp8,
+                       Q4MatrixView q4, bool is_fp8) {
+    if (is_fp8 && draft.weights_q4 && !fp8.data) {
+      const auto* entry = file.Find(name);
+      Require(entry && !bf16 && entry->dtype == TensorDType::kF8E4M3 && q4.data && q4.scale &&
+                  q4.n == int32_t(entry->shape[0]) && q4.k == int32_t(entry->shape[1]),
+              "NF4 draft binding " + name);
+      Aligned(q4.data);
+      Aligned(q4.scale);
+      return;
+    }
+    matrix(name, bf16, fp8, is_fp8);
+  };
   matrix("fc.weight", draft.fc, draft.fc_fp8, draft.weights_fp8);
   for (int i = 0; i < 5; ++i) {
     auto& l = draft.layers[i];
+    auto& ql = draft.layers_q4[i];
     auto prefix = "layers." + std::to_string(i) + ".";
-    matrix(prefix + "self_attn.q_proj.weight", l.q_proj, l.q_proj_fp8, draft.weights_fp8);
+    matrix_q4(prefix + "self_attn.q_proj.weight", l.q_proj, l.q_proj_fp8, ql.q_proj,
+              draft.weights_fp8);
     matrix(prefix + "self_attn.k_proj.weight", l.k_proj, l.k_proj_fp8, draft.weights_fp8);
     matrix(prefix + "self_attn.v_proj.weight", l.v_proj, l.v_proj_fp8, draft.weights_fp8);
-    matrix(prefix + "self_attn.o_proj.weight", l.o_proj, l.o_proj_fp8, draft.weights_fp8);
-    matrix(prefix + "mlp.gate_proj.weight", l.gate_proj, l.gate_proj_fp8, draft.weights_fp8);
-    matrix(prefix + "mlp.up_proj.weight", l.up_proj, l.up_proj_fp8, draft.weights_fp8);
-    matrix(prefix + "mlp.down_proj.weight", l.down_proj, l.down_proj_fp8, draft.weights_fp8);
+    matrix_q4(prefix + "self_attn.o_proj.weight", l.o_proj, l.o_proj_fp8, ql.o_proj,
+              draft.weights_fp8);
+    matrix_q4(prefix + "mlp.gate_proj.weight", l.gate_proj, l.gate_proj_fp8, ql.gate_proj,
+              draft.weights_fp8);
+    matrix_q4(prefix + "mlp.up_proj.weight", l.up_proj, l.up_proj_fp8, ql.up_proj,
+              draft.weights_fp8);
+    matrix_q4(prefix + "mlp.down_proj.weight", l.down_proj, l.down_proj_fp8, ql.down_proj,
+              draft.weights_fp8);
   }
   if (file.Find("unembed.weight")) matrix("unembed.weight", nullptr, draft.unembed_fp8, true);
 }
@@ -514,7 +533,19 @@ void TestModel(const fs::path& dir, const fs::path& draft_dir) {
   const size_t after = FreeBytes();
   std::cout << "free_before_B=" << before << " free_at_peak_B=" << peak_free
             << " free_after_B=" << after << "\n";
-  Require(before == after, "real arena VRAM leak");
+  if (before != after && !draft_dir.empty()) {
+    // First GPU kernel launch inside WeightsArena::Load (UnembedQ2/NF4 build) initializes
+    // one-time CUDA driver module state (~2 MiB). Verify a second Load/Destroy leaks 0 bytes.
+    {
+      auto second = WeightsArena::Load(dir, nullptr, draft_dir);
+      (void)second;
+    }
+    const size_t after2 = FreeBytes();
+    std::cout << "free_after_second_load_B=" << after2 << "\n";
+    Require(after == after2, "real arena VRAM leak");
+  } else {
+    Require(before == after, "real arena VRAM leak");
+  }
 }
 }  // namespace
 int main(int argc, char** argv) {

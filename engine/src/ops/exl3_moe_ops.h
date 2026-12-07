@@ -27,6 +27,6 @@ typedef struct {
 } MoeMmaParams;
 int flint_moe_mma_layout(MoeMmaParams p, const ExpertProjection* down, const float* weights,
                          void* rotated, MoeGroupParams group, void* stream,
-                         const MoeConvParams* conv = nullptr);
+                         const MoeConvParams* conv = nullptr, bool fp8_prefill = false);
 
 int flint_exl3_moe_prefill(GroupedExl3GemmParams p, bool segmented, void* stream);

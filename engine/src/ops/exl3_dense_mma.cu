@@ -414,8 +414,11 @@ __global__ void DenseFinishConv(DenseMmaParams p, FusedSublayerSconvParams conv)
     for (int k = 0; k < 4; ++k)
       w[k] = float(static_cast<const B*>(conv.conv.weight)[4 * (col + j) + k]);
     float x = float(raw.v[j]);
-    float y = float(flint::sconv::Convolve(
-        {previous(row - 3, j), previous(row - 2, j), previous(row - 1, j)}, x, w, false));
+    int a0 = conv.tree ? int(conv.tree->anc[row][0]) : row - 3;
+    int a1 = conv.tree ? int(conv.tree->anc[row][1]) : row - 2;
+    int a2 = conv.tree ? int(conv.tree->anc[row][2]) : row - 1;
+    float y = float(
+        flint::sconv::Convolve({previous(a0, j), previous(a1, j), previous(a2, j)}, x, w, false));
     conv.partial[i + j] = conv.saved_block ? y : y + float(hidden.v[j]);
     conv.conv.trace[(3 + row) * width + col + j] = x;
     if (row < 3) conv.conv.trace[i + j] = conv.conv.state[i + j];
@@ -441,7 +444,8 @@ __global__ void DenseFinishQkv(DenseMmaParams p, FusedQkvPrepParams prep) {
     float scale = 1.f;
     if (prep.full) {
       int pos = prep.d_pos ? *prep.d_pos + prep.pos_offset : prep.position;
-      scale += 0.1f * logf(fmaxf(1.f, (pos + t + 1) / 8192.f));
+      int d = prep.tree ? int(prep.tree->depth[t]) : t;
+      scale += 0.1f * logf(fmaxf(1.f, (pos + d + 1) / 8192.f));
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j)
@@ -474,8 +478,11 @@ __global__ void DenseFinishQkv(DenseMmaParams p, FusedQkvPrepParams prep) {
     float raw = float(a.v[j]);
     if (t < 3) conv.trace[t * 1024 + col + j] = conv.state[t * 1024 + col + j];
     conv.trace[(3 + t) * 1024 + col + j] = raw;
-    x[j] = float(flint::sconv::Convolve({sample(t - 3, j), sample(t - 2, j), sample(t - 1, j)}, raw,
-                                        w, prep.full));
+    int a0 = prep.tree ? int(prep.tree->anc[t][0]) : t - 3;
+    int a1 = prep.tree ? int(prep.tree->anc[t][1]) : t - 2;
+    int a2 = prep.tree ? int(prep.tree->anc[t][2]) : t - 1;
+    x[j] = float(
+        flint::sconv::Convolve({sample(a0, j), sample(a1, j), sample(a2, j)}, raw, w, prep.full));
   }
   float ss = flint::sconv::SumSquares(x);
   float scale = kv ? rsqrtf(__fadd_rn(ss * (1.f / 128.f), 1e-6f)) : flint::sconv::ClipScale(ss);

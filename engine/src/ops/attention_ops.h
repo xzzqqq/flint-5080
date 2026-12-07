@@ -1,6 +1,8 @@
 #pragma once
 #include <stdint.h>
 
+#include "spec_tree.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -46,6 +48,11 @@ typedef struct {
   const int32_t* d_pos;
   int pos_offset;
   int match_batched_reductions;  // Use the verify reduction for diagnostic single-row decode.
+#ifdef __cplusplus
+  const SpecTreeMeta* tree = nullptr;
+#else
+  const SpecTreeMeta* tree;
+#endif
 } Nvfp4AttentionParams;
 
 int flint_kv_cache_write_nvfp4(Nvfp4CacheParams p, void* cuda_stream);
@@ -74,6 +81,11 @@ typedef struct {
 #endif
   int pos_offset;
   int match_batched_reductions;  // Keep the same target reduction across verify widths.
+#ifdef __cplusplus
+  const SpecTreeMeta* tree = nullptr;
+#else
+  const SpecTreeMeta* tree;
+#endif
 } AttentionParams;
 typedef struct {
   const void *x, *gate;

@@ -180,7 +180,8 @@ __global__ void Nvfp4DecodeT1(Nvfp4AttentionParams p) {
 // Warp (q, k) owns 16 GQA rows and 32 keys. In an m16n8 accumulator each
 // quad holds two rows eight apart, with a pair of adjacent columns per lane.
 // These same score registers supply the A fragments of the two PV products.
-__global__ __maxnreg__(112) void Nvfp4DecodeMma(Nvfp4AttentionParams p) {
+template <bool Tree>
+__global__ __maxnreg__(128) void Nvfp4DecodeMma(Nvfp4AttentionParams p) {
   // Once both stages drain, reuse their storage to merge the second key half.
   __shared__ union {
     PackedTile stage[2];
@@ -197,6 +198,7 @@ __global__ __maxnreg__(112) void Nvfp4DecodeMma(Nvfp4AttentionParams p) {
   // Three 8-row panels hold the 24 real rows. The fourth panel of the MMA
   // shape never contributes to output; reusing panel one there costs no storage.
   __shared__ uint2 qpanel[8][3][32];
+
   if (warp < 3) {
     int qr = warp * 8 + group, query = QueryIndex(qr);
 #pragma unroll
@@ -223,8 +225,10 @@ __global__ __maxnreg__(112) void Nvfp4DecodeMma(Nvfp4AttentionParams p) {
   auto tiles = [&](auto near, int end) {
     for (; start < end; start += stride, stage ^= 1) {
       // An empty commit for the final iteration preserves the wait_group 1 invariant.
-      if (start + stride < length)
-        StageTile<128>(sm.stage[stage ^ 1], p, start + stride, length);
+      if (start + stride + 64 <= length)
+        StageTile<128, true>(sm.stage[stage ^ 1], p, start + stride, length);
+      else if (start + stride < length)
+        StageTile<128, false>(sm.stage[stage ^ 1], p, start + stride, length);
       else
         asm volatile("cp.async.commit_group;" ::: "memory");
       asm volatile("cp.async.wait_group 1;" ::: "memory");
@@ -232,14 +236,22 @@ __global__ __maxnreg__(112) void Nvfp4DecodeMma(Nvfp4AttentionParams p) {
       auto& t = sm.stage[stage];
       FragC scores[4]{};
 #pragma unroll 1
-      for (int k = 0; k < 8; ++k) {
-        uint2 a = qpanel[k][2 * (warp % 2)][lane], b = qpanel[k][1][lane];
-        FragA q{{a.x, b.x, a.y, b.y}};
+      for (int kp = 0; kp < 4; ++kp) {
+        const int k0 = kp * 2, k1 = k0 + 1;
+        uint2 a0 = qpanel[k0][2 * (warp % 2)][lane], b0 = qpanel[k0][1][lane];
+        uint2 a1 = qpanel[k1][2 * (warp % 2)][lane], b1 = qpanel[k1][1][lane];
+        FragA q0{{a0.x, b0.x, a0.y, b0.y}};
+        FragA q1{{a1.x, b1.x, a1.y, b1.y}};
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
           int key = half * 32 + n * 8 + group;
-          FragB b = KeyFragment(t, key, k, pair);
-          Mma(scores[n], q, b);
+          unsigned sp = ScaleTwo(*reinterpret_cast<const uint16_t*>(&t.sk[key][k0]));
+          unsigned s0 = __byte_perm(sp, sp, 0x1010u);
+          unsigned s1 = __byte_perm(sp, sp, 0x3232u);
+          FragB kb0, kb1;
+          KeyFragmentPair(t, key, kp, pair, s0, s1, kb0, kb1);
+          Mma(scores[n], q0, kb0);
+          Mma(scores[n], q1, kb1);
         }
       }
       float old[2];
@@ -255,11 +267,27 @@ __global__ __maxnreg__(112) void Nvfp4DecodeMma(Nvfp4AttentionParams p) {
             s *= kDotScale;
             if constexpr (decltype(near)::value) {
               int key = start + half * 32 + n * 8 + pair * 2 + j;
-              int dist = base + qr / 3 - key;
-              if (dist < 0 || qr >= p.tokens * 3)
-                s = -CUDART_INF_F;
-              else if (dist < 1024)
-                s += Get(p.rel, QueryIndex(qr) * 1024 + dist) * kLog2e;
+              if constexpr (!Tree) {
+                int dist = base + qr / 3 - key;
+                if (dist < 0 || qr >= p.tokens * 3)
+                  s = -CUDART_INF_F;
+                else if (dist < 1024)
+                  s += Get(p.rel, QueryIndex(qr) * 1024 + dist) * kLog2e;
+              } else {
+                int tok = qr / 3;
+                int qd = qr < p.tokens * 3 ? int(__ldg(&p.tree->depth[tok])) : tok;
+                int dist = base + qd - key;
+                bool masked = qr >= p.tokens * 3 || key >= length || dist < 0;
+                if (key >= base && key < length) {
+                  int k_tok = key - base;
+                  masked = qr >= p.tokens * 3 || !((__ldg(&p.tree->mask[tok]) >> k_tok) & 1u);
+                  dist = qd - int(__ldg(&p.tree->depth[k_tok]));
+                }
+                if (masked)
+                  s = -CUDART_INF_F;
+                else if (dist < 1024)
+                  s += Get(p.rel, QueryIndex(qr) * 1024 + dist) * kLog2e;
+              }
             }
             next = fmaxf(next, s);
           }
@@ -356,8 +384,10 @@ int ForwardNvfp4(Nvfp4AttentionParams p, DenseAttentionInput dst, void* s,
     LaunchNvfp4Prefill(p, splits, stream, table, rel_scale);
   else if (p.tokens == 1 && !p.match_batched_reductions)
     Nvfp4DecodeT1<<<dim3(8, 1, splits), 256, 0, stream>>>(p);
+  else if (p.tree)
+    Nvfp4DecodeMma<true><<<dim3(8, 1, splits), 128, 0, stream>>>(p);
   else
-    Nvfp4DecodeMma<<<dim3(8, 1, splits), 128, 0, stream>>>(p);
+    Nvfp4DecodeMma<false><<<dim3(8, 1, splits), 128, 0, stream>>>(p);
   auto status = cudaGetLastError();
   if (status || splits == 1) return status;
   if (dst.fragments)

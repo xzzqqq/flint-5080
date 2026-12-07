@@ -120,6 +120,52 @@ __global__ void Greedy(const ForwardDraftResult* draft, const int* target,
   out->tokens[r] = target[r];
 }
 
+__global__ void GreedyTree(const ForwardDraftResult* draft, const int* target,
+                           const SpecVerifyInput* in, SpecVerifyOutput* out,
+                           const SpecTreeMeta* tree, SpecAcceptPath* path, int len) {
+  *out = {};
+  out->next_seed = in->seed;
+  if (in->temperature != 0 || in->verify_len != len) {
+    out->error_code = SPEC_VERIFY_INVALID_PARAM;
+    if (path) {
+      for (int i = 0; i < 8; ++i) path->nodes[i] = int8_t(i);
+      path->final_anc[0] = -3;
+      path->final_anc[1] = -2;
+      path->final_anc[2] = -1;
+      path->is_linear = 1;
+    }
+    return;
+  }
+  if (path) {
+    for (int i = 0; i < 8; ++i) path->nodes[i] = 0;
+    path->nodes[0] = 0;
+  }
+  int acc = 0, cur = 0;
+  while (acc + 1 < len) {
+    int pred = target[cur];
+    int next = -1;
+    for (int j = cur + 1; j < len; ++j) {
+      if (tree->parent[j] == cur && draft->draft_ids[j - 1] == pred) {
+        next = j;
+        break;
+      }
+    }
+    if (next < 0) break;
+    out->tokens[acc] = pred;
+    ++acc;
+    if (path) path->nodes[acc] = int8_t(next);
+    cur = next;
+  }
+  out->accepted_draft_count = acc;
+  out->tokens[acc] = target[cur];
+  if (path) {
+    path->final_anc[2] = int8_t(cur);
+    path->final_anc[1] = tree->anc[cur][2];
+    path->final_anc[0] = tree->anc[cur][1];
+    path->is_linear = tree->is_linear;
+  }
+}
+
 __device__ float Weight(float x, float maximum, float temperature) {
   if (!isfinite(x)) return 0;
   float d = x - maximum;
@@ -375,5 +421,23 @@ int flint_spec_verify_accept(const ForwardDraftResult* draft, const int* argmax,
   Accept<<<1, 1, 0, s>>>(draft, in, out, w, len, vocab);
   WinningMass<<<tiles, kTile, 0, s>>>(draft, out, w, len, vocab);
   Sample<<<1, 1, 0, s>>>(out, w, len, vocab, tiles);
+  return cudaGetLastError();
+}
+
+int flint_spec_verify_accept_tree(const ForwardDraftResult* draft, const int* argmax,
+                                  const float* logits, const SpecVerifyInput* in,
+                                  SpecVerifyOutput* out, const SpecTreeMeta* tree,
+                                  SpecAcceptPath* path, void* scratch, size_t bytes, int len,
+                                  int vocab, SpecSampleMode mode, void* stream) {
+  if (!tree || !path || mode != SPEC_SAMPLE_GREEDY)
+    return flint_spec_verify_accept(draft, argmax, logits, in, out, scratch, bytes, len, vocab,
+                                    mode, stream);
+  auto s = static_cast<cudaStream_t>(stream);
+  if (!out) return cudaErrorInvalidValue;
+  if (!Shape(len, vocab) || !draft || !in || !argmax) {
+    Invalid<<<1, 1, 0, s>>>(out);
+    return cudaGetLastError();
+  }
+  GreedyTree<<<1, 1, 0, s>>>(draft, argmax, in, out, tree, path, len);
   return cudaGetLastError();
 }

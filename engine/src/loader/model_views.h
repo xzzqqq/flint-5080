@@ -4,7 +4,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ops/dflash2_q4_ops.h"
 #include "ops/fp8_matrix.h"
+#include "ops/unembed_q2_ops.h"
 
 enum {
   FLINT_NUM_PHYSICAL_LAYERS = 24,
@@ -80,11 +82,17 @@ typedef struct DraftLayerWeightsView {
   Fp8MatrixView q_proj_fp8, k_proj_fp8, v_proj_fp8, o_proj_fp8, gate_proj_fp8, up_proj_fp8,
       down_proj_fp8;
 } DraftLayerWeightsView;
+typedef struct DraftLayerQ4WeightsView {
+  Q4MatrixView q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj;
+} DraftLayerQ4WeightsView;
 typedef struct DraftWeightsView {
   const void *fc, *hidden_norm, *norm, *projection, *predecessor, *successor;
   DraftLayerWeightsView layers[5];
   Fp8MatrixView fc_fp8, unembed_fp8;
   uint8_t weights_fp8;
+  UnembedQ2View unembed_q2;
+  DraftLayerQ4WeightsView layers_q4[5];
+  uint8_t weights_q4;
 } DraftWeightsView;
 
 typedef struct ModelWeightsView {
