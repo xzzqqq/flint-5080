@@ -9,6 +9,7 @@
 #include "model/inkling2_forward.h"
 #include "ops/dflash2_fp8_ops.h"
 #include "ops/dflash2_mma_ops.h"
+#include "ops/dflash2_q4_ops.h"
 #include "ops/norm_ops.h"
 #include "ops/spec_rollback.h"
 #include "ops/unembed_fp8_ops.h"
@@ -215,26 +216,32 @@ void DFlash2Runner::RunBlock(const ForwardDraftSpec* spec, DFlash2Capture* cap,
   auto filtered = layer.Take<uint16_t>(8 * H);
   auto ss = layer.Take<float>(8 * (H / 16));
   auto scores_workspace = static_cast<float*>(layer.rest.device_ptr);
-  const bool fuse_norm = w.weights_fp8 && !cap;
+  const bool use_q4 = w.weights_q4 && !cap;
+  const bool fuse_norm = (w.weights_fp8 || w.weights_q4) && !cap;
   for (int i = 0; i < 5; ++i) {
     const auto& l = w.layers[i];
+    const auto& ql = w.layers_q4[i];
     if (fuse_norm && i)
       CheckCuda(flint_dflash2_conv_pre_norm(l.input_layernorm, ss, x, l.attention_kernel,
                                             l.attention_base, delta, filtered, s));
     else
       CheckCuda(
           flint_dflash2_conv_pre(h, l.attention_kernel, l.attention_base, delta, filtered, s));
-    CheckCuda(w.weights_fp8
+    CheckCuda(use_q4 ? flint_dflash2_qkv_q4(filtered, ql.q_proj, ql.k_proj, ql.v_proj, l.q_norm,
+                                            l.k_norm, q, k, Cache(i), d_ctx, s)
+              : w.weights_fp8
                   ? flint_dflash2_qkv_fp8(filtered, l.q_proj_fp8, l.k_proj_fp8, l.v_proj_fp8,
                                           l.q_norm, l.k_norm, q, k, Cache(i), d_ctx, s)
                   : flint_dflash2_qkv(filtered, l.q_proj, l.k_proj, l.v_proj, l.q_norm, l.k_norm, q,
                                       k, Cache(i), d_ctx, s));
     CheckCuda(flint_dflash2_block_attention(Cache(i), q, gate, scores_workspace, layer.rest.bytes,
                                             0, s, d_ctx));
-    CheckCuda(w.weights_fp8 ? flint_dflash2_conv_post_fp8(gate, l.o_proj_fp8, false,
-                                                          l.attention_base, delta, x, ss, s)
-                            : flint_dflash2_conv_post(gate, l.o_proj, false, l.attention_base,
-                                                      delta, x, ss, s));
+    CheckCuda(use_q4 ? flint_dflash2_conv_post_q4(gate, ql.o_proj, false, l.attention_base, delta,
+                                                  x, ss, s)
+              : w.weights_fp8 ? flint_dflash2_conv_post_fp8(gate, l.o_proj_fp8, false,
+                                                            l.attention_base, delta, x, ss, s)
+                              : flint_dflash2_conv_post(gate, l.o_proj, false, l.attention_base,
+                                                        delta, x, ss, s));
     if (fuse_norm)
       CheckCuda(flint_dflash2_conv_pre_norm(l.post_attention_layernorm, ss, x, l.mlp_kernel,
                                             l.mlp_base, delta, filtered, s));
@@ -242,11 +249,13 @@ void DFlash2Runner::RunBlock(const ForwardDraftSpec* spec, DFlash2Capture* cap,
       CheckCuda(flint_dflash2_apply_norm(x, l.post_attention_layernorm, ss, h, s));
       CheckCuda(flint_dflash2_conv_pre(h, l.mlp_kernel, l.mlp_base, delta, filtered, s));
     }
-    CheckCuda(w.weights_fp8
+    CheckCuda(use_q4 ? flint_dflash2_gate_up_q4(filtered, ql.gate_proj, ql.up_proj, gate, s)
+              : w.weights_fp8
                   ? flint_dflash2_gate_up_fp8(filtered, l.gate_proj_fp8, l.up_proj_fp8, gate, s)
                   : flint_dflash2_gate_up(filtered, l.gate_proj, l.up_proj, gate, s));
     CheckCuda(
-        w.weights_fp8
+        use_q4 ? flint_dflash2_conv_post_q4(gate, ql.down_proj, true, l.mlp_base, delta, x, ss, s)
+        : w.weights_fp8
             ? flint_dflash2_conv_post_fp8(gate, l.down_proj_fp8, true, l.mlp_base, delta, x, ss, s)
             : flint_dflash2_conv_post(gate, l.down_proj, true, l.mlp_base, delta, x, ss, s));
     const void* next_norm = i == 4 ? w.norm : w.layers[i + 1].input_layernorm;

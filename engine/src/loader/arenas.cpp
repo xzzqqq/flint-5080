@@ -11,6 +11,7 @@
 #include "common/cuda_check.h"
 #include "loader/kv_layout.h"
 #include "loader/safetensors.h"
+#include "ops/dflash2_q4_ops.h"
 #include "ops/unembed_q2_ops.h"
 
 namespace flint {
@@ -352,6 +353,33 @@ WeightsArena WeightsArena::Load(const std::filesystem::path& dir, cudaStream_t s
     view.arena_bytes =
         q2_scale_off + flint_unembed_q2_scale_bytes(model::kVocabSize, model::kHiddenSize);
   }
+  const bool build_q4 = view.has_draft && view.draft.weights_fp8;
+  struct Q4Slot {
+    const Fp8MatrixView* src;
+    Q4MatrixView* dst;
+    size_t data_off, scale_off;
+  };
+  std::vector<Q4Slot> q4_slots;
+  if (build_q4) {
+    auto add_q4 = [&](const Fp8MatrixView& src, Q4MatrixView& dst) {
+      size_t d_off = Align(view.arena_bytes);
+      view.arena_bytes = d_off + flint_q4_data_bytes(int(src.n), int(src.k));
+      size_t s_off = Align(view.arena_bytes);
+      view.arena_bytes = s_off + flint_q4_scale_bytes(int(src.n), int(src.k));
+      q4_slots.push_back({&src, &dst, d_off, s_off});
+    };
+    for (int i = 0; i < 5; ++i) {
+      const auto& fl = view.draft.layers[i];
+      auto& ql = view.draft.layers_q4[i];
+      add_q4(fl.q_proj_fp8, ql.q_proj);
+      add_q4(fl.k_proj_fp8, ql.k_proj);
+      add_q4(fl.v_proj_fp8, ql.v_proj);
+      add_q4(fl.o_proj_fp8, ql.o_proj);
+      add_q4(fl.gate_proj_fp8, ql.gate_proj);
+      add_q4(fl.up_proj_fp8, ql.up_proj);
+      add_q4(fl.down_proj_fp8, ql.down_proj);
+    }
+  }
   result.allocation_ = AllocateDeviceBuffer(view.arena_bytes);
   view.arena_base = result.allocation_.get();
   auto* base = static_cast<std::byte*>(view.arena_base);
@@ -369,6 +397,17 @@ WeightsArena WeightsArena::Load(const std::filesystem::path& dir, cudaStream_t s
     CheckCuda(cudaStreamSynchronize(stream), "sync draft unembed q2");
     view.draft.unembed_q2 = {q2_data, static_cast<const uint32_t*>(q2_scale), int32_t(src.n),
                              int32_t(src.k)};
+  }
+  if (build_q4) {
+    for (const auto& slot : q4_slots) {
+      void* d_ptr = base + slot.data_off;
+      void* s_ptr = base + slot.scale_off;
+      CheckCuda(flint_q4_build_from_fp8(*slot.src, d_ptr, s_ptr, stream), "build draft q4");
+      *slot.dst = {d_ptr, static_cast<const uint32_t*>(s_ptr), int32_t(slot.src->n),
+                   int32_t(slot.src->k)};
+    }
+    CheckCuda(cudaStreamSynchronize(stream), "sync draft q4");
+    view.draft.weights_q4 = 1;
   }
   return result;
 }
