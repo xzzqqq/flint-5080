@@ -160,12 +160,7 @@ __global__ void MsgGateDownSplit(MessageGateFusedParams p, float* z) {
         reinterpret_cast<B*>(z) + g * BatchedDownSplits * 8 * Rank, 8, Rank, 16 * blockIdx.x);
     return;
   }
-  if (p.tokens == 1) {
-    Project<2 * Hidden, BatchedDownSplits, true>(
-        GateRows{p.gates[g]}, p.gates[g].down_weight,
-        reinterpret_cast<B*>(z) + g * BatchedDownSplits * Rank, 1, Rank, 16 * blockIdx.x);
-    return;
-  }
+
   Project<2 * Hidden, BatchedDownSplits>(GateRows{p.gates[g]}, p.gates[g].down_weight,
                                          z + g * DownSplits(p.tokens) * p.tokens * Rank, p.tokens,
                                          Rank, 16 * blockIdx.x);
@@ -203,18 +198,7 @@ __global__ void MsgGateUpMix(MessageGateFusedParams p, const float* parts, float
       reinterpret_cast<__nv_bfloat162*>(z[i / (Rank / 2)])[i % (Rank / 2)] =
           __floats2bfloat162_rn(sum.x, sum.y);
     }
-  } else if (tokens == 1) {
-    for (int i = threadIdx.x; i < Rank / 2; i += blockDim.x) {
-      float2 sum{};
-#pragma unroll
-      for (int split = 0; split < BatchedDownSplits; ++split) {
-        auto val = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(
-            parts)[(g * BatchedDownSplits + split) * Rank / 2 + i]);
-        sum.x += val.x;
-        sum.y += val.y;
-      }
-      reinterpret_cast<__nv_bfloat162*>(z[0])[i] = __floats2bfloat162_rn(sum.x, sum.y);
-    }
+
   } else
     for (int i = threadIdx.x; i < tokens * Rank; i += blockDim.x) {
       float sum = 0;

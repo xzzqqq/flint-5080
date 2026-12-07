@@ -11,6 +11,7 @@
 #include "common/cuda_check.h"
 #include "loader/kv_layout.h"
 #include "loader/safetensors.h"
+#include "ops/unembed_q2_ops.h"
 
 namespace flint {
 DeviceBuffer AllocateDeviceBuffer(size_t bytes) {
@@ -341,6 +342,16 @@ WeightsArena WeightsArena::Load(const std::filesystem::path& dir, cudaStream_t s
   }
   const size_t table_offset = Align(view.arena_bytes);
   view.arena_bytes = table_offset + kExpertCount * sizeof(Exl3ExpertDesc);
+  const bool build_q2 = view.has_draft && (view.draft.unembed_fp8.n || view.unembed_fp8.n);
+  size_t q2_data_off = 0, q2_scale_off = 0;
+  if (build_q2) {
+    q2_data_off = Align(view.arena_bytes);
+    view.arena_bytes =
+        q2_data_off + flint_unembed_q2_data_bytes(model::kVocabSize, model::kHiddenSize);
+    q2_scale_off = Align(view.arena_bytes);
+    view.arena_bytes =
+        q2_scale_off + flint_unembed_q2_scale_bytes(model::kVocabSize, model::kHiddenSize);
+  }
   result.allocation_ = AllocateDeviceBuffer(view.arena_bytes);
   view.arena_base = result.allocation_.get();
   auto* base = static_cast<std::byte*>(view.arena_base);
@@ -349,6 +360,16 @@ WeightsArena WeightsArena::Load(const std::filesystem::path& dir, cudaStream_t s
   view.expert_table = reinterpret_cast<const Exl3ExpertDesc*>(base + table_offset);
   plan.push_back({std::as_bytes(std::span(table)), table_offset, {}});
   result.transfer_ms_ = Upload(plan, base, stream);
+  if (build_q2) {
+    const auto src = view.draft.unembed_fp8.data ? view.draft.unembed_fp8 : view.unembed_fp8;
+    void* q2_data = base + q2_data_off;
+    void* q2_scale = base + q2_scale_off;
+    CheckCuda(flint_unembed_q2_build_from_fp8(src, q2_data, q2_scale, stream),
+              "build draft unembed q2");
+    CheckCuda(cudaStreamSynchronize(stream), "sync draft unembed q2");
+    view.draft.unembed_q2 = {q2_data, static_cast<const uint32_t*>(q2_scale), int32_t(src.n),
+                             int32_t(src.k)};
+  }
   return result;
 }
 

@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "ops/fp8_matrix.h"
+#include "ops/unembed_q2_ops.h"
 
 enum {
   FLINT_NUM_PHYSICAL_LAYERS = 24,
@@ -85,6 +86,7 @@ typedef struct DraftWeightsView {
   DraftLayerWeightsView layers[5];
   Fp8MatrixView fc_fp8, unembed_fp8;
   uint8_t weights_fp8;
+  UnembedQ2View unembed_q2;
 } DraftWeightsView;
 
 typedef struct ModelWeightsView {

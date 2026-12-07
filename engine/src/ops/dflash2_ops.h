@@ -32,6 +32,10 @@ int flint_dflash2_select(const void* logits, const void* projected, const void* 
                          const void* successor, const ForwardDraftSpec* spec,
                          ForwardDraftResult* result, uint64_t* scratch, float* unary, float* scores,
                          void* stream, SpecTreeMeta* tree FLINT_DFLASH2_OPTIONAL);
+int flint_dflash2_edges_walk(const void* projected, const void* predecessor, const void* successor,
+                             const ForwardDraftSpec* spec, ForwardDraftResult* result,
+                             const float* unary, float* scores, void* stream,
+                             SpecTreeMeta* tree = nullptr);
 #ifdef __cplusplus
 }
 #endif

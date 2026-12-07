@@ -12,6 +12,7 @@
 #include "ops/norm_ops.h"
 #include "ops/spec_rollback.h"
 #include "ops/unembed_fp8_ops.h"
+#include "ops/unembed_q2_ops.h"
 
 namespace flint {
 namespace {
@@ -258,17 +259,27 @@ void DFlash2Runner::RunBlock(const ForwardDraftSpec* spec, DFlash2Capture* cap,
     }
   }
   if (cap) Copy(cap->head_hidden, h, 8 * H * 2, s);
-  auto raw = ws.Take<uint16_t>(7 * V), proj = ws.Take<uint16_t>(7 * R);
+  auto proj = ws.Take<uint16_t>(7 * R);
   const auto u = w.unembed_fp8.data ? w.unembed_fp8 : w_.unembed_fp8;
-  if (u.data)
-    CheckCuda(flint_unembed_fp8(h + H, u, raw, 7, V, s));
-  else
-    linear(h + H, w_.unembed_weight, raw, 7, V, H);
-  linear(h + H, w.projection, proj, 7, R, H);
-  auto scratch = ws.Take<uint64_t>(flint_dflash2_topk_scratch_words());
   auto unary = ws.Take<float>(7 * 16), scores = ws.Take<float>(7 * 16 * 16);
-  CheckCuda(flint_dflash2_select(raw, proj, w.predecessor, w.successor, spec, result_, scratch,
-                                 unary, scores, s, cap ? nullptr : tree));
+  if (!cap && w.unembed_q2.data && u.data) {
+    auto coarse = ws.Take<char>(flint_unembed_q2_scratch_bytes(V));
+    CheckCuda(
+        flint_dflash2_unembed_q2_rerank(h + H, w.unembed_q2, u, V, coarse, result_, unary, s));
+    linear(h + H, w.projection, proj, 7, R, H);
+    CheckCuda(flint_dflash2_edges_walk(proj, w.predecessor, w.successor, spec, result_, unary,
+                                       scores, s, tree));
+  } else {
+    auto raw = ws.Take<uint16_t>(7 * V);
+    if (u.data)
+      CheckCuda(flint_unembed_fp8(h + H, u, raw, 7, V, s));
+    else
+      linear(h + H, w_.unembed_weight, raw, 7, V, H);
+    linear(h + H, w.projection, proj, 7, R, H);
+    auto scratch = ws.Take<uint64_t>(flint_dflash2_topk_scratch_words());
+    CheckCuda(flint_dflash2_select(raw, proj, w.predecessor, w.successor, spec, result_, scratch,
+                                   unary, scores, s, cap ? nullptr : tree));
+  }
   if (cap) {
     Copy(cap->unary, unary, 7 * 16 * sizeof(float), s);
     Copy(cap->scores, scores, 7 * 16 * 16 * sizeof(float), s);

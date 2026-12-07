@@ -351,3 +351,14 @@ int flint_dflash2_select(const void* logits, const void* projected, const void* 
   Walk<<<1, 32, 0, s>>>(spec, scores, result, tree);
   return cudaGetLastError();
 }
+
+int flint_dflash2_edges_walk(const void* projected, const void* predecessor, const void* successor,
+                             const ForwardDraftSpec* spec, ForwardDraftResult* result,
+                             const float* unary, float* scores, void* stream, SpecTreeMeta* tree) {
+  auto s = static_cast<cudaStream_t>(stream);
+  Edges<<<dim3(16, 16, 7), 32, 0, s>>>(
+      static_cast<const B*>(projected), static_cast<const B*>(predecessor),
+      static_cast<const B*>(successor), spec, result, unary, scores);
+  Walk<<<1, 32, 0, s>>>(spec, scores, result, tree);
+  return cudaGetLastError();
+}

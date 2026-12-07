@@ -42,7 +42,15 @@ add_library(engine_loader_obj OBJECT src/loader/safetensors.cpp src/loader/arena
 set_target_properties(engine_loader_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(engine_loader_obj PRIVATE src)
 target_link_libraries(engine_loader_obj PRIVATE CUDA::cudart)
-add_library(engine_loader STATIC $<TARGET_OBJECTS:engine_loader_obj>)
+add_library(unembed_q2_op OBJECT src/ops/unembed_q2.cu)
+set_target_properties(unembed_q2_op PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(unembed_q2_op PRIVATE src)
+target_link_libraries(unembed_q2_op PRIVATE CUDA::cudart)
+target_compile_options(unembed_q2_op PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-rdc=false>")
+flint_configure_cuda_target(unembed_q2_op)
+target_compile_options(unembed_q2_op PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>")
+
+add_library(engine_loader STATIC $<TARGET_OBJECTS:engine_loader_obj> $<TARGET_OBJECTS:unembed_q2_op>)
 target_include_directories(engine_loader PUBLIC src)
 target_link_libraries(engine_loader PUBLIC CUDA::cudart)
 
@@ -72,14 +80,14 @@ target_link_libraries(engine_model PUBLIC engine_ops CUDA::cudart CUDA::cublas)
 
 add_library(engine STATIC src/runtime/engine_api.cpp src/runtime/engine_runtime.cpp src/runtime/model_executor.cpp
     src/runtime/sampler.cpp src/runtime/prefix_cache.cpp src/model/c2_runner.cpp
-    $<TARGET_OBJECTS:smoke_op> $<TARGET_OBJECTS:engine_loader_obj>
+    $<TARGET_OBJECTS:smoke_op> $<TARGET_OBJECTS:engine_loader_obj> $<TARGET_OBJECTS:unembed_q2_op>
     $<TARGET_OBJECTS:engine_ops> $<TARGET_OBJECTS:engine_model> $<TARGET_OBJECTS:engine_runtime_ops>)
 set_target_properties(engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(engine PUBLIC include PRIVATE src)
 find_package(Threads REQUIRED)
 target_link_libraries(engine PRIVATE Threads::Threads CUDA::cublas CUDA::cudart)
 
-add_library(forward SHARED src/forge/forward_entry.cpp)
+add_library(forward SHARED src/forge/forward_entry.cpp $<TARGET_OBJECTS:unembed_q2_op>)
 set_target_properties(forward PROPERTIES PREFIX "" OUTPUT_NAME "forward")
 target_include_directories(forward PRIVATE src)
 target_link_libraries(forward PRIVATE engine_model engine_ops CUDA::cudart)
