@@ -20,7 +20,8 @@ Across ten verified optimization tracks on `codex/decode-prefill-opt` (plus a fu
 | **`agent`** (`12/12 tool_calls`) | 4 / 12 | **`0.8973`** (**1.1145×**) `[0.8951, 0.9013]` | **`0.9003`** (**1.1108×**) | **`0.9392`** (`−6.08%`) | **`1.1288`** (**+12.88%**) `[1.0755, 1.1837]` | **`0.9056`** (**−9.44%**) |
 | **`short`** (`9/9 length`) | 3 / 9 | **`0.9238`** (**1.0824×**) `[0.9194, 0.9293]` | **`0.9283`** (**1.0773×**) | **`0.9436`** (`−5.64%`) | **`1.2625`** (**+26.25%**) `[0.9779, 1.6339]` | **`0.8476`** (**−15.24%**) |
 
-- `agent48` pooled prefill: **11,055 tok/s** (`1,325,569` prompt tokens in **119.91 s**); pooled decode: **488.51 tok/s**, median **490.01 tok/s**, median TPOT **10.69 ms** (`48/48 tool_calls`, `max_context = 241,216`).
+- `agent48` **client-side** (matching `README.md`): prefill **11,228 tok/s** median / **10,854 tok/s** pooled, decode **520.0 tok/s** median / **502.9 tok/s** pooled (Q4 38K–78K **529.7 tok/s** pooled / **511.1** median), summed E2E **146.83 s** (vs `172.85 s` on `main`, **−15.1%**).
+- `agent48` **server telemetry**: prefill **11,055 tok/s** pooled / **11,547 tok/s** median (`1,325,569` prompt tokens in **119.91 s**); decode **488.51 tok/s** pooled / **490.01 tok/s** median (peak **678.6 tok/s**, Q4 **519.0 tok/s** pooled), median TPOT **10.69 ms** (`48/48 tool_calls`, `max_context = 241,216`).
 - `agent` pooled prefill: **11,131 tok/s** (`330,918` prompt tokens in **29.73 s**); pooled decode: **485.64 tok/s** (`12/12 tool_calls`).
 - `canary`: **6/6 PASS** (`math_reasoning`, `code_bugfix`, `tool_call_single`, `tool_call_multi`, `stop_sequence`, `utf8_stream_parity`).
 

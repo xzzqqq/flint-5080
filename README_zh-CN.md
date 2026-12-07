@@ -35,36 +35,36 @@
 
 | 引擎 | 权重 / KV / 投机解码 | 内存卸载 | 最大上下文 | Prefill (tok/s) | Decode (tok/s) | Q4 长上下文 Decode (38K–78K) | 总耗时 |
 |---|---|---|---:|---:|---:|---:|---:|
-| **Flint-5080** | EXL3 3.3bpw + FP8 (12.6 GB) · NVFP4 KV · **DFlash 2** | **0 GB** | **266K** | **10,067** | **498.0** | **516.7** | **174 s** |
+| **Flint-5080** | EXL3 3.3bpw + NF4/Q2/FP8 (12.6 GB) · NVFP4 KV · **Tree DFlash 2** | **0 GB** | **241K** | **11,228** | **520.0** | **511.1** | **147 s** |
 | **Basalt** (`49fc44f`)\* | NVFP4-MX8 (19.6 GB) · NVFP4 KV · **DFlash 2** | 6.5 GiB | 92K | 9,368 | 289.8 | 281.2 | 194 s |
 | **Strata** (`v0.2.25`) | SQ-10 (11.0 GB) · FP8 KV · **DFlash 2** | 0 GB | 92K | 3,657 | 240.2 | 209.2 | 485 s |
 | **`llama.cpp`** (`dd6b0fad`) | `UD-Q3_K_XL` (13.6 GB) · Q8_0 KV · AR | 0 GB | 92K | 2,349 | 105.6 | 99.7 | 836 s |
 | **vLLM / SGLang** | 官方权重 (~20 GB) | 0 GB | — | OOM | OOM | OOM | OOM |
 
-- **对比 Basalt（DFlash 2）**：Prefill **1.07×**（汇总 **1.10×**）· Decode **1.72×**（38K–78K 长上下文 **1.84×**）· 总耗时 **1.11×**（配对 E2E **1.18×**）· 最大上下文 **2.9×** · **零主机内存卸载**。
-- **对比 Strata（DFlash 2）**：Prefill **2.75×** · Decode **2.07×**（38K–78K 长上下文 **2.47×**）· 总耗时 **2.79×** · 最大上下文 **2.9×**。
-- **对比 `llama.cpp`（AR）**：Prefill **4.29×** · Decode **4.72×**（38K–78K 长上下文 **5.18×**）· 总耗时 **4.80×** · 最大上下文 **2.9×**。
+- **对比 Basalt（DFlash 2）**：Prefill **1.20×**（汇总 **1.23×**）· Decode **1.79×**（38K–78K 长上下文中位 **1.82×** / 汇总 **1.88×**）· 总耗时 **1.32×** · 最大上下文 **2.6×** · **零主机内存卸载**。
+- **对比 Strata（DFlash 2）**：Prefill **3.07×** · Decode **2.16×**（38K–78K 长上下文 **2.44×**）· 总耗时 **3.30×** · 最大上下文 **2.6×**。
+- **对比 `llama.cpp`（AR）**：Prefill **4.78×** · Decode **4.92×**（38K–78K 长上下文 **5.13×**）· 总耗时 **5.69×** · 最大上下文 **2.6×**。
 
-*\*单任务中位数对全部 48 例等权统计，不受个别超长输出轨迹偏移影响（全量汇总 Prefill / Decode：Flint-5080 `9,726 / 461.8`，Basalt `8,851 / 294.9`，Strata `3,333 / 245.7`，`llama.cpp` `2,123 / 102.9`）。Basalt 通过将 6.5 GiB（1,060 个专家与 embedding）卸载到主机内存来保留 19.6 GB 官方 NVFP4/MXFP8 专家权重（GPU 缓存命中率 96.8%）；其余引擎均 100% 驻留显存。Flint-5080 全部 48/48 例均以 `tool_calls` 正常结束。*
+*\*单任务中位数对全部 48 例等权统计，不受个别超长输出轨迹偏移影响（全量客户端汇总 Prefill / Decode：Flint-5080 `10,854 / 502.9` 且 Q4 汇总 `529.7`，Basalt `8,851 / 294.9`，Strata `3,333 / 245.7`，`llama.cpp` `2,123 / 102.9`）。Basalt 通过将 6.5 GiB（1,060 个专家与 embedding）卸载到主机内存来保留 19.6 GB 官方 NVFP4/MXFP8 专家权重（GPU 缓存命中率 96.8%）；其余引擎均 100% 驻留显存。Flint-5080 全部 48/48 例均以 `tool_calls` 正常结束。*
 
 ### 服务端遥测细分数据
 
 | 负载 | 上下文长度 | Decode (tok/s) | ms/round | tok/round | Prefill (tok/s) |
 |---|---:|---:|---:|---:|---:|
-| **`agent48`（48 例 SWE-bench）** | **3.4K–77.9K**（均值 27.6K） | **436.0** 中位 / **441.5** 汇总（峰值 **691.5**） | **11.40** 中位 / **11.34** 汇总 | **4.90** 中位 / **5.01** 汇总 | **9,929** 汇总 / **10,329** 中位 |
-| `agent48` Q4（最长四分位） | 37.7K–77.9K | **453.9** 汇总（77.9K 峰值 **581.2**） | **11.76** | 5.34 | **9,445** 汇总 |
-| `short`（`chat` / `debug` / `review`） | 63–1,091 | **370.5–550.1** | **10.41–10.63** | 3.94–5.73 | **2,137–10,154** |
-| AR `--no-spec`（`short_math`，Forge） | 27 | **144.5** | 6.92 ms/tok | 1.00 | — |
+| **`agent48`（48 例 SWE-bench）** | **3.4K–77.9K**（均值 27.6K） | **490.0** 中位 / **488.5** 汇总（峰值 **678.6**） | **10.69** 中位 / **10.72** 汇总 | **5.23** 中位 / **5.24** 汇总 | **11,055** 汇总 / **11,547** 中位 |
+| `agent48` Q4（最长四分位） | 37.7K–77.9K | **519.0** 汇总（77.9K 峰值 **609.5**） | **10.96** | 5.69 | **10,465** 汇总 |
+| `short`（`chat` / `debug` / `review`） | 63–1,091 | **495.7–605.4** | **9.75–10.38** | 4.85–6.30 | **2,325–10,926** |
+| AR `--no-spec`（`4K`，Forge） | 4,096 | **167.4** | 5.98 ms/tok | 1.00 | — |
 
-*独立 Forge `T=2048` Prefill 吞吐达 **12,027 tok/s**（Nsight 实测 `170.3 ms`）/ **11,871 tok/s**（配对 `172.5 ms`）。*
+*独立 Forge `T=2048` Prefill 吞吐达 **13,726 tok/s**（`149.2 ms`）。匹配双并发 C2（2×256 tokens）聚合吞吐达 **512.9 tok/s**。*
 
 ### 模型配置与数值精度审计
 
-- **16 GB 全显存驻留**：`3.3 bpw` EXL3 主模型（`Maxrio/Inkling-2-Mini-exl3`，分段 MMA 重排）+ block-128 FP8 量化 DFlash 2 草稿模型（`incoai/Inkling-2-Mini-DFlash2`）与共享 unembed（总权重 `12.60 GB` / `11.74 GiB`）+ NVFP4 Full KV（`9 KiB/tok`）/ BF16 SWA 环形缓冲——默认 2,048 prefill chunk 下纯显存容纳 **265,536 tokens**（[显存预算](docs/model.md)）。
-- **数值精度审计**：`3.3 bpw` EXL3 相对约 20 GB 官方权重的 FP64 teacher-forced KL 为 `0.0121`；block-128 FP8 草稿与 unembed 仅引入 `5.1e-5` agent KL；宽块 `T > 32` Prefill 引入 `0.00145` 续写 KL（`99.82%` top-1 一致），同时 `T <= 32` 解码与短 Prefill 保持逐 bit 精确。
+- **16 GB 全显存驻留**：`3.3 bpw` EXL3 主模型（`Maxrio/Inkling-2-Mini-exl3`，分段 MMA 重排）+ 流式加载 `NF4-g16` / `UnembedQ2` / block-128 FP8 DFlash 2 草稿模型（`incoai/Inkling-2-Mini-DFlash2`）与共享 FP8 unembed（总权重 `12.61 GB`）+ NVFP4 Full KV（`9 KiB/tok`）/ 双槽 C2 BF16 SWA 环形缓冲——默认 2,048 prefill chunk 与 4 GiB 锁页主机前缀缓存下纯显存容纳 **241,216 tokens**（[显存预算](docs/model.md)）。
+- **数值精度审计**：`3.3 bpw` EXL3 相对约 20 GB 官方权重的 FP64 teacher-forced KL 为 `0.0121`；block-128 FP8 unembed 仅引入 `5.1e-5` agent KL；防溢出分块动态缩放 FP8 MoE Prefill（`v ∈ [2, 46)`）相对精确 FP32 MoE 的续写 KL 为 `0.00133`（`99.65%` top-1，低于原截断 FP16 Prefill 的 `0.00139`），同时 `T <= 32` 解码与短 Prefill 保持逐 bit 精确，树投机 / `UnembedQ2` / `NF4-g16` 草稿对目标模型零 KLD。
 - **适用范围**：Linux、单张 RTX 5080（`sm_120a`）、低并发（C1 优先，可行时支持 C2）、纯文本推理。
 
-*完整档案：[评测协议](docs/benchmark.md) · [外部引擎同卡对比](docs/findings/2026-12-05-external-agent48-comparison.md) · [Decode 残差优化](docs/findings/2026-12-05-kld-decode-residual-opt.md) · [Prefill SOL 第二轮](docs/findings/2026-12-05-prefill-sol-round2.md) · [Decode SOL 优化](docs/findings/2026-12-04-track-a-decode-sol-optimization.md)*
+*完整档案：[评测协议](docs/benchmark.md) · [Decode 投机与 FP8 Prefill 优化](docs/findings/2026-12-07-decode-spec-and-fp8-prefill-opt.md) · [外部引擎同卡对比](docs/findings/2026-12-05-external-agent48-comparison.md) · [Decode 残差优化](docs/findings/2026-12-05-kld-decode-residual-opt.md) · [Prefill SOL 第二轮](docs/findings/2026-12-05-prefill-sol-round2.md) · [Decode SOL 优化](docs/findings/2026-12-04-track-a-decode-sol-optimization.md)*
 
 </details>
 

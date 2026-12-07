@@ -35,36 +35,36 @@ Single **RTX 5080 16 GB** (`sm_120a`, 960 GB/s GDDR7), 48 **SWE-bench Verified**
 
 | Engine | Weights / KV / Spec | RAM Offload | Max Context | Prefill (tok/s) | Decode (tok/s) | Q4 Decode (38K–78K) | Wall Time |
 |---|---|---|---:|---:|---:|---:|---:|
-| **Flint-5080** | EXL3 3.3bpw + FP8 (12.6 GB) · NVFP4 KV · **DFlash 2** | **0 GB** | **266K** | **10,067** | **498.0** | **516.7** | **174 s** |
+| **Flint-5080** | EXL3 3.3bpw + NF4/Q2/FP8 (12.6 GB) · NVFP4 KV · **Tree DFlash 2** | **0 GB** | **241K** | **11,228** | **520.0** | **511.1** | **147 s** |
 | **Basalt** (`49fc44f`)\* | NVFP4-MX8 (19.6 GB) · NVFP4 KV · **DFlash 2** | 6.5 GiB | 92K | 9,368 | 289.8 | 281.2 | 194 s |
 | **Strata** (`v0.2.25`) | SQ-10 (11.0 GB) · FP8 KV · **DFlash 2** | 0 GB | 92K | 3,657 | 240.2 | 209.2 | 485 s |
 | **`llama.cpp`** (`dd6b0fad`) | `UD-Q3_K_XL` (13.6 GB) · Q8_0 KV · AR | 0 GB | 92K | 2,349 | 105.6 | 99.7 | 836 s |
 | **vLLM / SGLang** | Official checkpoint (~20 GB) | 0 GB | — | OOM | OOM | OOM | OOM |
 
-- **vs. Basalt (DFlash 2)**: **1.07×** prefill (**1.10×** pooled) · **1.72×** decode (**1.84×** at 38K–78K) · **1.11×** wall time (**1.18×** paired E2E) · **2.9×** max context · **0 GB** host RAM offload.
-- **vs. Strata (DFlash 2)**: **2.75×** prefill · **2.07×** decode (**2.47×** at 38K–78K) · **2.79×** wall time · **2.9×** max context.
-- **vs. `llama.cpp` (AR)**: **4.29×** prefill · **4.72×** decode (**5.18×** at 38K–78K) · **4.80×** wall time · **2.9×** max context.
+- **vs. Basalt (DFlash 2)**: **1.20×** prefill (**1.23×** pooled) · **1.79×** decode (**1.82×** med / **1.88×** pooled at 38K–78K) · **1.32×** wall time · **2.6×** max context · **0 GB** host RAM offload.
+- **vs. Strata (DFlash 2)**: **3.07×** prefill · **2.16×** decode (**2.44×** at 38K–78K) · **3.30×** wall time · **2.6×** max context.
+- **vs. `llama.cpp` (AR)**: **4.78×** prefill · **4.92×** decode (**5.13×** at 38K–78K) · **5.69×** wall time · **2.6×** max context.
 
-*\*Per-case medians give all 48 tasks equal weight regardless of completion length (pooled prefill / decode: Flint-5080 `9,726 / 461.8`, Basalt `8,851 / 294.9`, Strata `3,333 / 245.7`, `llama.cpp` `2,123 / 102.9`). Basalt keeps the 19.6 GB official NVFP4/MXFP8 experts by offloading 6.5 GiB (1,060 experts + embedding) to host RAM (96.8% GPU cache hit rate); the other engines run 100% in VRAM. All 48/48 Flint-5080 cases finish cleanly with `tool_calls`.*
+*\*Per-case medians give all 48 tasks equal weight regardless of completion length (pooled client-side prefill / decode: Flint-5080 `10,854 / 502.9` with Q4 pooled `529.7`, Basalt `8,851 / 294.9`, Strata `3,333 / 245.7`, `llama.cpp` `2,123 / 102.9`). Basalt keeps the 19.6 GB official NVFP4/MXFP8 experts by offloading 6.5 GiB (1,060 experts + embedding) to host RAM (96.8% GPU cache hit rate); the other engines run 100% in VRAM. All 48/48 Flint-5080 cases finish cleanly with `tool_calls`.*
 
 ### Server Telemetry Breakdown
 
 | Workload | Context | Decode (tok/s) | ms/round | tok/round | Prefill (tok/s) |
 |---|---:|---:|---:|---:|---:|
-| **`agent48` (48 SWE-bench cases)** | **3.4K–77.9K** (mean 27.6K) | **436.0** med / **441.5** pooled (peak **691.5**) | **11.40** med / **11.34** pooled | **4.90** med / **5.01** pooled | **9,929** pooled / **10,329** med |
-| `agent48` Q4 (longest quartile) | 37.7K–77.9K | **453.9** pooled (peak **581.2** @ 77.9K) | **11.76** | 5.34 | **9,445** pooled |
-| `short` (`chat` / `debug` / `review`) | 63–1,091 | **370.5–550.1** | **10.41–10.63** | 3.94–5.73 | **2,137–10,154** |
-| AR `--no-spec` (`short_math`, Forge) | 27 | **144.5** | 6.92 ms/tok | 1.00 | — |
+| **`agent48` (48 SWE-bench cases)** | **3.4K–77.9K** (mean 27.6K) | **490.0** med / **488.5** pooled (peak **678.6**) | **10.69** med / **10.72** pooled | **5.23** med / **5.24** pooled | **11,055** pooled / **11,547** med |
+| `agent48` Q4 (longest quartile) | 37.7K–77.9K | **519.0** pooled (peak **609.5** @ 77.9K) | **10.96** | 5.69 | **10,465** pooled |
+| `short` (`chat` / `debug` / `review`) | 63–1,091 | **495.7–605.4** | **9.75–10.38** | 4.85–6.30 | **2,325–10,926** |
+| AR `--no-spec` (`4K`, Forge) | 4,096 | **167.4** | 5.98 ms/tok | 1.00 | — |
 
-*Isolated Forge `T=2048` prefill reaches **12,027 tok/s** Nsight wall (`170.3 ms`) / **11,871 tok/s** paired (`172.5 ms`).*
+*Isolated Forge `T=2048` prefill reaches **13,726 tok/s** (`149.2 ms`). Matched C2 (2 concurrent 256-token requests) reaches **512.9 tok/s** aggregate.*
 
 ### Model Setup & Numerical Audit
 
-- **16 GB VRAM Residency**: `3.3 bpw` EXL3 target (`Maxrio/Inkling-2-Mini-exl3`, segmented MMA repack) + block-128 FP8 DFlash 2 drafter (`incoai/Inkling-2-Mini-DFlash2`) and shared unembed (`12.60 GB` / `11.74 GiB` total weights) + NVFP4 Full KV (`9 KiB/tok`) / BF16 SWA rings → **265,536 tokens** resident in 16 GB with the default 2,048-token prefill chunk ([VRAM budget](docs/model.md)).
-- **Numerical Fidelity**: `3.3 bpw` EXL3 sits at `0.0121` teacher-forced FP64 KL from the ~20 GB official checkpoint; block-128 FP8 drafter/unembed adds `5.1e-5` agent KL; wide `T > 32` prefill adds `0.00145` agent continuation KL (`99.82%` top-1 agreement) while `T <= 32` decode and short prefill remain bit-exact.
+- **16 GB VRAM Residency**: `3.3 bpw` EXL3 target (`Maxrio/Inkling-2-Mini-exl3`, segmented MMA repack) + streamed `NF4-g16` / `UnembedQ2` / block-128 FP8 DFlash 2 drafter (`incoai/Inkling-2-Mini-DFlash2`) and shared FP8 unembed (`12.61 GB` total weights) + NVFP4 Full KV (`9 KiB/tok`) / 2-slot C2 BF16 SWA rings → **241,216 tokens** resident in 16 GB with the default 2,048-token prefill chunk and 4 GiB pinned host prefix cache ([VRAM budget](docs/model.md)).
+- **Numerical Fidelity**: `3.3 bpw` EXL3 sits at `0.0121` teacher-forced FP64 KL from the ~20 GB official checkpoint; block-128 FP8 unembed adds `5.1e-5` agent KL; overflow-proof block-wise dynamic-scaled FP8 MoE prefill (`v ∈ [2, 46)`) achieves `0.00133` continuation KL vs exact FP32 MoE (`99.65%` top-1, lower than clamped FP16 prefill's `0.00139`) while `T <= 32` decode and short prefill remain bit-exact with zero target KLD from tree speculation, `UnembedQ2`, or `NF4-g16` drafting.
 - **Scope**: Linux, single RTX 5080 (`sm_120a`), low concurrency (C1 first, C2 when feasible), text-only.
 
-*Full archives: [protocol](docs/benchmark.md) · [external comparison](docs/findings/2026-12-05-external-agent48-comparison.md) · [decode residual opt](docs/findings/2026-12-05-kld-decode-residual-opt.md) · [prefill SOL round 2](docs/findings/2026-12-05-prefill-sol-round2.md) · [decode SOL](docs/findings/2026-12-04-track-a-decode-sol-optimization.md)*
+*Full archives: [protocol](docs/benchmark.md) · [decode spec & FP8 prefill](docs/findings/2026-12-07-decode-spec-and-fp8-prefill-opt.md) · [external comparison](docs/findings/2026-12-05-external-agent48-comparison.md) · [decode residual opt](docs/findings/2026-12-05-kld-decode-residual-opt.md) · [prefill SOL round 2](docs/findings/2026-12-05-prefill-sol-round2.md) · [decode SOL](docs/findings/2026-12-04-track-a-decode-sol-optimization.md)*
 
 </details>
 
