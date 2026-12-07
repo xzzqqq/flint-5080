@@ -446,8 +446,9 @@ void C2BatchRunner::Impl::SpecBody(int len, std::array<SpecSampleMode, 2> mode) 
       trees[b] = &device->tree[b];
       paths[b] = &device->path[b];
     }
-    draft[b]->EnqueueBlockAt(&device->in[b].draft, trees[b]);
   }
+  DFlash2Runner::EnqueueBlockPair(*draft[0], *draft[1], &device->in[0].draft, &device->in[1].draft,
+                                  trees[0], trees[1]);
   for (int b = 0; b < 2; ++b) {
     CheckCuda(flint_spec_prepare_verify_ids(&device->in[b].draft.anchor, draft[b]->device_result(),
                                             ids + b * len, len, stream));

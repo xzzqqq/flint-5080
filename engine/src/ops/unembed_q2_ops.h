@@ -27,6 +27,12 @@ int flint_dflash2_unembed_q2_rerank(const void* hidden_bf16, UnembedQ2View q2, F
                                     int vocab, void* coarse_scratch, ForwardDraftResult* result,
                                     float* unary, void* stream);
 
+int flint_dflash2_unembed_q2_rerank_c2(const void* hidden0_bf16, const void* hidden1_bf16,
+                                       UnembedQ2View q2, Fp8MatrixView fp8, int vocab,
+                                       void* coarse_scratch, ForwardDraftResult* result0,
+                                       ForwardDraftResult* result1, float* unary0, float* unary1,
+                                       void* stream);
+
 #ifdef __cplusplus
 }
 #endif

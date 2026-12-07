@@ -44,6 +44,16 @@ int flint_dflash2_fc_q4(const void* taps, Q4MatrixView weight, void* x, int toke
 int flint_dflash2_store_kv_prefill_q4(DFlash2Q4StoreParams params, const void* taps,
                                       Q4MatrixView fc, const void* norm, void* x, void* stream);
 
+int flint_dflash2_qkv_q4_c2(const void* h0, const void* h1, Q4MatrixView qw, Q4MatrixView kw,
+                            Q4MatrixView vw, const void* qnorm, const void* knorm, void* q0,
+                            void* q1, void* k0, void* k1, DraftKv cache0, DraftKv cache1,
+                            const int32_t* pos0, const int32_t* pos1, void* stream);
+int flint_dflash2_gate_up_q4_c2(const void* h0, const void* h1, Q4MatrixView gw, Q4MatrixView uw,
+                                void* gate0, void* gate1, void* stream);
+int flint_dflash2_conv_post_q4_c2(const void* in0, const void* in1, Q4MatrixView weight, bool down,
+                                  const void* base, const void* delta0, const void* delta1,
+                                  void* x0, void* x1, float* ss0, float* ss1, void* stream);
+
 #ifdef __cplusplus
 }
 #endif

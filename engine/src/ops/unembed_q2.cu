@@ -275,6 +275,173 @@ __global__ void UnembedQ2CoarseTopK(const B* __restrict__ hidden, UnembedQ2View 
   }
 }
 
+// Batched C2 Stage 1: Stream 122 MB 2-bit unembed ONCE for two 7-token sequences (14 rows total).
+__global__ void UnembedQ2CoarseTopKC2(const B* __restrict__ hidden0, const B* __restrict__ hidden1,
+                                      UnembedQ2View q2, int vocab, uint64_t* __restrict__ out0,
+                                      uint64_t* __restrict__ out1) {
+  int warp = threadIdx.x / 32;
+  int lane = threadIdx.x % 32;
+  int group = lane / 4;
+  int pair = lane % 4;
+  int x_row = min(group, kQ2DraftTokens - 1);
+  const B* x0_base = hidden0 + size_t(x_row) * kWidth + pair * 16;
+  const B* x1_base = hidden1 + size_t(x_row) * kWidth + pair * 16;
+
+  __shared__ float sm_scores[2][kQ2DraftTokens][128];
+  __shared__ int sm_ids[128];
+
+  float best_v[2][kTopPerCta];
+  int best_id[2][kTopPerCta];
+#pragma unroll
+  for (int b = 0; b < 2; ++b) {
+#pragma unroll
+    for (int k = 0; k < kTopPerCta; ++k) {
+      best_v[b][k] = -1e30f;
+      best_id[b][k] = 0;
+    }
+  }
+
+#pragma unroll
+  for (int sub = 0; sub < kTilesPerCta; ++sub) {
+    int tile = (sub * kWarps + warp) * gridDim.x + blockIdx.x;
+    if (lane < 16) sm_ids[warp * 16 + lane] = tile * 16 + lane;
+    int base_row = tile * 16;
+    if (base_row < vocab) {
+      size_t tile_base = size_t(tile) * kBlocks;
+      uint4 cur = LoadCs(static_cast<const uint4*>(q2.data) + tile_base * 32 + lane);
+      float acc0[4] = {0.f, 0.f, 0.f, 0.f};
+      float acc1[4] = {0.f, 0.f, 0.f, 0.f};
+
+#pragma unroll 1
+      for (int blk = 0; blk < kBlocks; ++blk) {
+        uint4 nxt;
+        if (blk + 1 < kBlocks)
+          nxt = LoadCs(static_cast<const uint4*>(q2.data) + (tile_base + blk + 1) * 32 + lane);
+        uint32_t sc_raw = __ldg(q2.scale + (tile_base + blk) * 8 + group);
+        float2 sc = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sc_raw));
+        float bacc0[4] = {0.f, 0.f, 0.f, 0.f};
+        float bacc1[4] = {0.f, 0.f, 0.f, 0.f};
+        const B* xb0 = x0_base + blk * kBlockK;
+        const B* xb1 = x1_base + blk * kBlockK;
+
+        auto run_half = [&](uint32_t w0, uint32_t w1, const B* xp0, const B* xp1) {
+          const auto* xv0 = reinterpret_cast<const uint4*>(xp0);
+          const auto* xv1 = reinterpret_cast<const uint4*>(xp1);
+          uint4 r0a = xv0[0], r0b = xv0[1];
+          uint4 r1a = xv1[0], r1b = xv1[1];
+          uint32_t bx0[8] = {r0a.x, r0a.y, r0a.z, r0a.w, r0b.x, r0b.y, r0b.z, r0b.w};
+          uint32_t bx1[8] = {r1a.x, r1a.y, r1a.z, r1a.w, r1b.x, r1b.y, r1b.z, r1b.w};
+#pragma unroll
+          for (int s = 0; s < 4; ++s) {
+            uint32_t a0 = Unpack2Bf16(w0 & 0xfu);
+            uint32_t a2 = Unpack2Bf16((w0 >> 4) & 0xfu);
+            uint32_t a1 = Unpack2Bf16(w1 & 0xfu);
+            uint32_t a3 = Unpack2Bf16((w1 >> 4) & 0xfu);
+            w0 >>= 8;
+            w1 >>= 8;
+            MmaBf16(bacc0, a0, a1, a2, a3, bx0[2 * s], bx0[2 * s + 1]);
+            MmaBf16(bacc1, a0, a1, a2, a3, bx1[2 * s], bx1[2 * s + 1]);
+          }
+        };
+        run_half(cur.x, cur.z, xb0, xb1);
+        run_half(cur.y, cur.w, xb0 + 64, xb1 + 64);
+
+        acc0[0] = fmaf(bacc0[0], sc.x, acc0[0]);
+        acc0[1] = fmaf(bacc0[1], sc.x, acc0[1]);
+        acc0[2] = fmaf(bacc0[2], sc.y, acc0[2]);
+        acc0[3] = fmaf(bacc0[3], sc.y, acc0[3]);
+        acc1[0] = fmaf(bacc1[0], sc.x, acc1[0]);
+        acc1[1] = fmaf(bacc1[1], sc.x, acc1[1]);
+        acc1[2] = fmaf(bacc1[2], sc.y, acc1[2]);
+        acc1[3] = fmaf(bacc1[3], sc.y, acc1[3]);
+        cur = nxt;
+      }
+
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        int local_col = warp * 16 + group + 8 * (j / 2);
+        int col = base_row + group + 8 * (j / 2);
+        int t = pair * 2 + (j & 1);
+        if (t < kQ2DraftTokens) {
+          sm_scores[0][t][local_col] = col < vocab ? acc0[j] : -1e30f;
+          sm_scores[1][t][local_col] = col < vocab ? acc1[j] : -1e30f;
+        }
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        int local_col = warp * 16 + group + 8 * (j / 2);
+        int t = pair * 2 + (j & 1);
+        if (t < kQ2DraftTokens) {
+          sm_scores[0][t][local_col] = -1e30f;
+          sm_scores[1][t][local_col] = -1e30f;
+        }
+      }
+    }
+    __syncthreads();
+
+    if (warp < kQ2DraftTokens) {
+#pragma unroll
+      for (int b = 0; b < 2; ++b) {
+        float v[4];
+        int id[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          int off = lane + i * 32;
+          v[i] = sm_scores[b][warp][off];
+          id[i] = sm_ids[off];
+        }
+#pragma unroll
+        for (int pick = 0; pick < kTopPerCta; ++pick) {
+          float lv = v[0];
+          int li = id[0], lslot = 0;
+#pragma unroll
+          for (int i = 1; i < 4; ++i) {
+            if (v[i] > lv) {
+              lv = v[i];
+              li = id[i];
+              lslot = i;
+            }
+          }
+          float gv = lv;
+          int gi = li;
+#pragma unroll
+          for (int d = 16; d; d >>= 1) {
+            float pv = __shfl_xor_sync(0xffffffffu, gv, d);
+            int pi = __shfl_xor_sync(0xffffffffu, gi, d);
+            if (pv > gv || (pv == gv && pi < gi)) {
+              gv = pv;
+              gi = pi;
+            }
+          }
+          if (li == gi) v[lslot] = -1e30f;
+          if (gv > best_v[b][kTopPerCta - 1]) {
+            int pos = kTopPerCta - 1;
+            while (pos > 0 && gv > best_v[b][pos - 1]) {
+              best_v[b][pos] = best_v[b][pos - 1];
+              best_id[b][pos] = best_id[b][pos - 1];
+              --pos;
+            }
+            best_v[b][pos] = gv;
+            best_id[b][pos] = gi;
+          }
+        }
+      }
+    }
+    if (sub + 1 < kTilesPerCta) __syncthreads();
+  }
+
+  if (warp < kQ2DraftTokens && lane < kTopPerCta) {
+    uint64_t k0 = (uint64_t(OrderedFloatBits(best_v[0][lane])) << 20) |
+                  ((~uint32_t(best_id[0][lane])) & 0x3ffffu);
+    uint64_t k1 = (uint64_t(OrderedFloatBits(best_v[1][lane])) << 20) |
+                  ((~uint32_t(best_id[1][lane])) & 0x3ffffu);
+    size_t idx = (size_t(warp) * gridDim.x + blockIdx.x) * kTopPerCta + lane;
+    out0[idx] = k0;
+    out1[idx] = k1;
+  }
+}
+
 // Stage 2a: 7 CTAs, radix-sort 1564 coarse keys -> top-128 candidate IDs per token.
 __global__ void CoarseSelectTop128(const uint64_t* __restrict__ coarse_in, int coarse_count,
                                    int* __restrict__ top_ids) {
@@ -653,4 +820,41 @@ int flint_q4_build_from_fp8(Fp8MatrixView src, void* data_out, void* scale_out, 
   BuildQ4FromFp8<<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
       src, static_cast<uint4*>(data_out), static_cast<uint4*>(scale_out));
   return cudaGetLastError();
+}
+
+int flint_dflash2_unembed_q2_rerank_c2(const void* hidden0_bf16, const void* hidden1_bf16,
+                                       UnembedQ2View q2, Fp8MatrixView fp8, int vocab,
+                                       void* coarse_scratch, ForwardDraftResult* result0,
+                                       ForwardDraftResult* result1, float* unary0, float* unary1,
+                                       void* stream) {
+  if (!hidden0_bf16 || !hidden1_bf16 || !q2.data || !q2.scale || !fp8.data || !fp8.scale ||
+      !coarse_scratch || !result0 || !result1 || !unary0 || !unary1 || q2.k != kWidth ||
+      fp8.k != kWidth || vocab < 1 || vocab > q2.n)
+    return cudaErrorInvalidValue;
+  auto s = static_cast<cudaStream_t>(stream);
+  int ctas = (vocab + kRowsPerCta - 1) / kRowsPerCta;
+  int coarse_count = ctas * kTopPerCta;
+  size_t slot_bytes = (flint_unembed_q2_scratch_bytes(vocab) + 255) & ~size_t(255);
+  auto* base0 = static_cast<char*>(coarse_scratch);
+  auto* base1 = base0 + slot_bytes;
+  auto* coarse0 = reinterpret_cast<uint64_t*>(base0);
+  auto* coarse1 = reinterpret_cast<uint64_t*>(base1);
+  UnembedQ2CoarseTopKC2<<<ctas, kWarps * 32, 0, s>>>(static_cast<const B*>(hidden0_bf16),
+                                                     static_cast<const B*>(hidden1_bf16), q2, vocab,
+                                                     coarse0, coarse1);
+  if (auto e = cudaGetLastError()) return e;
+  for (int b = 0; b < 2; ++b) {
+    auto* coarse = b ? coarse1 : coarse0;
+    auto* top_ids = reinterpret_cast<int*>(coarse + size_t(kQ2DraftTokens) * coarse_count);
+    auto* exact = reinterpret_cast<uint64_t*>(
+        reinterpret_cast<uintptr_t>(top_ids + kQ2DraftTokens * kRerankK + 15) & ~uintptr_t(15));
+    CoarseSelectTop128<<<kQ2DraftTokens, 256, 0, s>>>(coarse, coarse_count, top_ids);
+    if (auto e = cudaGetLastError()) return e;
+    Fp8RerankScore128<<<dim3(kRerankK / 8, kQ2DraftTokens), 256, 0, s>>>(
+        static_cast<const B*>(b ? hidden1_bf16 : hidden0_bf16), fp8, top_ids, exact);
+    if (auto e = cudaGetLastError()) return e;
+    Fp8RerankTop16<<<kQ2DraftTokens, 32, 0, s>>>(exact, b ? result1 : result0, b ? unary1 : unary0);
+    if (auto e = cudaGetLastError()) return e;
+  }
+  return cudaSuccess;
 }

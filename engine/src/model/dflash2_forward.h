@@ -37,6 +37,9 @@ class DFlash2Runner {
   void EnqueueBlockAt(const ForwardDraftSpec* spec, SpecTreeMeta* tree = nullptr) {
     RunBlock(spec, nullptr, tree);
   }
+  static void EnqueueBlockPair(DFlash2Runner& a, DFlash2Runner& b, const ForwardDraftSpec* spec_a,
+                               const ForwardDraftSpec* spec_b, SpecTreeMeta* tree_a = nullptr,
+                               SpecTreeMeta* tree_b = nullptr);
   void DraftDevice(const ForwardDraftSpec&);
   [[nodiscard]] const ForwardDraftSpec* device_spec() const { return spec_; }
   [[nodiscard]] const ForwardDraftResult* device_result() const { return result_; }

@@ -294,4 +294,89 @@ void DFlash2Runner::RunBlock(const ForwardDraftSpec* spec, DFlash2Capture* cap,
     Copy(cap->scores, scores, 7 * 16 * 16 * sizeof(float), s);
   }
 }
+void DFlash2Runner::EnqueueBlockPair(DFlash2Runner& a, DFlash2Runner& b,
+                                     const ForwardDraftSpec* spec_a, const ForwardDraftSpec* spec_b,
+                                     SpecTreeMeta* tree_a, SpecTreeMeta* tree_b) {
+  const auto& w = a.w_.draft;
+  const auto u = w.unembed_fp8.data ? w.unembed_fp8 : a.w_.unembed_fp8;
+  if (!w.weights_q4 || !w.unembed_q2.data || !u.data) {
+    a.EnqueueBlockAt(spec_a, tree_a);
+    b.EnqueueBlockAt(spec_b, tree_b);
+    return;
+  }
+  a.ClearStoredContext();
+  b.ClearStoredContext();
+  auto s = a.gemm_.stream();
+  const int32_t* d_ctx[2] = {&spec_a->pos, &spec_b->pos};
+  ScratchWorkspace ws(a.scratch_);
+  auto x0 = ws.Take<uint16_t>(8 * H), x1 = ws.Take<uint16_t>(8 * H);
+  auto h0 = ws.Take<uint16_t>(8 * H), h1 = ws.Take<uint16_t>(8 * H);
+  CheckCuda(
+      flint_dflash2_embed_block(a.w_.embed_weight, a.w_.embed_norm_weight, x0, s, &spec_a->anchor));
+  CheckCuda(
+      flint_dflash2_embed_block(a.w_.embed_weight, a.w_.embed_norm_weight, x1, s, &spec_b->anchor));
+  CheckCuda(flint_rmsnorm(
+      {x0, w.layers[0].input_layernorm, h0, nullptr, 8, H, FLINT_BF16, FLINT_BF16}, s));
+  CheckCuda(flint_rmsnorm(
+      {x1, w.layers[0].input_layernorm, h1, nullptr, 8, H, FLINT_BF16, FLINT_BF16}, s));
+  ScratchWorkspace layer(ws.rest);
+  auto q0 = layer.Take<uint16_t>(8 * Q), q1 = layer.Take<uint16_t>(8 * Q);
+  auto k0 = layer.Take<uint16_t>(8 * K), k1 = layer.Take<uint16_t>(8 * K);
+  auto gate0 = layer.Take<uint16_t>(8 * I), gate1 = layer.Take<uint16_t>(8 * I);
+  auto delta0 = layer.Take<uint16_t>(8 * 576), delta1 = layer.Take<uint16_t>(8 * 576);
+  auto filtered0 = layer.Take<uint16_t>(8 * H), filtered1 = layer.Take<uint16_t>(8 * H);
+  auto ss0 = layer.Take<float>(8 * (H / 16)), ss1 = layer.Take<float>(8 * (H / 16));
+  auto scores_workspace = static_cast<float*>(layer.rest.device_ptr);
+
+  for (int i = 0; i < 5; ++i) {
+    const auto& l = w.layers[i];
+    const auto& ql = w.layers_q4[i];
+    if (i) {
+      CheckCuda(flint_dflash2_conv_pre_norm(l.input_layernorm, ss0, x0, l.attention_kernel,
+                                            l.attention_base, delta0, filtered0, s));
+      CheckCuda(flint_dflash2_conv_pre_norm(l.input_layernorm, ss1, x1, l.attention_kernel,
+                                            l.attention_base, delta1, filtered1, s));
+    } else {
+      CheckCuda(
+          flint_dflash2_conv_pre(h0, l.attention_kernel, l.attention_base, delta0, filtered0, s));
+      CheckCuda(
+          flint_dflash2_conv_pre(h1, l.attention_kernel, l.attention_base, delta1, filtered1, s));
+    }
+    CheckCuda(flint_dflash2_qkv_q4_c2(filtered0, filtered1, ql.q_proj, ql.k_proj, ql.v_proj,
+                                      l.q_norm, l.k_norm, q0, q1, k0, k1, a.Cache(i), b.Cache(i),
+                                      d_ctx[0], d_ctx[1], s));
+    CheckCuda(flint_dflash2_block_attention(a.Cache(i), q0, gate0, scores_workspace,
+                                            layer.rest.bytes, 0, s, d_ctx[0]));
+    CheckCuda(flint_dflash2_block_attention(b.Cache(i), q1, gate1, scores_workspace,
+                                            layer.rest.bytes, 0, s, d_ctx[1]));
+    CheckCuda(flint_dflash2_conv_post_q4_c2(gate0, gate1, ql.o_proj, false, l.attention_base,
+                                            delta0, delta1, x0, x1, ss0, ss1, s));
+    CheckCuda(flint_dflash2_conv_pre_norm(l.post_attention_layernorm, ss0, x0, l.mlp_kernel,
+                                          l.mlp_base, delta0, filtered0, s));
+    CheckCuda(flint_dflash2_conv_pre_norm(l.post_attention_layernorm, ss1, x1, l.mlp_kernel,
+                                          l.mlp_base, delta1, filtered1, s));
+    CheckCuda(flint_dflash2_gate_up_q4_c2(filtered0, filtered1, ql.gate_proj, ql.up_proj, gate0,
+                                          gate1, s));
+    CheckCuda(flint_dflash2_conv_post_q4_c2(gate0, gate1, ql.down_proj, true, l.mlp_base, delta0,
+                                            delta1, x0, x1, ss0, ss1, s));
+    if (i == 4) {
+      CheckCuda(flint_dflash2_apply_norm(x0, w.norm, ss0, h0, s));
+      CheckCuda(flint_dflash2_apply_norm(x1, w.norm, ss1, h1, s));
+    }
+  }
+
+  auto proj0 = ws.Take<uint16_t>(7 * R), proj1 = ws.Take<uint16_t>(7 * R);
+  auto unary0 = ws.Take<float>(7 * 16), unary1 = ws.Take<float>(7 * 16);
+  auto scores0 = ws.Take<float>(7 * 16 * 16), scores1 = ws.Take<float>(7 * 16 * 16);
+  size_t slot_bytes = (flint_unembed_q2_scratch_bytes(V) + 255) & ~size_t(255);
+  auto coarse = ws.Take<char>(2 * slot_bytes);
+  CheckCuda(flint_dflash2_unembed_q2_rerank_c2(h0 + H, h1 + H, w.unembed_q2, u, V, coarse,
+                                               a.result_, b.result_, unary0, unary1, s));
+  a.gemm_.Multiply(h0 + H, w.projection, proj0, 7, R, H, FLINT_BF16, FLINT_BF16, true);
+  a.gemm_.Multiply(h1 + H, w.projection, proj1, 7, R, H, FLINT_BF16, FLINT_BF16, true);
+  CheckCuda(flint_dflash2_edges_walk(proj0, w.predecessor, w.successor, spec_a, a.result_, unary0,
+                                     scores0, s, tree_a));
+  CheckCuda(flint_dflash2_edges_walk(proj1, w.predecessor, w.successor, spec_b, b.result_, unary1,
+                                     scores1, s, tree_b));
+}
 }  // namespace flint
