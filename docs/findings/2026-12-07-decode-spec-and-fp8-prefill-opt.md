@@ -1,23 +1,27 @@
-# Forge Creative Lab: Tree-DFlash2, T=1 AR MMA, UnembedQ2, NF4-g16 Drafter, Small-BF16 & C2 Batched Drafting
+# Decode Speculation, C2 Batching, NVFP4 Attention & Dynamic-Scaled FP8 MoE Prefill
 
 - **Date:** 2026-12-07
-- **Branch / commits:** `codex/forge-creative-lab` (`1ba4f58..d248935`)
+- **Branch / commits:** `codex/decode-prefill-opt` (`1ba4f58..HEAD`)
 - **Hardware / config:** Single RTX 5080 16 GB (`sm_120a`, 84 SMs, 960 GB/s), CUDA 13.0, Inkling 2 Mini EXL3 (`3.3 bpw`, `moe_attn_segmented`) + DFlash 2 (`flint-fp8-b128`), NVFP4 Full KV, `prefill_chunk_size = 2048`, `spec_verify_len = 8`, `max_concurrent = 2`, 4 GiB pinned host prefix cache.
 
 ## Executive Summary
 
-Across nine verified optimization tracks on `codex/forge-creative-lab`, we reduced C1 decode round latency by **−5.9% to −6.9%**, improved C1 speculative decode throughput by **+7.61%** on `agent48` (**+10.58%** on `agent`, **+28.64%** on `short`), accelerated `T=1` autoregressive decode by **1.27×** (`7.58 → 5.98 ms`), accelerated long-context NVFP4 full attention by **−0.032 ms @ 64K / −0.070 ms @ 128K** (bit-exact, breaking `< 12.0 ms` at 128K), cut C2 per-round latency by **−1.03 ms/round** combined (**−0.384 ms/round** from batched `T=16` drafting + **−0.646 ms/round** from 16-row FP8 unembed, **+3.88%** C2 aggregate tok/s to **512.89 tok/s**), and reclaimed **336 MB** of VRAM via load-time streaming NF4 quantization—keeping **`max_context = 241,216`** fully resident in 16 GB VRAM (essentially identical to `main`'s `241,408`) with **zero target KLD** and **6/6 GPU acceptance gates green**.
+Across ten verified optimization tracks on `codex/decode-prefill-opt` (plus a full Astra code-review hardening pass), we achieved **both** major decode and prefill speedups on a single RTX 5080 16 GB:
+- **C1 Decode (`vs main`)**: round latency **−5.6% to −6.2%**, speculative decode throughput **+9.62%** on `agent48` (pooled **488.51 tok/s**, median **490.01 tok/s**, `48/48 tool_calls`), **+12.88%** on `agent`, **+26.25%** on `short`; `T=1` AR decode **1.27×** (`7.58 → 5.98 ms`); long-context NVFP4 attention **−0.032 ms @ 64K / −0.070 ms @ 128K** (bit-exact, `< 12.0 ms` at 128K).
+- **C1 Prefill (`vs main`)**: overflow-proof block-wise dynamic-scaled FP8 MoE prefill (`v ∈ [2, 46)`, `m16n8k32.f16.e4m3.e4m3.f16`) improves `agent48` paired `prefill_ms` by **1.1162× (`−10.41%`, 11,055 tok/s pooled, 119.91 s)** and `agent` by **1.1145× (11,131 tok/s pooled)**, cutting `agent48` end-to-end client latency by **−12.65%** (`1.145×`), while **beating `main`'s FP16 prefill in continuation KL vs exact FP32 MoE (`0.001326 < 0.001392`, p95 `0.00775 < 0.00874`, 99.65% Top-1)**.
+- **C2 Concurrency**: batched `T=16` drafter (**−0.384 ms/round**) + 16-row FP8 target unembed (**−0.646 ms/round**) save **−1.03 ms/C2 round** (**512.89 tok/s** aggregate C2 throughput, `186/186` parity).
+- **VRAM & Quality**: load-time streamed NF4 quantization reclaims **336 MB VRAM**, keeping **`max_context = 241,216`** fully resident in 16 GB VRAM (zero CPU offload), with **6/6 GPU acceptance gates** and **6/6 canary** passing.
 
-### Final Paired HTTP Benchmark vs `main` (`@kld-decode-*` → `@lab-final-*`, commit `b957d65`)
+### Final Paired HTTP Benchmark vs `main` (`@kld-decode-*` → `@opt-final-*`)
 
-| Suite | Cases / Runs | `server_tpot_ms` (cand/base) | `server_decode_tok_s` (95% CI) | `tokens_per_round` | `client_e2e_ms` | `prefill_ms` |
+| Suite | Cases / Runs | `prefill_ms` (cand/base) | `client_ttft_ms` | `server_tpot_ms` | `server_decode_tok_s` (95% CI) | `client_e2e_ms` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`agent48`** (`48/48 tool_calls`) | 48 / 48 | **`0.9408`** (`−5.92%`, `1.0630×`) `[0.9374, 0.9440]` | **`1.0761`** (`+7.61%`) `[1.0511, 1.0984]` | `1.0124` `[0.9880, 1.0331]` | **`0.9623`** (`−3.77%`) | `1.0000` |
-| **`agent`** (`12/12 tool_calls`) | 4 / 12 | **`0.9397`** (`−6.03%`, `1.0642×`) `[0.9331, 0.9464]` | **`1.1058`** (`+10.58%`) `[1.0282, 1.1705]` | `1.0367` `[0.9564, 1.1019]` | `1.0055` | `1.0058` |
-| **`short`** (`9/9 length`) | 3 / 9 | **`0.9306`** (`−6.94%`, `1.0746×`) `[0.9125, 0.9423]` | **`1.2864`** (`+28.64%`) `[1.0613, 1.7070]` | `1.1968` `[1.0000, 1.6000]` | **`0.8510`** (`−14.90%`) | `0.9576` |
+| **`agent48`** (`48/48 tool_calls`) | 48 / 48 | **`0.8959`** (**1.1162×**) `[0.8944, 0.8974]` | **`0.8908`** (**1.1226×**) | **`0.9382`** (`−6.18%`) | **`1.0962`** (**+9.62%**) `[1.0737, 1.1201]` | **`0.8735`** (**−12.65%**) |
+| **`agent`** (`12/12 tool_calls`) | 4 / 12 | **`0.8973`** (**1.1145×**) `[0.8951, 0.9013]` | **`0.9003`** (**1.1108×**) | **`0.9392`** (`−6.08%`) | **`1.1288`** (**+12.88%**) `[1.0755, 1.1837]` | **`0.9056`** (**−9.44%**) |
+| **`short`** (`9/9 length`) | 3 / 9 | **`0.9238`** (**1.0824×**) `[0.9194, 0.9293]` | **`0.9283`** (**1.0773×**) | **`0.9436`** (`−5.64%`) | **`1.2625`** (**+26.25%**) `[0.9779, 1.6339]` | **`0.8476`** (**−15.24%**) |
 
-- `agent48` pooled decode: **473.00 tok/s**, median **482.99 tok/s**, median TPOT **10.71 ms**, pooled TPOT **10.68 ms** (`48/48 tool_calls`, `max_context = 241,216`).
-- `short` pooled decode: **500.97 tok/s**, median **534.42 tok/s**, median TPOT **9.81 ms** (`short_review` **632.5 tok/s**).
+- `agent48` pooled prefill: **11,055 tok/s** (`1,325,569` prompt tokens in **119.91 s**); pooled decode: **488.51 tok/s**, median **490.01 tok/s**, median TPOT **10.69 ms** (`48/48 tool_calls`, `max_context = 241,216`).
+- `agent` pooled prefill: **11,131 tok/s** (`330,918` prompt tokens in **29.73 s**); pooled decode: **485.64 tok/s** (`12/12 tool_calls`).
 - `canary`: **6/6 PASS** (`math_reasoning`, `code_bugfix`, `tool_call_single`, `tool_call_multi`, `stop_sequence`, `utf8_stream_parity`).
 
 ---
@@ -80,6 +84,17 @@ Across nine verified optimization tracks on `codex/forge-creative-lab`, we reduc
   - **64K ctx:** `11.2074 → 11.1755 ms` (**−0.032 ms**, 5/5 rounds faster; `Nvfp4DecodeMma<1>` `0.827 → 0.795 ms`, **−3.9%**)
   - **128K ctx:** `12.0634 → 11.9934 ms` (**−0.070 ms**, 5/5 rounds faster, crossing `< 12.0 ms/round` at 128K context)
 
+### 10. Overflow-Proof Block-Wise Dynamic-Scaled FP8 MoE Prefill
+- Implemented `sm_120a` `mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16` (450 TFLOPS) for `GroupedMoePrefill` (`exl3_moe_mma.cu`) on visits `v ∈ [2, 46)` (`t > 32`, `fast` path), keeping visits `0..1` and `46..47`, all Dense projections, and all `T <= 32` decode paths in exact FP16:
+  - **EXL3 weight decode**: scales weights 2× (`0x22ee, 0xcd31` → `[-6.91, +6.90]`, quantized E4M3 max `7.0`) inside the existing `fma.rn.f16x2` instruction, then packs 4 E4M3 weights per lane with zero warp shuffles.
+  - **Per-192-segment dynamic scale (`Gate/Up`, `K=2304`)**: `PrepareFragmentsFp8Seg` computes `PanelWht(128)` into 8B-aligned `Quad<__half>` smem (`18 KiB`, `__syncwarp()`), then reduces exact per-192-segment `amax` with `kGateUpFp8Peak = 48.f` (`192 × 7.0 × 48.0 = 64,512 < 65,504` strict FP16 non-overflow bound; 3,072× normal E4M3 dynamic range), storing FP32 scales in the unused half of `rotated` (**0 B extra VRAM**).
+  - **Per-128-panel dynamic scale (`Down`, `K=1152`)**: scales each 128-element Hadamard panel with `kDownFp8Peak = 64.f` (`128 × 7.0 × 64.0 = 57,344 < 65,504` strict FP16 non-overflow bound) and wraps `DownPass` in `__noinline__` (**0 B spills** across all 19 kernels).
+- **Measured speed & KLD (`570` agent continuation positions, `4` cases including 55K `psf__requests-1142`):**
+  - Isolated `T=2048, pos=0` Forge prefill: `168.34 → 149.21 ms` (**1.128×**; `GroupedMoePrefill<2304>` `59.14 → 43.30 ms`, `GroupedMoePrefill<1152>` `30.90 → 26.18 ms`, 0 B spills, 0 B VRAM loss).
+  - Teacher-forced 256-token continuation KL vs exact FP32 MoE (`ref-moe-fp32acc`): **0.001326** (p95 **0.00775**, Top-1 **99.65%**, `django = 0.000608`, `requests 55K = 0.000816`) — **strictly lower than `main`'s clamped FP16 prefill (`0.001392`, p95 `0.00874`, Top-1 `99.65%`)**.
+  - Production HTTP `agent48` (`@opt-final-agent48` vs `@lab-final-agent48`): **`prefill_ms = 0.8959` (1.1162×, 11,055 tok/s pooled)**, **`client_ttft_ms = 0.8991` (1.1122×)**, **`server_tpot_ms = 0.9972`** (zero decode regression), `48/48 tool_calls`.
+  - **Why Dense FP8 and INT8 MoE were rejected:** Dense FP8 (`QKV+O_gate+O_proj` or `Q+O_gate+O_proj`) had ~4× worse KL-per-ms (`0.00244 / 0.00193` vs `main` for only `−7.2 / −4.9 ms`). Per-128-panel INT8 `s8×s8→s32` MoE suffered `int32` chunk register pressure (`164.83 ms`, only `1.02×`).
+
 ---
 
 ## Rejected Dead Ends (Do Not Repeat)
@@ -94,8 +109,9 @@ Across nine verified optimization tracks on `codex/forge-creative-lab`, we reduc
 
 ---
 
-## Final Acceptance Verification (`d248935`)
+## Final Acceptance Verification
 
-- `./bin/dev check --gpu --only ctest,ops-golden,e2e-golden,runtime-golden,forge-host,server`: **ALL 6/6 PASSED** (`ctest` 12/12, `ops-golden`, `e2e-golden` `288/288`, `runtime-golden` `288/288` + `native C2 DFlash parity = 186/186`, `forge-host` `0 B` leak, `server` chat golden + smoke).
-- `loader_tests` on real `flint-fp8-b128` + DFlash 2 weights: **PASSED** (`0 B` leak on repeated load, `weights_B = 12,605,924,608`).
-- `./bin/bench run --suite canary,short,agent,agent48`: **6/6 canary PASS**, **48/48 `tool_calls`**, **`max_context = 241,216`**.
+- **Astra (`gpt-6.2-astra`) code review hardening:** Resolved all 12 findings (5 Critical, 5 Moderate, 2 Minor) prior to final acceptance — strict FP16 non-overflow bounds (`w×2`, peaks `48/64`), `PrepareFragmentsFp8Seg` `Quad<__half>` alignment + `__syncwarp()` + safe scale guards, per-round/per-slot `used_tree` tracking in async C1/C2 and sync C1 tree rollback (`CommitVerify`), Forge ABI bump `10 → 11` (verified v10 module rejection) + C11-clean `forward_abi.h` (`cc -std=c11 -fsyntax-only`), SWA tree padded-key shift guard, Q2/Q4 wrapper bounds checks + `vid < fp8.n` guard + `nxt{}` init, honest pre-EOS parity reporting in `test_runtime_gpu.cpp`, and `WeightsArena::Load` expert-table stream sync.
+- `./bin/dev check --local`: **ALL PASSED** (`pytest` 247/247, `cargo` 50/50, `format`, `lint`, `hygiene`).
+- `./bin/dev check --gpu --only ctest,ops-golden,e2e-golden,runtime-golden,forge-host,server`: **ALL 6/6 PASSED** (`ctest` 12/12 including ABI v11 `forge_tests`, `ops-golden`, `e2e-golden` `288/288`, `runtime-golden` `288/288` + `0` tolerated tie flips + `native C2 DFlash parity = 186/186`, `forge-host` `0 B` leak, `server` chat golden + smoke).
+- `./bin/bench run --suite canary,short,agent,agent48`: **6/6 canary PASS**, **48/48 `tool_calls`**, **11,055 tok/s** pooled prefill, **488.51 tok/s** pooled decode, **`max_context = 241,216`**.
