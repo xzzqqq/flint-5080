@@ -25,6 +25,12 @@ __device__ inline unsigned ScalePair(uint8_t scale) {
   return h;
 }
 
+__device__ inline unsigned ScaleTwo(uint16_t pair) {
+  unsigned h;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"(pair));
+  return h;
+}
+
 __device__ inline unsigned HalfDequant(uint8_t data, unsigned scale) {
   unsigned h;
   asm("{ .reg .b8 b, unused; mov.b16 {b, unused}, %1; cvt.rn.f16x2.e2m1x2 %0, b;"
@@ -64,7 +70,7 @@ struct alignas(16) PackedTile {
   uint8_t sk[64][8], sv[64][8];
 };
 
-template <int threads>
+template <int threads, bool Full = false>
 __device__ inline void StageTile(PackedTile& tile, Nvfp4AttentionParams p, int start, int length) {
   int tid = threadIdx.x;
   size_t base = PackedHead(start, blockIdx.x);
@@ -72,15 +78,24 @@ __device__ inline void StageTile(PackedTile& tile, Nvfp4AttentionParams p, int s
   for (int i = tid; i < 256; i += threads) {
     int row = i / 4, byte = (i % 4) * 16;
     size_t src = (base + row) * 64 + byte;
-    int valid = start + row < length ? 16 : 0;
-    CopyAsync(tile.k.at(row, byte), static_cast<const uint8_t*>(p.cache_k) + src, valid);
-    CopyAsync(tile.v.at(row, byte), static_cast<const uint8_t*>(p.cache_v) + src, valid);
+    if constexpr (Full) {
+      CopyAsyncFull(tile.k.at(row, byte), static_cast<const uint8_t*>(p.cache_k) + src);
+      CopyAsyncFull(tile.v.at(row, byte), static_cast<const uint8_t*>(p.cache_v) + src);
+    } else {
+      int valid = start + row < length ? 16 : 0;
+      CopyAsync(tile.k.at(row, byte), static_cast<const uint8_t*>(p.cache_k) + src, valid);
+      CopyAsync(tile.v.at(row, byte), static_cast<const uint8_t*>(p.cache_v) + src, valid);
+    }
   }
   if (tid < 64) {
     int row = (tid % 32) * 2;
-    int valid = min(2, max(0, length - start - row)) * 8;
     auto* src = static_cast<const uint8_t*>(tid < 32 ? p.scale_k : p.scale_v);
-    CopyAsync(tid < 32 ? tile.sk[row] : tile.sv[row], src + (base + row) * 8, valid);
+    if constexpr (Full) {
+      CopyAsyncFull(tid < 32 ? tile.sk[row] : tile.sv[row], src + (base + row) * 8);
+    } else {
+      int valid = min(2, max(0, length - start - row)) * 8;
+      CopyAsync(tid < 32 ? tile.sk[row] : tile.sv[row], src + (base + row) * 8, valid);
+    }
   }
   asm volatile("cp.async.commit_group;" ::: "memory");
 }
@@ -99,6 +114,14 @@ __device__ inline FragB KeyFragment(const PackedTile& t, int row, int k, int pai
   return {{HalfDequant(packed.x >> (8 * pair), scale), HalfDequant(packed.y >> (8 * pair), scale)}};
 }
 
+__device__ inline void KeyFragmentPair(const PackedTile& t, int row, int kp, int pair, unsigned s0,
+                                       unsigned s1, FragB& b0, FragB& b1) {
+  uint4 packed = *reinterpret_cast<const uint4*>(t.k.at(row, kp * 16));
+  const int sh = 8 * pair;
+  b0 = {{HalfDequant(packed.x >> sh, s0), HalfDequant(packed.y >> sh, s0)}};
+  b1 = {{HalfDequant(packed.z >> sh, s1), HalfDequant(packed.w >> sh, s1)}};
+}
+
 struct ValuePanels {
   FragB low, high;
 };
@@ -110,43 +133,49 @@ __device__ inline unsigned TransposeValues(unsigned h, int odd) {
   return odd ? __byte_perm(other, h, 0x7632) : __byte_perm(h, other, 0x5410);
 }
 
-__device__ inline ValuePanels LoadValuePanels(const PackedTile& tile, int key, int block,
-                                              int group) {
-  ValuePanels panels;
-#pragma unroll
-  for (int i = 0; i < 2; ++i) {
-    int row = key + 8 * i + (group & 1), byte = 8 * block;
-    unsigned scale = ScalePair(tile.sv[row][block]);
-    unsigned lo = HalfDequant(*tile.v.at(row, byte + group / 2), scale);
-    unsigned hi = HalfDequant(*tile.v.at(row, byte + group / 2 + 4), scale);
-    panels.low.x[i] = TransposeValues(lo, group & 1);
-    panels.high.x[i] = TransposeValues(hi, group & 1);
-  }
-  return panels;
-}
-
 template <int parts>
 __device__ inline void AccumulatePV(FragC (&acc)[16], const FragA (&prob)[parts],
                                     const PackedTile& tile, int first, int pair, int group,
                                     const float (&old)[2]) {
+  const int odd = group & 1, g2 = group / 2;
 #pragma unroll
-  for (int block = 0; block < 8; ++block) {
-    unsigned low[2]{}, high[2]{};
+  for (int bp = 0; bp < 4; ++bp) {
+    unsigned sp[parts][2];
 #pragma unroll
     for (int k = 0; k < parts; ++k) {
-      ValuePanels b = LoadValuePanels(tile, first + k * 16 + pair * 2, block, group);
-      MmaHalf(low, prob[k], b.low);
-      MmaHalf(high, prob[k], b.high);
+      int key = first + k * 16 + pair * 2;
+      sp[k][0] = ScaleTwo(*reinterpret_cast<const uint16_t*>(&tile.sv[key + odd][bp * 2]));
+      sp[k][1] = ScaleTwo(*reinterpret_cast<const uint16_t*>(&tile.sv[key + 8 + odd][bp * 2]));
     }
 #pragma unroll
-    for (int r = 0; r < 2; ++r) {
-      float2 a = UnpackHalf(low[r]), b = UnpackHalf(high[r]);
-      auto* l = acc[block * 2].x + 2 * r;
-      auto* h = acc[block * 2 + 1].x + 2 * r;
-      l[0] = fmaf(l[0], old[r], 4.f * a.x);
-      l[1] = fmaf(l[1], old[r], 4.f * a.y);
-      h[0] = fmaf(h[0], old[r], 4.f * b.x);
-      h[1] = fmaf(h[1], old[r], 4.f * b.y);
+    for (int sub = 0; sub < 2; ++sub) {
+      const int block = bp * 2 + sub, byte = 8 * block;
+      const unsigned perm = sub ? 0x3232u : 0x1010u;
+      unsigned low[2]{}, high[2]{};
+#pragma unroll
+      for (int k = 0; k < parts; ++k) {
+        int key = first + k * 16 + pair * 2;
+        ValuePanels b;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          int row = key + 8 * i + odd;
+          unsigned scale = __byte_perm(sp[k][i], sp[k][i], perm);
+          b.low.x[i] = TransposeValues(HalfDequant(*tile.v.at(row, byte + g2), scale), odd);
+          b.high.x[i] = TransposeValues(HalfDequant(*tile.v.at(row, byte + g2 + 4), scale), odd);
+        }
+        MmaHalf(low, prob[k], b.low);
+        MmaHalf(high, prob[k], b.high);
+      }
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        float2 a = UnpackHalf(low[r]), b = UnpackHalf(high[r]);
+        auto* l = acc[block * 2].x + 2 * r;
+        auto* h = acc[block * 2 + 1].x + 2 * r;
+        l[0] = fmaf(l[0], old[r], 4.f * a.x);
+        l[1] = fmaf(l[1], old[r], 4.f * a.y);
+        h[0] = fmaf(h[0], old[r], 4.f * b.x);
+        h[1] = fmaf(h[1], old[r], 4.f * b.y);
+      }
     }
   }
 }

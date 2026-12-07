@@ -63,6 +63,13 @@ __device__ inline void CopyAsync(void* dst, const void* src, int valid) {
                : "memory");
 }
 
+__device__ inline void CopyAsyncFull(void* dst, const void* src) {
+  asm volatile(
+      "cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(uint32_t(__cvta_generic_to_shared(dst))),
+      "l"(src)
+      : "memory");
+}
+
 struct FragA {
   unsigned x[4];
 };
