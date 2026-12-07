@@ -30,7 +30,8 @@ class InklingRunner {
                            const int32_t* d_error_code, const SpecAcceptPath* path = nullptr);
   void MarkInGraphCommitted(uint32_t pos, uint32_t len, uint32_t committed);
   [[nodiscard]] uint64_t forward_generation() const;
-  bool CommitVerify(uint32_t pos_offset, uint32_t verify_len, uint32_t accepted_len);
+  bool CommitVerify(uint32_t pos_offset, uint32_t verify_len, uint32_t accepted_len,
+                    const SpecAcceptPath* path = nullptr);
   [[nodiscard]] ForwardGraphStats graph_stats() const;
 
  private:

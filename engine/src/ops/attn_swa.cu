@@ -310,7 +310,7 @@ __global__ void SwaDecodeMma(AttentionParams p) {
           int dist = pos[r] - key;
           bool masked = row + 8 * r >= rows || key >= end;
           if constexpr (!draft && Tree) {
-            if (tree_tile && key >= base) {
+            if (tree_tile && key >= base && key < end) {
               int k_tok = key - base;
               masked = masked || !((qmask[r] >> k_tok) & 1);
               dist = (pos[r] - base) - int((packed_depths >> (3 * k_tok)) & 7u);

@@ -82,6 +82,7 @@ struct C2BatchRunner::Impl {
   int *ids, *next;
   uint16_t* taps[2]{};
   Trace* traces[2]{};
+  std::array<bool, 2> last_used_tree{};
   ForwardGraphStats stats{};
   using Key = std::tuple<int, SpecSampleMode, SpecSampleMode>;
   std::map<Key, Graph> graphs;
@@ -537,8 +538,13 @@ std::array<SpecVerifyOutput, 2> C2BatchRunner::RunSpecRound(
   c.Run({len, mode[0], mode[1]}, graph, [&] { c.SpecBody(len, mode); });
   CheckCuda(cudaMemcpyAsync(&c.host->out, &c.device->out, sizeof(c.host->out),
                             cudaMemcpyDeviceToHost, c.stream));
-  CheckCuda(cudaMemcpyAsync(&c.host->path, &c.device->path, sizeof(c.host->path),
-                            cudaMemcpyDeviceToHost, c.stream));
+  for (int b = 0; b < 2; ++b) {
+    c.last_used_tree[b] = (len == kDraftBlockSize && mode[b] == SPEC_SAMPLE_GREEDY &&
+                           !c.gemm.match_batched_reductions());
+    if (c.last_used_tree[b])
+      CheckCuda(cudaMemcpyAsync(&c.host->path[b], &c.device->path[b], sizeof(SpecAcceptPath),
+                                cudaMemcpyDeviceToHost, c.stream));
+  }
   CheckCuda(cudaStreamSynchronize(c.stream));
   return c.host->out;
 }
@@ -553,7 +559,7 @@ void C2BatchRunner::RollbackShortened(int b, uint32_t pos, uint32_t len, uint32_
     throw std::invalid_argument("invalid C2 rollback");
   CheckCuda(flint_swa_kv_restore_range(kv.swa_kv, trace->backup, pos, len, committed,
                                        graph_committed, c.stream));
-  if (len == kDraftBlockSize && !c.host->path[b].is_linear) {
+  if (c.last_used_tree[b] && len == kDraftBlockSize && !c.host->path[b].is_linear) {
     CheckCuda(flint_sconv_commit_tree_host(trace->kv, kv.kv_conv_state, 2 * kNumLogicalVisits,
                                            kKvDim, len, committed, &c.host->path[b], c.stream));
     CheckCuda(flint_sconv_commit_tree_host(trace->sub, kv.sublayer_conv_state,

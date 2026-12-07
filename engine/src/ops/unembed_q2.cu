@@ -170,7 +170,7 @@ __global__ void UnembedQ2CoarseTopK(const B* __restrict__ hidden, UnembedQ2View 
 
 #pragma unroll 1
       for (int blk = 0; blk < kBlocks; ++blk) {
-        uint4 nxt;
+        uint4 nxt{};
         if (blk + 1 < kBlocks)
           nxt = LoadCs(static_cast<const uint4*>(q2.data) + (tile_base + blk + 1) * 32 + lane);
         uint32_t sc_raw = __ldg(q2.scale + (tile_base + blk) * 8 + group);
@@ -314,7 +314,7 @@ __global__ void UnembedQ2CoarseTopKC2(const B* __restrict__ hidden0, const B* __
 
 #pragma unroll 1
       for (int blk = 0; blk < kBlocks; ++blk) {
-        uint4 nxt;
+        uint4 nxt{};
         if (blk + 1 < kBlocks)
           nxt = LoadCs(static_cast<const uint4*>(q2.data) + (tile_base + blk + 1) * 32 + lane);
         uint32_t sc_raw = __ldg(q2.scale + (tile_base + blk) * 8 + group);
@@ -478,6 +478,13 @@ __global__ void Fp8RerankScore128(const B* __restrict__ hidden, Fp8MatrixView fp
   __syncthreads();
 
   int vid = top_ids[t * kRerankK + cand];
+  if (vid < 0 || vid >= fp8.n) {
+    if (lane == 0) {
+      uint32_t ord = OrderedFloatBits(-1e30f);
+      exact_out[t * kRerankK + cand] = (uint64_t(ord) << 18) | (uint64_t(~0u) & 0x3ffffu);
+    }
+    return;
+  }
   const uint8_t* wrow = fp8.data + size_t(vid) * kWidth;
   int src_blocks = kWidth / fp8.block_k;
   const float* srow = fp8.scale + size_t(vid) * src_blocks;
@@ -763,8 +770,8 @@ size_t flint_unembed_q2_scratch_bytes(int vocab) {
 
 int flint_unembed_q2_build_from_fp8(Fp8MatrixView src, void* data_out, void* scale_out,
                                     void* stream) {
-  if (!src.data || !src.scale || !data_out || !scale_out || src.k != kWidth ||
-      (src.block_k != 128 && src.block_k != 64))
+  if (!src.data || !src.scale || !data_out || !scale_out || src.n <= 0 || (src.n % 16) != 0 ||
+      src.k != kWidth || (src.block_k != 128 && src.block_k != 64))
     return cudaErrorInvalidValue;
   int tiles = (src.n + 15) / 16;
   dim3 grid((tiles + 3) / 4, kBlocks);
@@ -778,7 +785,8 @@ int flint_dflash2_unembed_q2_rerank(const void* hidden_bf16, UnembedQ2View q2, F
                                     int vocab, void* coarse_scratch, ForwardDraftResult* result,
                                     float* unary, void* stream) {
   if (!hidden_bf16 || !q2.data || !q2.scale || !fp8.data || !fp8.scale || !coarse_scratch ||
-      !result || !unary || q2.k != kWidth || fp8.k != kWidth || vocab < 1 || vocab > q2.n)
+      !result || !unary || q2.k != kWidth || fp8.k != kWidth || vocab < 1 || vocab > q2.n ||
+      vocab > fp8.n || (q2.n % 16) != 0 || (fp8.block_k != 128 && fp8.block_k != 64))
     return cudaErrorInvalidValue;
   auto s = static_cast<cudaStream_t>(stream);
   int ctas = (vocab + kRowsPerCta - 1) / kRowsPerCta;
@@ -810,8 +818,9 @@ size_t flint_q4_scale_bytes(int n, int k) {
   return size_t(tiles) * blocks * 8 * sizeof(uint4);
 }
 int flint_q4_build_from_fp8(Fp8MatrixView src, void* data_out, void* scale_out, void* stream) {
-  if (!src.data || !src.scale || !data_out || !scale_out || (src.k % kQ4BlockK) != 0 ||
-      (src.block_k != 128 && src.block_k != 64))
+  if (!src.data || !src.scale || !data_out || !scale_out || src.n <= 0 || (src.n % 16) != 0 ||
+      src.k <= 0 || (src.k % kQ4BlockK) != 0 || (src.block_k != 128 && src.block_k != 64) ||
+      (src.k % src.block_k) != 0)
     return cudaErrorInvalidValue;
   int tiles = (src.n + 15) / 16;
   int blocks = src.k / kQ4BlockK;
@@ -829,7 +838,8 @@ int flint_dflash2_unembed_q2_rerank_c2(const void* hidden0_bf16, const void* hid
                                        void* stream) {
   if (!hidden0_bf16 || !hidden1_bf16 || !q2.data || !q2.scale || !fp8.data || !fp8.scale ||
       !coarse_scratch || !result0 || !result1 || !unary0 || !unary1 || q2.k != kWidth ||
-      fp8.k != kWidth || vocab < 1 || vocab > q2.n)
+      fp8.k != kWidth || vocab < 1 || vocab > q2.n || vocab > fp8.n || (q2.n % 16) != 0 ||
+      (fp8.block_k != 128 && fp8.block_k != 64))
     return cudaErrorInvalidValue;
   auto s = static_cast<cudaStream_t>(stream);
   int ctas = (vocab + kRowsPerCta - 1) / kRowsPerCta;

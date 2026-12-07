@@ -68,6 +68,8 @@ struct SpeculativeRunner::Impl {
   SpecVerifyOutput* host_outputs{};
   SpecAcceptPath* host_paths{};
   SpecAcceptPath last_path{};
+  bool slot_used_tree[2]{};
+  bool last_used_tree = false;
   cudaEvent_t done_events[2]{};
   const Slot* async_slot{};
   const uint32_t capacity;
@@ -98,14 +100,20 @@ struct SpeculativeRunner::Impl {
     CheckCuda(cudaMemcpyAsync(device, host, stops ? offsetof(Storage, output) : sizeof(Inputs),
                               cudaMemcpyHostToDevice, target.stream()));
   }
-  void LaunchAsync(int slot, cudaGraphExec_t graph) {
+  bool UseTree(uint32_t len, SpecSampleMode mode) const {
+    return len == kDraftBlockSize && mode == SPEC_SAMPLE_GREEDY &&
+           !target.match_batched_reductions();
+  }
+  void LaunchAsync(int slot, cudaGraphExec_t graph, bool use_tree) {
     auto stream = target.stream();
+    slot_used_tree[slot] = use_tree;
     CheckCuda(cudaGraphLaunch(graph, stream));
     ++stats.launches;
     CheckCuda(cudaMemcpyAsync(host_outputs + slot, &device->output, sizeof(SpecVerifyOutput),
                               cudaMemcpyDeviceToHost, stream));
-    CheckCuda(cudaMemcpyAsync(host_paths + slot, &device->path, sizeof(SpecAcceptPath),
-                              cudaMemcpyDeviceToHost, stream));
+    if (use_tree)
+      CheckCuda(cudaMemcpyAsync(host_paths + slot, &device->path, sizeof(SpecAcceptPath),
+                                cudaMemcpyDeviceToHost, stream));
     CheckCuda(cudaEventRecord(done_events[slot], stream));
   }
   void Enqueue(const ForwardSpecRoundSpec& s, SpecSampleMode mode, bool& backed_up) {
@@ -201,7 +209,7 @@ SpeculativeRunner::AsyncSession SpeculativeRunner::StartAsync(const ForwardSpecR
   c.async_slot = &c.Prepare(s, mode);
   AsyncSession session(c, s.input.pos, s.input.verify_len);
   c.Upload(s.input, &stops);
-  c.LaunchAsync(0, c.async_slot->graph);
+  c.LaunchAsync(0, c.async_slot->graph, c.UseTree(s.input.verify_len, mode));
   return session;
 }
 
@@ -238,7 +246,8 @@ SpecVerifyOutput SpeculativeRunner::AsyncSession::WaitOldest() {
     throw std::logic_error("no async round to wait for");
   CheckCuda(cudaEventSynchronize(runner_->done_events[oldest_]));
   auto out = runner_->host_outputs[oldest_];
-  runner_->last_path = runner_->host_paths[oldest_];
+  runner_->last_used_tree = runner_->slot_used_tree[oldest_];
+  if (runner_->last_used_tree) runner_->last_path = runner_->host_paths[oldest_];
   oldest_ = 1 - oldest_;
   state_ = state_ == AsyncState::kTwoInFlight ? AsyncState::kOneInFlight : AsyncState::kIdle;
   return out;
@@ -249,7 +258,8 @@ SpeculativeRunner::AsyncRound SpeculativeRunner::AsyncSession::Step(bool chain_n
     throw std::logic_error("async step requires one in-flight round");
   if (chain_next) {
     state_ = AsyncState::kTwoInFlight;
-    runner_->LaunchAsync(1 - oldest_, runner_->async_slot->chained_graph);
+    runner_->LaunchAsync(1 - oldest_, runner_->async_slot->chained_graph,
+                         runner_->slot_used_tree[oldest_]);
   }
   AsyncRound round{WaitOldest(), pos_, len_, chain_next};
   last_committed_ = 0;
@@ -277,8 +287,9 @@ void SpeculativeRunner::AsyncSession::RollbackShortened(uint32_t pos, uint32_t l
   if (!active() || state_ != AsyncState::kIdle || !last_committed_ ||
       pos != pos_ - last_committed_ || len != len_ || graph_committed != last_committed_)
     throw std::logic_error("rollback requires the most recent completed round");
-  if (runner_->target.RollbackInGraphVerify(pos, len, committed, graph_committed,
-                                            &runner_->last_path))
+  if (runner_->target.RollbackInGraphVerify(
+          pos, len, committed, graph_committed,
+          runner_->last_used_tree ? &runner_->last_path : nullptr))
     CheckCuda(cudaStreamSynchronize(runner_->target.stream()));
   last_committed_ = 0;
 }
@@ -294,7 +305,9 @@ void SpeculativeRunner::CommitSync(uint32_t pos, uint32_t len, uint32_t committe
                                    const void* taps) {
   auto& c = *impl_;
   if (c.async_slot) throw std::logic_error("async session still active");
-  const bool target_work = c.target.CommitVerify(pos, len, committed);
+  const bool target_work =
+      c.target.CommitVerify(pos, len, committed, c.last_used_tree ? &c.last_path : nullptr);
+  c.last_used_tree = false;
   const bool draft_work = c.draft.StoreContextKv(taps, committed, pos);
   if (target_work || draft_work) CheckCuda(cudaStreamSynchronize(c.target.stream()));
 }
@@ -322,9 +335,15 @@ ForwardSpecRoundResult SpeculativeRunner::Run(const ForwardSpecRoundSpec& reques
       c.Enqueue(s, mode, backed_up);
     }
     CheckCuda(cudaEventRecord(c.stop, stream));
+    const bool use_tree = c.UseTree(in.verify_len, mode);
     CheckCuda(cudaMemcpyAsync(&c.host->output, &c.device->output, sizeof(SpecVerifyOutput),
                               cudaMemcpyDeviceToHost, stream));
+    if (use_tree)
+      CheckCuda(cudaMemcpyAsync(&c.host->path, &c.device->path, sizeof(SpecAcceptPath),
+                                cudaMemcpyDeviceToHost, stream));
     CheckCuda(cudaStreamSynchronize(stream));
+    c.last_used_tree = use_tree;
+    if (use_tree) c.last_path = c.host->path;
     ForwardSpecRoundResult result{c.host->output};
     CheckCuda(cudaEventElapsedTime(&result.elapsed_ms, c.start, c.stop));
     const auto& out = result.output;

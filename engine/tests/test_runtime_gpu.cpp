@@ -562,7 +562,7 @@ void VerifyBatches(const ModelWeightsView& weights, uint32_t max_context, const 
   s.all_token_logits = 1;
   const int eos = int(weights.config.eos_token_id);
   bool saw_eos = spec.ids.front() == eos;
-  int tie_flips = 0;
+  int tie_flips = 0, pre_eos_total = 0, pre_eos_exact = 0;
   for (size_t j = 1; j < spec.ids.size(); j += width) {
     s.pos_offset = prompt.size() + j - 1;
     size_t rows = std::min<size_t>(width, spec.ids.size() - j);
@@ -590,7 +590,10 @@ void VerifyBatches(const ModelWeightsView& weights, uint32_t max_context, const 
     }
     CheckCuda(cudaMemcpy(verified.data(), next, sizeof(verified), cudaMemcpyDeviceToHost));
     for (size_t k = 0; k < rows; ++k) {
-      if (verified[k] != spec.ids[j + k]) {
+      if (!saw_eos) ++pre_eos_total;
+      if (verified[k] == spec.ids[j + k]) {
+        if (!saw_eos) ++pre_eos_exact;
+      } else {
         std::vector<float> scores(vocab);
         CheckCuda(cudaMemcpy(scores.data(), logits + k * vocab, vocab * sizeof(float),
                              cudaMemcpyDeviceToHost));
@@ -604,8 +607,8 @@ void VerifyBatches(const ModelWeightsView& weights, uint32_t max_context, const 
       if (spec.ids[j + k] == eos) saw_eos = true;
     }
   }
-  std::cout << name << " teacher-forced T=8=" << spec.ids.size() << "/" << spec.ids.size()
-            << std::endl;
+  std::cout << name << " teacher-forced T=8=" << pre_eos_exact << "/" << pre_eos_total
+            << " (tolerated_tie_flips=" << tie_flips << ")" << std::endl;
 }
 std::array<Result, 2> RunOrderedPair(EngineHandle* e, const std::vector<int32_t>& a,
                                      RequestParams pa, const std::vector<int32_t>& b,

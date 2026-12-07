@@ -484,6 +484,7 @@ WeightsArena WeightsArena::Load(const std::filesystem::path& dir, cudaStream_t s
     }
     view.draft.weights_q4 = 1;
   }
+  if (!build_q2 && !build_q4) CheckCuda(cudaStreamSynchronize(stream), "sync expert table");
   return result;
 }
 
