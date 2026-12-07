@@ -1,4 +1,5 @@
 #pragma once
+#include "spec_tree.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -39,6 +40,11 @@ typedef struct {
   float *state, *partial;
   float* trace;
   void* hidden;
+#ifdef __cplusplus
+  const SpecTreeMeta* tree = nullptr;
+#else
+  const SpecTreeMeta* tree;
+#endif
 } MoeConvParams;
 int flint_moe_group_tokens(MoeGroupParams p, void* cuda_stream);
 int flint_moe_small_router(const void* x, const void* w, float* parts, RouterParams p,

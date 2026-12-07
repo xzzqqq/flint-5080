@@ -195,38 +195,132 @@ __global__ void Edges(const B* proj, const B* a, const B* b, const ForwardDraftS
   for (int d = 16; d; d /= 2) dot += __shfl_down_sync(0xffffffff, dot, d);
   if (!lane) scores[index] = 30.f * tanhf((unary[e * 16 + c] + dot) / 30.f);
 }
-__global__ void Walk(const ForwardDraftSpec* spec, const float* scores,
-                     ForwardDraftResult* result) {
-  int prev = 0;
-  uint64_t seed = spec->seed;
-  for (int e = 0; e < 7; ++e) {
-    auto row = scores + (e * 16 + prev) * 16;
-    auto probs = result->q_probs + e * 16;
-    int best = 0;
-    for (int c = 1; c < 16; ++c)
-      if (row[c] > row[best]) best = c;
-    if (spec->temperature > 0) {
-      double sum = 0;
-      for (int c = 0; c < 16; ++c) {
-        probs[c] = expf((row[c] - row[best]) / spec->temperature);
-        sum += probs[c];
+__global__ void Walk(const ForwardDraftSpec* spec, const float* scores, ForwardDraftResult* result,
+                     SpecTreeMeta* tree) {
+  int lane = threadIdx.x;
+  if (!tree || spec->temperature > 0) {
+    if (lane) return;
+    int prev = 0;
+    uint64_t seed = spec->seed;
+    for (int e = 0; e < 7; ++e) {
+      auto row = scores + (e * 16 + prev) * 16;
+      auto probs = result->q_probs + e * 16;
+      int best = 0;
+      for (int c = 1; c < 16; ++c)
+        if (row[c] > row[best]) best = c;
+      if (spec->temperature > 0) {
+        double sum = 0;
+        for (int c = 0; c < 16; ++c) {
+          probs[c] = expf((row[c] - row[best]) / spec->temperature);
+          sum += probs[c];
+        }
+        double mass = 0;
+        for (int c = 0; c < 16; ++c) {
+          probs[c] = float(probs[c] / sum);
+          mass += probs[c];
+        }
+        double draw = flint::SplitMixUniform(seed) * mass;
+        best = 0;
+        for (int c = 0; c < 16; ++c) {
+          if (probs[c] > 0) best = c;
+          if ((draw -= probs[c]) < 0) break;
+        }
+      } else
+        for (int c = 0; c < 16; ++c) probs[c] = c == best;
+      prev = best;
+      result->draft_ids[e] = result->candidate_ids[e * 16 + best];
+    }
+    if (tree) {
+      for (int t = 0; t < 8; ++t) {
+        tree->parent[t] = int8_t(t - 1);
+        tree->depth[t] = int8_t(t);
+        tree->mask[t] = uint8_t((1u << (t + 1)) - 1u);
+        tree->anc[t][0] = int8_t(t - 3);
+        tree->anc[t][1] = int8_t(t - 2);
+        tree->anc[t][2] = int8_t(t - 1);
       }
-      double mass = 0;
-      for (int c = 0; c < 16; ++c) {
-        probs[c] = float(probs[c] / sum);
-        mass += probs[c];
-      }
-      double draw = flint::SplitMixUniform(seed) * mass;
-      best = 0;
-      for (int c = 0; c < 16; ++c) {
-        if (probs[c] > 0) best = c;
-        if ((draw -= probs[c]) < 0) break;
-      }
-    } else
-      for (int c = 0; c < 16; ++c) probs[c] = c == best;
-    prev = best;
-    result->draft_ids[e] = result->candidate_ids[e * 16 + best];
+      tree->is_linear = 1;
+    }
+    return;
   }
+  // Best-First Tree expansion over DFlash 2's 7x16x16 transition score graph (greedy).
+  constexpr float kTreeInvTemp = 1.f / 1.2f;
+  __shared__ float fprob[7][16];
+  __shared__ int8_t fedge[7];
+  __shared__ uint8_t fused[7][16];
+  if (lane < 7) fedge[lane] = -1;
+  if (lane < 16) {
+#pragma unroll
+    for (int u = 0; u < 7; ++u) fused[u][lane] = 0;
+  }
+  if (!lane) {
+    tree->parent[0] = -1;
+    tree->depth[0] = 0;
+    tree->mask[0] = 1;
+    tree->anc[0][0] = -3;
+    tree->anc[0][1] = -2;
+    tree->anc[0][2] = -1;
+  }
+  auto expand_row = [&](int slot, int edge, int prev_cand, float parent_prob) {
+    float val = lane < 16 ? scores[(edge * 16 + prev_cand) * 16 + lane] * kTreeInvTemp : -1e30f;
+    float mx = val;
+#pragma unroll
+    for (int d = 8; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, d));
+    float w = lane < 16 ? expf(val - mx) : 0.f;
+    float sum = w;
+#pragma unroll
+    for (int d = 8; d; d >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, d);
+    if (lane < 16) fprob[slot][lane] = parent_prob * (w / sum);
+    if (!lane) fedge[slot] = int8_t(edge);
+    __syncwarp();
+  };
+  expand_row(0, 0, 0, 1.f);
+  int linear = 1;
+  for (int t = 1; t < 8; ++t) {
+    float best_p = -1.f;
+    int best_u = 0;
+    if (lane < 16) {
+      for (int u = 0; u < t; ++u) {
+        if (fedge[u] >= 0 && !fused[u][lane]) {
+          float p = fprob[u][lane];
+          if (p > best_p) {
+            best_p = p;
+            best_u = u;
+          }
+        }
+      }
+    }
+    int best_c = lane;
+#pragma unroll
+    for (int d = 8; d; d >>= 1) {
+      float op = __shfl_xor_sync(0xffffffff, best_p, d);
+      int ou = __shfl_xor_sync(0xffffffff, best_u, d);
+      int oc = __shfl_xor_sync(0xffffffff, best_c, d);
+      if (op > best_p || (op == best_p && (ou < best_u || (ou == best_u && oc < best_c)))) {
+        best_p = op;
+        best_u = ou;
+        best_c = oc;
+      }
+    }
+    best_p = __shfl_sync(0xffffffff, best_p, 0);
+    best_u = __shfl_sync(0xffffffff, best_u, 0);
+    best_c = __shfl_sync(0xffffffff, best_c, 0);
+    int e = fedge[best_u];
+    if (!lane) {
+      fused[best_u][best_c] = 1;
+      result->draft_ids[t - 1] = result->candidate_ids[e * 16 + best_c];
+      tree->parent[t] = int8_t(best_u);
+      tree->depth[t] = int8_t(e + 1);
+      tree->mask[t] = tree->mask[best_u] | uint8_t(1u << t);
+      tree->anc[t][2] = int8_t(best_u);
+      tree->anc[t][1] = tree->anc[best_u][2];
+      tree->anc[t][0] = tree->anc[best_u][1];
+      if (best_u != t - 1) linear = 0;
+    }
+    __syncwarp();
+    if (t < 7 && e + 1 < 7) expand_row(t, e + 1, best_c, best_p);
+  }
+  if (!lane) tree->is_linear = uint8_t(linear);
 }
 }  // namespace
 
@@ -243,7 +337,7 @@ size_t flint_dflash2_topk_scratch_words() {
 int flint_dflash2_select(const void* logits, const void* projected, const void* predecessor,
                          const void* successor, const ForwardDraftSpec* spec,
                          ForwardDraftResult* result, uint64_t* scratch, float* unary, float* scores,
-                         void* stream) {
+                         void* stream, SpecTreeMeta* tree) {
   auto s = static_cast<cudaStream_t>(stream);
   auto stage2 = scratch + kDraftTokens * kFirstTiles * kSelectorTopK;
   auto raw = static_cast<const B*>(logits);
@@ -254,6 +348,6 @@ int flint_dflash2_select(const void* logits, const void* projected, const void* 
   Edges<<<dim3(16, 16, 7), 32, 0, s>>>(
       static_cast<const B*>(projected), static_cast<const B*>(predecessor),
       static_cast<const B*>(successor), spec, result, unary, scores);
-  Walk<<<1, 1, 0, s>>>(spec, scores, result);
+  Walk<<<1, 32, 0, s>>>(spec, scores, result, tree);
   return cudaGetLastError();
 }

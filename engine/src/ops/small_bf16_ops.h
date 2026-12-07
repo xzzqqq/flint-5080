@@ -2,6 +2,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "spec_tree.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -23,6 +25,11 @@ typedef struct {
   void *bias, *sink;
   int tokens, full, position, pos_offset;
   const int32_t* d_pos;
+#ifdef __cplusplus
+  const SpecTreeMeta* tree = nullptr;
+#else
+  const SpecTreeMeta* tree;
+#endif
 } AttnRelSinkParams;
 size_t flint_attn_rel_sink_scratch_bytes(int tokens);
 int flint_attn_rel_sink_fused(AttnRelSinkParams p, void* scratch, void* stream);

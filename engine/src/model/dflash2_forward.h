@@ -29,11 +29,14 @@ class DFlash2Runner {
   bool StoreContextKv(const void* taps, uint32_t tokens, uint32_t pos,
                       const int32_t* d_pos = nullptr, const int32_t* d_count = nullptr);
   void EnqueueStoreContextDevice(const void* taps, uint32_t len, const int32_t* d_pos,
-                                 const int32_t* d_accepted_draft, const int32_t* d_error_code);
+                                 const int32_t* d_accepted_draft, const int32_t* d_error_code,
+                                 const SpecAcceptPath* path = nullptr);
   void MarkInGraphStored(const void* taps, uint32_t pos, uint32_t committed);
   void ClearStoredContext() { stored_.taps = nullptr; }
   void EnqueueBlock() { EnqueueBlockAt(spec_); }
-  void EnqueueBlockAt(const ForwardDraftSpec* spec) { RunBlock(spec, nullptr); }
+  void EnqueueBlockAt(const ForwardDraftSpec* spec, SpecTreeMeta* tree = nullptr) {
+    RunBlock(spec, nullptr, tree);
+  }
   void DraftDevice(const ForwardDraftSpec&);
   [[nodiscard]] const ForwardDraftSpec* device_spec() const { return spec_; }
   [[nodiscard]] const ForwardDraftResult* device_result() const { return result_; }
@@ -41,7 +44,8 @@ class DFlash2Runner {
 
  private:
   DFlash2Fp8StoreParams Fp8Store(const DFlash2StoreParams&) const;
-  void EnqueueSmallStore(DFlash2StoreParams params, const void* taps);
+  void EnqueueSmallStore(DFlash2StoreParams params, const void* taps,
+                         const SpecAcceptPath* path = nullptr);
   struct {
     const void* taps{};
     uint32_t pos{}, committed{};
@@ -49,7 +53,7 @@ class DFlash2Runner {
   } stored_;
   const InklingRunner* target_;
   void EnqueueDraft(const ForwardDraftSpec&, DFlash2Capture*);
-  void RunBlock(const ForwardDraftSpec*, DFlash2Capture*);
+  void RunBlock(const ForwardDraftSpec*, DFlash2Capture*, SpecTreeMeta* tree = nullptr);
   DraftKv Cache(int layer) const;
   const ModelWeightsView& w_;
   const KvStateArenaView& kv_;

@@ -10,6 +10,7 @@
 #include "ops/dflash2_fp8_ops.h"
 #include "ops/dflash2_mma_ops.h"
 #include "ops/norm_ops.h"
+#include "ops/spec_rollback.h"
 #include "ops/unembed_fp8_ops.h"
 
 namespace flint {
@@ -70,10 +71,17 @@ DFlash2Fp8StoreParams DFlash2Runner::Fp8Store(const DFlash2StoreParams& p) const
   }
   return result;
 }
-void DFlash2Runner::EnqueueSmallStore(DFlash2StoreParams store, const void* taps) {
+void DFlash2Runner::EnqueueSmallStore(DFlash2StoreParams store, const void* taps,
+                                      const SpecAcceptPath* path) {
   ScratchWorkspace ws(scratch_);
   auto x = ws.Take<uint16_t>(store.tokens * H);
   auto s = gemm_.stream();
+  if (path && store.d_accepted_draft && store.d_error_code) {
+    auto compacted = ws.Take<uint16_t>(store.tokens * 4 * H);
+    CheckCuda(flint_taps_compact_tree_device(taps, compacted, store.tokens, store.d_accepted_draft,
+                                             store.d_error_code, path, s));
+    taps = compacted;
+  }
   const auto& w = w_.draft;
   CheckCuda(w.weights_fp8 ? flint_dflash2_fc_fp8(taps, w.fc_fp8, x, store.tokens, s)
                           : flint_dflash2_fc(taps, w.fc, x, store.tokens, s));
@@ -92,7 +100,8 @@ void DFlash2Runner::EnqueueSmallStore(DFlash2StoreParams store, const void* taps
 }
 void DFlash2Runner::EnqueueStoreContextDevice(const void* taps, uint32_t len, const int32_t* d_pos,
                                               const int32_t* d_accepted_draft,
-                                              const int32_t* d_error_code) {
+                                              const int32_t* d_error_code,
+                                              const SpecAcceptPath* path) {
   ClearStoredContext();
   if (!taps || !len || len > 8 || !d_pos || !d_accepted_draft || !d_error_code)
     throw std::invalid_argument("invalid device context store");
@@ -100,7 +109,7 @@ void DFlash2Runner::EnqueueStoreContextDevice(const void* taps, uint32_t len, co
                      .d_pos = d_pos,
                      .d_accepted_draft = d_accepted_draft,
                      .d_error_code = d_error_code},
-                    taps);
+                    taps, path);
 }
 void DFlash2Runner::MarkInGraphStored(const void* taps, uint32_t pos, uint32_t committed) {
   stored_ = {taps, pos, committed, target_ ? target_->forward_generation() : 0};
@@ -182,7 +191,8 @@ void DFlash2Runner::EnqueueDraft(const ForwardDraftSpec& spec, DFlash2Capture* c
   } else
     RunBlock(spec_, cap);
 }
-void DFlash2Runner::RunBlock(const ForwardDraftSpec* spec, DFlash2Capture* cap) {
+void DFlash2Runner::RunBlock(const ForwardDraftSpec* spec, DFlash2Capture* cap,
+                             SpecTreeMeta* tree) {
   ClearStoredContext();
   auto d_ctx = &spec->pos;
   auto s = gemm_.stream();
@@ -258,7 +268,7 @@ void DFlash2Runner::RunBlock(const ForwardDraftSpec* spec, DFlash2Capture* cap) 
   auto scratch = ws.Take<uint64_t>(flint_dflash2_topk_scratch_words());
   auto unary = ws.Take<float>(7 * 16), scores = ws.Take<float>(7 * 16 * 16);
   CheckCuda(flint_dflash2_select(raw, proj, w.predecessor, w.successor, spec, result_, scratch,
-                                 unary, scores, s));
+                                 unary, scores, s, cap ? nullptr : tree));
   if (cap) {
     Copy(cap->unary, unary, 7 * 16 * sizeof(float), s);
     Copy(cap->scores, scores, 7 * 16 * 16 * sizeof(float), s);

@@ -16,6 +16,7 @@
 #include "ops/norm_ops.h"
 #include "ops/small_bf16_ops.h"
 #include "ops/spec_rollback.h"
+#include "ops/spec_tree.h"
 #include "ops/unembed_fp8_ops.h"
 
 namespace flint {
@@ -30,6 +31,8 @@ struct alignas(256) Packet {
   std::array<Input, 2> in;
   std::array<int, 2> ar_ids;
   std::array<SpecVerifyOutput, 2> out;
+  std::array<SpecTreeMeta, 2> tree;
+  std::array<SpecAcceptPath, 2> path;
   alignas(256) int ids[2 * kDraftBlockSize], next[2 * kDraftBlockSize];
 };
 // These buffers stay live through both host-side shortened commits. Every other
@@ -131,13 +134,15 @@ struct C2BatchRunner::Impl {
   }
   const int* Position(int b) const { return &device->in[b].draft.pos; }
   void Attention(VisitPlanEntry visit, ScratchWorkspace ws, int len, bool record, uint16_t* x,
-                 int stride, uint16_t* y);
-  void Forward(int len, bool record, bool return_logits);
+                 int stride, uint16_t* y, std::array<const SpecTreeMeta*, 2> trees);
+  void Forward(int len, bool record, bool return_logits,
+               std::array<const SpecTreeMeta*, 2> trees = {});
   void SpecBody(int len, std::array<SpecSampleMode, 2> mode);
 };
 
 void C2BatchRunner::Impl::Attention(VisitPlanEntry visit, ScratchWorkspace ws, int len, bool record,
-                                    uint16_t* x, int stride, uint16_t* y) {
+                                    uint16_t* x, int stride, uint16_t* y,
+                                    std::array<const SpecTreeMeta*, 2> trees) {
   const int t = 2 * len;
   const auto& l = w.layers[visit.physical_layer];
   const bool full = visit.is_full_attention;
@@ -187,7 +192,8 @@ void C2BatchRunner::Impl::Attention(VisitPlanEntry visit, ScratchWorkspace ws, i
     auto bias = work.Take<uint16_t>(len * kNumQHeads * kRelExtent);
     auto sink = work.Take<uint16_t>(len * kNumQHeads);
     auto pos = Position(b);
-    FusedQkvPrepParams prep{.q = query, .q_scale = l.q_l2_clip_scale, .full = full, .d_pos = pos};
+    FusedQkvPrepParams prep{
+        .q = query, .q_scale = l.q_l2_clip_scale, .full = full, .d_pos = pos, .tree = trees[b]};
     for (int j = 0; j < 2; ++j) {
       int plane = 2 * visit.visit_idx + j;
       prep.kv[j] = {(j ? pv : pk) + row * kKvDim,
@@ -212,10 +218,10 @@ void C2BatchRunner::Impl::Attention(VisitPlanEntry visit, ScratchWorkspace ws, i
     }
     CheckCuda(flint_fused_qkv_prep(prep, stream));
     auto tmp = work;
-    CheckCuda(flint_attn_rel_sink_fused({qin, l.wr_du, l.attn_sink_proj, l.rel_l2_clip_scale,
-                                         l.rel_logits_proj, bias, sink, len, full, 0, 0, pos},
-                                        tmp.Take<char>(flint_attn_rel_sink_scratch_bytes(len)),
-                                        stream));
+    CheckCuda(
+        flint_attn_rel_sink_fused({qin, l.wr_du, l.attn_sink_proj, l.rel_l2_clip_scale,
+                                   l.rel_logits_proj, bias, sink, len, full, 0, 0, pos, trees[b]},
+                                  tmp.Take<char>(flint_attn_rel_sink_scratch_bytes(len)), stream));
     auto scores = [&](int splits) {
       return splits == 1 ? nullptr
                          : work.Take<float>(splits * len * kNumQHeads * FLINT_ATTENTION_PARTIAL);
@@ -226,14 +232,14 @@ void C2BatchRunner::Impl::Attention(VisitPlanEntry visit, ScratchWorkspace ws, i
       CheckCuda(flint_kv_cache_write_nvfp4({key, value, ck, cv, sk, sv, len, 0, cap, pos}, stream));
       CheckCuda(flint_attention_forward_nvfp4(
           {query, ck, cv, sk, sv, bias, sink, out, scores(flint_attention_nvfp4_splits(len, cap)),
-           len, 0, cap, pos, 0, false},
+           len, 0, cap, pos, 0, false, trees[b]},
           stream));
     } else {
       auto [ck, cv, cap] = VisitKvCache(kv[b], visit);
       CheckCuda(
           flint_attention_forward({query, ck, cv, bias, sink, out,
                                    scores(flint_target_attention_splits(cap, len, !full, false)),
-                                   len, 0, cap, !full, pos, key, value, 0, false},
+                                   len, 0, cap, !full, pos, key, value, 0, false, trees[b]},
                                   stream));
       CheckCuda(flint_kv_cache_write({key, value, ck, cv, len, 0, cap, !full, pos}, stream));
     }
@@ -248,7 +254,8 @@ void C2BatchRunner::Impl::Attention(VisitPlanEntry visit, ScratchWorkspace ws, i
   }
 }
 
-void C2BatchRunner::Impl::Forward(int len, bool record, bool return_logits) {
+void C2BatchRunner::Impl::Forward(int len, bool record, bool return_logits,
+                                  std::array<const SpecTreeMeta*, 2> trees) {
   auto ws = activations;
   constexpr int h = kHiddenSize;
   const int t = 2 * len, n = t * h;
@@ -353,7 +360,8 @@ void C2BatchRunner::Impl::Forward(int len, bool record, bool return_logits) {
                 cross);
       gates(0, 3);
     }
-    Attention(visit, ws, len, record, normalized, visit.has_messages || nq == 3 ? n : 0, tmp);
+    Attention(visit, ws, len, record, normalized, visit.has_messages || nq == 3 ? n : 0, tmp,
+              trees);
     auto conv = [&](int sublayer) {
       bool boundary = !sublayer && visit.is_block_boundary;
       for (int b = 0; b < 2; ++b) {
@@ -370,10 +378,10 @@ void C2BatchRunner::Impl::Forward(int len, bool record, bool return_logits) {
             FLINT_BF16,
             record ? traces[b]->sub + (2 * visit.visit_idx + sublayer) * (3 + len) * h : nullptr};
         if (fast)
-          CheckCuda(
-              flint_fused_sublayer_sconv({p, hidden + offset, partial + offset,
-                                          boundary ? block(count) + offset : nullptr, sublayer},
-                                         stream));
+          CheckCuda(flint_fused_sublayer_sconv(
+              {p, hidden + offset, partial + offset, boundary ? block(count) + offset : nullptr,
+               sublayer, trees[b]},
+              stream));
         else
           CheckCuda(flint_static_sconv(p, stream));
       }
@@ -430,35 +438,64 @@ void C2BatchRunner::Impl::Forward(int len, bool record, bool return_logits) {
 
 void C2BatchRunner::Impl::SpecBody(int len, std::array<SpecSampleMode, 2> mode) {
   bool need_logits = mode[0] != SPEC_SAMPLE_GREEDY || mode[1] != SPEC_SAMPLE_GREEDY;
-  for (int b = 0; b < 2; ++b) draft[b]->EnqueueBlockAt(&device->in[b].draft);
+  std::array<SpecTreeMeta*, 2> trees{};
+  std::array<SpecAcceptPath*, 2> paths{};
+  for (int b = 0; b < 2; ++b) {
+    if (len == kDraftBlockSize && mode[b] == SPEC_SAMPLE_GREEDY &&
+        !gemm.match_batched_reductions()) {
+      trees[b] = &device->tree[b];
+      paths[b] = &device->path[b];
+    }
+    draft[b]->EnqueueBlockAt(&device->in[b].draft, trees[b]);
+  }
   for (int b = 0; b < 2; ++b) {
     CheckCuda(flint_spec_prepare_verify_ids(&device->in[b].draft.anchor, draft[b]->device_result(),
                                             ids + b * len, len, stream));
     CheckCuda(
         flint_swa_kv_backup_device(kv[b].swa_kv, traces[b]->backup, Position(b), len, stream));
   }
-  Forward(len, true, need_logits);
+  Forward(len, true, need_logits, {trees[0], trees[1]});
   for (int b = 0; b < 2; ++b) {
     auto& out = device->out[b];
     int vocab = w.config.unpadded_vocab_size;
     auto scratch = activations.rest;
-    CheckCuda(flint_spec_verify_accept(draft[b]->device_result(), next + b * len,
-                                       need_logits ? logits + b * len * vocab : nullptr,
-                                       &device->in[b].verify, &out, scratch.device_ptr,
-                                       scratch.bytes, len, vocab, mode[b], stream));
+    CheckCuda(flint_spec_verify_accept_tree(
+        draft[b]->device_result(), next + b * len, need_logits ? logits + b * len * vocab : nullptr,
+        &device->in[b].verify, &out, trees[b], paths[b], scratch.device_ptr, scratch.bytes, len,
+        vocab, mode[b], stream));
   }
   for (int b = 0; b < 2; ++b) {
     auto& out = device->out[b];
     auto accepted = &out.accepted_draft_count, error = &out.error_code;
-    CheckCuda(flint_swa_kv_restore_device(kv[b].swa_kv, traces[b]->backup, Position(b), len,
-                                          accepted, error, stream));
-    CheckCuda(flint_sconv_commit_trace_device(traces[b]->kv, kv[b].kv_conv_state,
-                                              2 * kNumLogicalVisits, kKvDim, len, accepted, error,
-                                              stream));
-    CheckCuda(flint_sconv_commit_trace_device(traces[b]->sub, kv[b].sublayer_conv_state,
-                                              2 * kNumLogicalVisits, kHiddenSize, len, accepted,
-                                              error, stream));
-    draft[b]->EnqueueStoreContextDevice(taps[b], len, Position(b), accepted, error);
+    if (paths[b]) {
+      CheckCuda(flint_swa_kv_commit_tree_device(kv[b].swa_kv, traces[b]->backup, Position(b), len,
+                                                accepted, error, paths[b], stream));
+      if (kv[b].full_kv_format == FLINT_KV_NVFP4)
+        CheckCuda(flint_full_kv_commit_tree_nvfp4_device(kv[b].full_kv, FullKvStride(kv[b]),
+                                                         kv[b].full_kv_token_offset, Position(b),
+                                                         len, accepted, error, paths[b], stream));
+      else
+        CheckCuda(flint_full_kv_commit_tree_bf16_device(kv[b].full_kv, FullKvStride(kv[b]),
+                                                        kv[b].full_kv_token_offset, Position(b),
+                                                        len, accepted, error, paths[b], stream));
+      CheckCuda(flint_sconv_commit_tree_device(traces[b]->kv, kv[b].kv_conv_state,
+                                               2 * kNumLogicalVisits, kKvDim, len, accepted, error,
+                                               paths[b], stream));
+      CheckCuda(flint_sconv_commit_tree_device(traces[b]->sub, kv[b].sublayer_conv_state,
+                                               2 * kNumLogicalVisits, kHiddenSize, len, accepted,
+                                               error, paths[b], stream));
+      draft[b]->EnqueueStoreContextDevice(taps[b], len, Position(b), accepted, error, paths[b]);
+    } else {
+      CheckCuda(flint_swa_kv_restore_device(kv[b].swa_kv, traces[b]->backup, Position(b), len,
+                                            accepted, error, stream));
+      CheckCuda(flint_sconv_commit_trace_device(traces[b]->kv, kv[b].kv_conv_state,
+                                                2 * kNumLogicalVisits, kKvDim, len, accepted, error,
+                                                stream));
+      CheckCuda(flint_sconv_commit_trace_device(traces[b]->sub, kv[b].sublayer_conv_state,
+                                                2 * kNumLogicalVisits, kHiddenSize, len, accepted,
+                                                error, stream));
+      draft[b]->EnqueueStoreContextDevice(taps[b], len, Position(b), accepted, error);
+    }
   }
 }
 
@@ -499,6 +536,8 @@ std::array<SpecVerifyOutput, 2> C2BatchRunner::RunSpecRound(
   c.Run({len, mode[0], mode[1]}, graph, [&] { c.SpecBody(len, mode); });
   CheckCuda(cudaMemcpyAsync(&c.host->out, &c.device->out, sizeof(c.host->out),
                             cudaMemcpyDeviceToHost, c.stream));
+  CheckCuda(cudaMemcpyAsync(&c.host->path, &c.device->path, sizeof(c.host->path),
+                            cudaMemcpyDeviceToHost, c.stream));
   CheckCuda(cudaStreamSynchronize(c.stream));
   return c.host->out;
 }
@@ -513,10 +552,18 @@ void C2BatchRunner::RollbackShortened(int b, uint32_t pos, uint32_t len, uint32_
     throw std::invalid_argument("invalid C2 rollback");
   CheckCuda(flint_swa_kv_restore_range(kv.swa_kv, trace->backup, pos, len, committed,
                                        graph_committed, c.stream));
-  CheckCuda(flint_sconv_commit_trace(trace->kv, kv.kv_conv_state, 2 * kNumLogicalVisits, kKvDim,
-                                     len, committed, c.stream));
-  CheckCuda(flint_sconv_commit_trace(trace->sub, kv.sublayer_conv_state, 2 * kNumLogicalVisits,
-                                     kHiddenSize, len, committed, c.stream));
+  if (len == kDraftBlockSize && !c.host->path[b].is_linear) {
+    CheckCuda(flint_sconv_commit_tree_host(trace->kv, kv.kv_conv_state, 2 * kNumLogicalVisits,
+                                           kKvDim, len, committed, &c.host->path[b], c.stream));
+    CheckCuda(flint_sconv_commit_tree_host(trace->sub, kv.sublayer_conv_state,
+                                           2 * kNumLogicalVisits, kHiddenSize, len, committed,
+                                           &c.host->path[b], c.stream));
+  } else {
+    CheckCuda(flint_sconv_commit_trace(trace->kv, kv.kv_conv_state, 2 * kNumLogicalVisits, kKvDim,
+                                       len, committed, c.stream));
+    CheckCuda(flint_sconv_commit_trace(trace->sub, kv.sublayer_conv_state, 2 * kNumLogicalVisits,
+                                       kHiddenSize, len, committed, c.stream));
+  }
   CheckCuda(cudaStreamSynchronize(c.stream));
 }
 

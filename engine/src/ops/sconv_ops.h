@@ -2,6 +2,7 @@
 #include <stdint.h>
 
 #include "op_types.h"
+#include "spec_tree.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,6 +33,11 @@ typedef struct {
   /* Optional FP32 [K/V, split, token, head, tap], rounded to BF16 after summing. */
   const float* delta_parts;
   int delta_splits;
+#ifdef __cplusplus
+  const SpecTreeMeta* tree = nullptr;
+#else
+  const SpecTreeMeta* tree;
+#endif
 } FusedQkvPrepParams;
 typedef struct {
   ConvParams conv; /* BF16 projection input. The fused operation writes hidden or partial. */
@@ -39,6 +45,11 @@ typedef struct {
   float* partial;
   void* saved_block; /* Attention boundary saves hidden and starts a new partial. */
   int mlp;
+#ifdef __cplusplus
+  const SpecTreeMeta* tree = nullptr;
+#else
+  const SpecTreeMeta* tree;
+#endif
 } FusedSublayerSconvParams;
 int flint_kv_prep_prefill(FusedQkvPrepParams p, void* stream);
 int flint_fused_qkv_prep(FusedQkvPrepParams p, void* stream);

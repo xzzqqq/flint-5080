@@ -383,7 +383,8 @@ __global__ void RelClipLogits(AttnRelSinkParams p, const float* rel, const float
     float v = float(__float2bfloat16_rn(value * fminf(1.f, 8.f * __frcp_rn(sqrtf(ss) + 1e-6f))));
     if (p.full) {
       int pos = p.d_pos ? *p.d_pos + p.pos_offset : p.position;
-      v *= 1.f + 0.1f * logf(fmaxf(1.f, (pos + t + 1) / 8192.f));
+      int d = p.tree ? int(p.tree->depth[t]) : t;
+      v *= 1.f + 0.1f * logf(fmaxf(1.f, (pos + d + 1) / 8192.f));
     }
     clipped[i / 16][i % 16] = __float2bfloat16_rn(v);
   }

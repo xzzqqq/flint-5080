@@ -133,7 +133,9 @@ __global__ void FusedQkvPrep(FusedQkvPrepParams p) {
     float clip = ClipScale(SumSquares(x)), scale = 1.f;
     if (p.full) {
       int pos = p.d_pos ? *p.d_pos + p.pos_offset : p.position;
-      scale += 0.1f * logf(fmaxf(1.f, (pos + row / 24 + 1) / 8192.f));
+      int tok = row / 24;
+      int d = p.tree ? int(p.tree->depth[tok]) : tok;
+      scale += 0.1f * logf(fmaxf(1.f, (pos + d + 1) / 8192.f));
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j)
@@ -162,14 +164,25 @@ __global__ void FusedQkvPrep(FusedQkvPrepParams p) {
   }
   __syncthreads();  // The second warp reads state before the first warp can commit it.
   if (first >= tokens) return;
+  auto load_tree = [&](int r) -> float4 {
+    return r < 0 ? state[(3 + r) * stride + pack] : Expand(input[r * stride + pack]);
+  };
   for (int t = first; t < min(first + 2, tokens); ++t) {
     int idx = t * stride + pack;
     B4 a = input[idx];
     float4 raw = Expand(a);
     if (trace) trace[(3 + t) * stride + pack] = raw;
-    History<float> histories[] = {
-        {h.a.x, h.b.x, h.d.x}, {h.a.y, h.b.y, h.d.y}, {h.a.z, h.b.z, h.d.z}, {h.a.w, h.b.w, h.d.w}};
-    h.Advance(raw);
+    History<float4> th = h;
+    if (p.tree) {
+      th = {load_tree(int(p.tree->anc[t][0])), load_tree(int(p.tree->anc[t][1])),
+            load_tree(int(p.tree->anc[t][2]))};
+    } else {
+      h.Advance(raw);
+    }
+    History<float> histories[] = {{th.a.x, th.b.x, th.d.x},
+                                  {th.a.y, th.b.y, th.d.y},
+                                  {th.a.z, th.b.z, th.d.z},
+                                  {th.a.w, th.b.w, th.d.w}};
     float delta[4] = {};
     if (p.full) {
 #pragma unroll
@@ -202,12 +215,21 @@ __global__ void FusedSublayerSconv(FusedSublayerSconvParams p, int rows) {
   float w[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) w[j] = float(taps.x[j]);
+  auto load_sub_tree = [&](int r) -> float {
+    return r < 0 ? conv.state[(3 + r) * conv.channels + c] : float(input[r * conv.channels + c]);
+  };
   for (int t = first; t < min(first + rows, conv.tokens); ++t) {
     int i = t * conv.channels + c;
     float x = float(input[i]);
     if (conv.trace) conv.trace[(3 + t) * conv.channels + c] = x;
-    float y = float(Convolve(h, x, w, false));
-    h.Advance(x);
+    History<float> th = h;
+    if (p.tree) {
+      th = {load_sub_tree(int(p.tree->anc[t][0])), load_sub_tree(int(p.tree->anc[t][1])),
+            load_sub_tree(int(p.tree->anc[t][2]))};
+    } else {
+      h.Advance(x);
+    }
+    float y = float(Convolve(th, x, w, false));
     auto* hidden = static_cast<B*>(p.hidden);
     if (p.mlp)
       hidden[i] = __float2bfloat16_rn(p.partial[i] + y);

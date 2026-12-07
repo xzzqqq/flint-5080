@@ -2,6 +2,7 @@
 #include <stddef.h>
 
 #include "ops/draft_types.h"
+#include "ops/spec_tree.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -54,6 +55,11 @@ int flint_spec_verify_accept(const ForwardDraftResult* draft, const int32_t* arg
                              const float* logits, const SpecVerifyInput* input,
                              SpecVerifyOutput* output, void* scratch, size_t scratch_bytes,
                              int verify_len, int vocab, SpecSampleMode mode, void* stream);
+int flint_spec_verify_accept_tree(const ForwardDraftResult* draft, const int32_t* argmax,
+                                  const float* logits, const SpecVerifyInput* input,
+                                  SpecVerifyOutput* output, const SpecTreeMeta* tree,
+                                  SpecAcceptPath* path, void* scratch, size_t scratch_bytes,
+                                  int verify_len, int vocab, SpecSampleMode mode, void* stream);
 #ifdef __cplusplus
 }
 #endif

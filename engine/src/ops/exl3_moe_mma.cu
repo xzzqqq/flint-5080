@@ -671,7 +671,7 @@ __global__ void __cluster_dims__(8, 1, 1) FinishConv(MoeMmaParams p, const int* 
     float history[3], w[4];
 #pragma unroll
     for (int tap = 0; tap < 3; ++tap) {
-      int row = token - 3 + tap;
+      int row = conv.tree ? int(conv.tree->anc[token][tap]) : token - 3 + tap;
       history[tap] = row < 0 ? conv.state[(3 + row) * p.n + channel]
                              : float(cluster.map_shared_rank(sample, row)[lane]);
     }
