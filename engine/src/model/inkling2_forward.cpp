@@ -423,13 +423,13 @@ void InklingRunner::Impl::RunInkling(const ForwardRunSpec& s, const ForwardOptio
     MoeConvParams mlp_conv{l.mlp_sconv, VisitSublayerConvState(kv, v, 1),
                            partial,     recording ? sub_trace + (2 * v + 1) * h * (3 + t) : nullptr,
                            hidden,      tree};
-    bool convolved = RunSparseMoeBlock(g, ws.rest, l, normalized, tmp, t,
-                                       reinterpret_cast<const ExpertProjection*>(experts), nullptr,
-                                       nullptr, nullptr,
-                                       recording && moe_capture && s.seq_len == moe_capture_width
-                                           ? moe_capture + size_t(v) * t * model::kTopKExperts
-                                           : nullptr,
-                                       fuse_conv ? &mlp_conv : nullptr);
+    bool convolved = RunSparseMoeBlock(
+        g, ws.rest, l, normalized, tmp, t, reinterpret_cast<const ExpertProjection*>(experts),
+        nullptr, nullptr, nullptr,
+        recording && moe_capture && s.seq_len == moe_capture_width
+            ? moe_capture + size_t(v) * t * model::kTopKExperts
+            : nullptr,
+        fuse_conv ? &mlp_conv : nullptr, fast && t > 32 && v >= 2 && v < 46);
     if (!convolved) conv(l.mlp_sconv, VisitSublayerConvState(kv, v, 1), 1);
     if (!fast) CheckCuda(flint_add_residual(partial, tmp, hidden, n, FLINT_BF16, stream));
     if (visit.is_prologue_end) {
@@ -744,7 +744,8 @@ bool InklingRunner::RollbackInGraphVerify(uint32_t pos, uint32_t len, uint32_t c
   }
   return true;
 }
-bool InklingRunner::CommitVerify(uint32_t pos, uint32_t len, uint32_t accepted) {
+bool InklingRunner::CommitVerify(uint32_t pos, uint32_t len, uint32_t accepted,
+                                 const SpecAcceptPath* path) {
   auto& c = *impl_;
   const auto end = c.graph_committed.value_or(len);
   if (!len || len != c.verify_len || pos != c.verify_pos || accepted > end)
@@ -756,11 +757,21 @@ bool InklingRunner::CommitVerify(uint32_t pos, uint32_t len, uint32_t accepted) 
   if (restore)
     CheckCuda(flint_swa_kv_restore_range(c.kv.swa_kv, c.backup, pos, len, accepted, end, c.stream));
   if (commit_conv) {
-    CheckCuda(flint_sconv_commit_trace(c.kv_trace, c.kv.kv_conv_state, 2 * model::kNumLogicalVisits,
-                                       model::kKvDim, len, accepted, c.stream));
-    CheckCuda(flint_sconv_commit_trace(c.sub_trace, c.kv.sublayer_conv_state,
-                                       2 * model::kNumLogicalVisits, model::kHiddenSize, len,
-                                       accepted, c.stream));
+    if (path && !path->is_linear) {
+      CheckCuda(flint_sconv_commit_tree_host(c.kv_trace, c.kv.kv_conv_state,
+                                             2 * model::kNumLogicalVisits, model::kKvDim, len,
+                                             accepted, path, c.stream));
+      CheckCuda(flint_sconv_commit_tree_host(c.sub_trace, c.kv.sublayer_conv_state,
+                                             2 * model::kNumLogicalVisits, model::kHiddenSize, len,
+                                             accepted, path, c.stream));
+    } else {
+      CheckCuda(flint_sconv_commit_trace(c.kv_trace, c.kv.kv_conv_state,
+                                         2 * model::kNumLogicalVisits, model::kKvDim, len, accepted,
+                                         c.stream));
+      CheckCuda(flint_sconv_commit_trace(c.sub_trace, c.kv.sublayer_conv_state,
+                                         2 * model::kNumLogicalVisits, model::kHiddenSize, len,
+                                         accepted, c.stream));
+    }
   }
   c.verify_len = 0;
   c.graph_committed.reset();

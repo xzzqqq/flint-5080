@@ -36,7 +36,8 @@ void RunFullAttention(const Gemm&, ScratchArenaView, const LayerWeightsView&,
 bool RunSparseMoeBlock(const Gemm&, ScratchArenaView, const LayerWeightsView&, const void* x,
                        void* y, int tokens, const ExpertProjection* experts,
                        float* logits = nullptr, int* ids = nullptr, float* weights = nullptr,
-                       int* capture_ids = nullptr, const MoeConvParams* conv = nullptr);
+                       int* capture_ids = nullptr, const MoeConvParams* conv = nullptr,
+                       bool fp8_prefill = false);
 void RunBlockResidual(const Gemm&, ScratchArenaView, ResidualParams);
 struct PrefillMessage {
   const void *prepared, *block, *hidden;

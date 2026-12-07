@@ -413,7 +413,7 @@ void Attention(const Gemm& g, ScratchArenaView scratch, const LayerWeightsView& 
 }
 void GroupedMoe(cudaStream_t stream, ScratchWorkspace ws, const ExpertProjection* experts,
                 const void* x, void* y, const int* ids, const float* weights, int t, bool use_mma,
-                bool packed, const MoeConvParams* conv) {
+                bool packed, const MoeConvParams* conv, bool fp8_prefill) {
   using namespace model;
   const int rows = t * kTopKExperts;
   const int tile_rows = use_mma ? flint_moe_mma_tile_rows(t) : flint_exl3_grouped_gemm_tile_rows();
@@ -442,7 +442,7 @@ void GroupedMoe(cudaStream_t stream, ScratchWorkspace ws, const ExpertProjection
     CheckCuda(flint_moe_mma_layout(
         {experts, group.tile_expert, group.tile_begin, group.tile_end, group.num_tiles,
          group.grouped_source, x, y, kHiddenSize, kHiddenSize, parts},
-        experts + kNumExperts, weights, rotated, group, stream, conv));
+        experts + kNumExperts, weights, rotated, group, stream, conv, fp8_prefill));
     return;
   }
   CheckCuda(flint_moe_group_tokens(group, stream));
@@ -549,7 +549,8 @@ void RunMessageGate(const Gemm& g, ScratchArenaView w, const ControllerWeightsVi
 }
 bool RunSparseMoeBlock(const Gemm& g, ScratchArenaView w, const LayerWeightsView& l, const void* x,
                        void* y, int t, const ExpertProjection* experts, float* logits, int* ids,
-                       float* weights, int* capture_ids, const MoeConvParams* conv) {
+                       float* weights, int* capture_ids, const MoeConvParams* conv,
+                       bool fp8_prefill) {
   if (!experts) throw std::invalid_argument("missing expert projection table");
   ScratchWorkspace ws(w);
   // Matched reductions must use the same accumulation path at every batch width.
@@ -644,7 +645,8 @@ bool RunSparseMoeBlock(const Gemm& g, ScratchArenaView w, const LayerWeightsView
     }
     GroupedMoe(g.stream(), ws, experts, static_cast<const uint16_t*>(x) + offset, out,
                ids + size_t(row) * model::kTopKExperts, weights + size_t(row) * model::kTopKExperts,
-               count, use_grouped_mma, l.gate_up_proj[0].trellis_segmented, fused_conv);
+               count, use_grouped_mma, l.gate_up_proj[0].trellis_segmented, fused_conv,
+               fp8_prefill && count > 32);
     if (conv && !fused_conv) {
       ConvParams params{out,   chunk.weight,       nullptr,    chunk.state, out,
                         count, model::kHiddenSize, FLINT_BF16, FLINT_BF16};
