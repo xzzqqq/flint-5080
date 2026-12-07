@@ -59,6 +59,31 @@ __device__ inline void Panel(Acc& blk, WeightPanel w, const B* activations) {
   Step(blk, w.lo.w, w.hi.w, b.z, b.w);
 }
 
+__device__ inline void StepPair(Acc& d0, Acc& d1, unsigned lo, unsigned hi, unsigned x0,
+                                unsigned y0, unsigned x1, unsigned y1) {
+  unsigned w0 = Pair(lo), w1 = Pair(hi), w2 = Pair(lo >> 16), w3 = Pair(hi >> 16);
+  asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+      : "+f"(d0[0]), "+f"(d0[1]), "+f"(d0[2]), "+f"(d0[3])
+      : "r"(w0), "r"(w1), "r"(w2), "r"(w3), "r"(x0), "r"(y0));
+  asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+      : "+f"(d1[0]), "+f"(d1[1]), "+f"(d1[2]), "+f"(d1[3])
+      : "r"(w0), "r"(w1), "r"(w2), "r"(w3), "r"(x1), "r"(y1));
+}
+
+__device__ inline void PanelPair(Acc& blk0, Acc& blk1, WeightPanel w, const B* act0,
+                                 const B* act1) {
+  const auto* x0 = reinterpret_cast<const uint4*>(act0);
+  const auto* x1 = reinterpret_cast<const uint4*>(act1);
+  uint4 a0 = x0[0], b0 = x0[1];
+  uint4 a1 = x1[0], b1 = x1[1];
+  StepPair(blk0, blk1, w.lo.x, w.hi.x, a0.x, a0.y, a1.x, a1.y);
+  StepPair(blk0, blk1, w.lo.y, w.hi.y, a0.z, a0.w, a1.z, a1.w);
+  StepPair(blk0, blk1, w.lo.z, w.hi.z, b0.x, b0.y, b1.x, b1.y);
+  StepPair(blk0, blk1, w.lo.w, w.hi.w, b0.z, b0.w, b1.z, b1.w);
+}
+
 template <int Width, int Warps, int Block>
 __device__ inline void Blocks(const B* x, Fp8MatrixView w, int tile, Acc& acc, int tokens) {
   static_assert((Block == 64 || Block == 128) && Width % Block == 0);
