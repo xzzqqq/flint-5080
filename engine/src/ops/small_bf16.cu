@@ -8,10 +8,11 @@
 namespace {
 using B = __nv_bfloat16;
 constexpr int Hidden = 2304, Rank = 64, Rel = 384, Heads = 24, Extent = 1024;
-constexpr int T1DownSplits = 15, BatchedDownSplits = 6, RelSplits = 9, GateTile = 64,
+constexpr int T1DownSplits = 15, BatchedDownSplits = 18, RelSplits = 9, GateTile = 64,
               GateTiles = Hidden / GateTile;
+__host__ __device__ constexpr bool UseFastDown(int t) { return t == 4 || t == 8; }
 __host__ __device__ constexpr int DownSplits(int t) {
-  return t == 1 ? T1DownSplits : BatchedDownSplits;
+  return UseFastDown(t) ? BatchedDownSplits : T1DownSplits;
 }
 __host__ __device__ constexpr int RelativeSplits(int t) { return RelSplits; }
 struct alignas(16) B8 {
@@ -293,7 +294,8 @@ __global__ void WrDuSinkSplitFast(AttnRelSinkParams p, float* rel, float* sink) 
 __global__ void MsgGateDownSplitT1(MessageGateFusedParams p, float* z) {
   int g = blockIdx.z;
   Project<2 * Hidden, T1DownSplits>(GateRows{p.gates[g]}, p.gates[g].down_weight,
-                                    z + g * T1DownSplits * Rank, 1, Rank, 16 * blockIdx.x);
+                                    z + g * T1DownSplits * p.tokens * Rank, p.tokens, Rank,
+                                    16 * blockIdx.x);
 }
 __global__ void KvWeightProjSplit(const __grid_constant__ KvWeightProjParams p) {
   int j = blockIdx.z;
@@ -314,11 +316,15 @@ __global__ void MsgGateUpMix(MessageGateFusedParams p, const float* parts, float
   __shared__ float projection[2][16][GateTile + 4];
   int g = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32, tokens = p.tokens;
   const auto& gate = p.gates[g];
-  if (tokens == 1) {
-    for (int i = threadIdx.x; i < Rank; i += blockDim.x) {
+  if (!UseFastDown(tokens)) {
+    for (int i = threadIdx.x; i < tokens * Rank; i += blockDim.x) {
       float sum = 0.f;
-      for (int s = 0; s < T1DownSplits; ++s) sum += parts[(g * T1DownSplits + s) * Rank + i];
-      z[0][i] = __float2bfloat16_rn(sum);
+      bool singleton = (tokens % 8 == 1 && i / Rank == tokens - 1);
+      for (int s = 0; s < T1DownSplits; ++s) {
+        float part = parts[(g * T1DownSplits + s) * tokens * Rank + i];
+        sum += singleton ? part : float(__float2bfloat16_rn(part));
+      }
+      z[i / Rank][i % Rank] = __float2bfloat16_rn(sum);
     }
   } else {
     const auto* parts_b2 = reinterpret_cast<const __nv_bfloat162*>(parts) +
@@ -567,10 +573,10 @@ int flint_message_gate_fused(MessageGateFusedParams p, void* scratch, void* stre
   auto s = static_cast<cudaStream_t>(stream);
   auto z = static_cast<float*>(scratch),
        tmp = z + p.num_gates * DownSplits(p.tokens) * p.tokens * Rank;
-  if (p.tokens == 1)
-    MsgGateDownSplitT1<<<dim3(Rank / 16, T1DownSplits, p.num_gates), 128, 0, s>>>(p, z);
-  else
+  if (UseFastDown(p.tokens))
     MsgGateDownSplitFast<<<dim3(Rank / 16, BatchedDownSplits, p.num_gates), 128, 0, s>>>(p, z);
+  else
+    MsgGateDownSplitT1<<<dim3(Rank / 16, T1DownSplits, p.num_gates), 128, 0, s>>>(p, z);
   if (auto e = cudaGetLastError()) return e;
   dim3 grid(GateTiles, p.num_gates);
   MsgGateUpMix<<<grid, GateTile * 4, 0, s>>>(p, z, tmp);
