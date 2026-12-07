@@ -1,12 +1,12 @@
 # Forge Creative Lab: Tree-DFlash2, T=1 AR MMA, UnembedQ2, NF4-g16 Drafter, Small-BF16 & C2 Batched Drafting
 
 - **Date:** 2026-12-07
-- **Branch / commits:** `codex/forge-creative-lab` (`1ba4f58..b957d65`)
+- **Branch / commits:** `codex/forge-creative-lab` (`1ba4f58..d248935`)
 - **Hardware / config:** Single RTX 5080 16 GB (`sm_120a`, 84 SMs, 960 GB/s), CUDA 13.0, Inkling 2 Mini EXL3 (`3.3 bpw`, `moe_attn_segmented`) + DFlash 2 (`flint-fp8-b128`), NVFP4 Full KV, `prefill_chunk_size = 2048`, `spec_verify_len = 8`, `max_concurrent = 2`, 4 GiB pinned host prefix cache.
 
 ## Executive Summary
 
-Across seven verified optimization tracks on `codex/forge-creative-lab`, we reduced C1 decode round latency by **−5.9% to −6.9%**, improved C1 speculative decode throughput by **+7.61%** on `agent48` (**+10.58%** on `agent`, **+28.64%** on `short`), accelerated `T=1` autoregressive decode by **1.27×** (`7.58 → 5.98 ms`), cut C2 batched drafting by **1.66×** (`−0.384 ms/round` on C2), and reclaimed **336 MB** of VRAM via load-time streaming NF4 quantization—keeping **`max_context = 241,216`** fully resident in 16 GB VRAM (essentially identical to `main`'s `241,408`) with **zero target KLD** and **6/6 GPU acceptance gates green**.
+Across nine verified optimization tracks on `codex/forge-creative-lab`, we reduced C1 decode round latency by **−5.9% to −6.9%**, improved C1 speculative decode throughput by **+7.61%** on `agent48` (**+10.58%** on `agent`, **+28.64%** on `short`), accelerated `T=1` autoregressive decode by **1.27×** (`7.58 → 5.98 ms`), accelerated long-context NVFP4 full attention by **−0.032 ms @ 64K / −0.070 ms @ 128K** (bit-exact, breaking `< 12.0 ms` at 128K), cut C2 per-round latency by **−1.03 ms/round** combined (**−0.384 ms/round** from batched `T=16` drafting + **−0.646 ms/round** from 16-row FP8 unembed, **+3.88%** C2 aggregate tok/s to **512.89 tok/s**), and reclaimed **336 MB** of VRAM via load-time streaming NF4 quantization—keeping **`max_context = 241,216`** fully resident in 16 GB VRAM (essentially identical to `main`'s `241,408`) with **zero target KLD** and **6/6 GPU acceptance gates green**.
 
 ### Final Paired HTTP Benchmark vs `main` (`@kld-decode-*` → `@lab-final-*`, commit `b957d65`)
 
@@ -65,6 +65,21 @@ Across seven verified optimization tracks on `codex/forge-creative-lab`, we redu
 - Streamed the 25 `{q, o, gate, up, down}_proj` FP8 drafter matrices through a temporary ~16 MiB GPU staging buffer during `WeightsArena::Load` directly into `NF4-g16` slots instead of retaining both FP8 (336 MB) and NF4 (223 MB) copies in VRAM (`fc_fp8`, `k_proj_fp8`, `v_proj_fp8`, and `unembed_fp8` remain resident for exact KV stores and FP8 reranking).
 - **VRAM accounting:** `weights_B` dropped `12,949,589,248 → 12,605,924,608` (**−343.7 MB**), restoring **`max_context = 241,216`** (vs `203,904` before reclaim and `241,408` on `1ba4f58` `main`), `0 B` VRAM leak verified across repeated loads in `loader_tests`.
 
+### 8. Batched 16-Row FP8 Target Unembed for C2 (`20807e0`)
+- Previously, `Unembed<128>` in `engine/src/ops/unembed_fp8.cu` processed 8 rows per CTA (`grid.y = (rows + 7) / 8`). At C2 `T=16` (`c2_runner.cpp`), `grid.y = 2` read the entire 475.35 MB FP8 LM head and scales from DRAM **twice** per C2 round.
+- Added `StepPair` / `PanelPair` in `engine/src/ops/fp8_w8a16.cuh` and a `Groups = 2` specialization (`Unembed<Block, 2>`, **60 regs, 0 B smem, 0 B spills**, 100% occupancy) for `rows > 8` (`grid.y = (rows + 15) / 16`), streaming and dequantizing each FP8 weight tile once across both 8-row halves while keeping `rows <= 8` (`Unembed<Block, 1>`, 50 regs) untouched.
+- **Matched C2 HTTP concurrency benchmark** (2 concurrent 256-token `temperature=0` requests, 5 runs, `c2_rounds = 60 / 124`, identical output):
+  - `Unembed<128, 1>` (`grid.y = 2`): `req0 = 996.00 ms`, `req1 = 1036.50 ms`, `wall = 1037.02 ms`, `agg = 493.72 tok/s`
+  - **`Unembed<128, 2>` (`grid.y = 1`):** `req0 = 957.36 ms`, `req1 = 997.75 ms`, `wall = 998.26 ms`, **`agg = 512.89 tok/s`**
+  - **Isolated C2 gain:** **−38.76 ms** across 60 C2 rounds (**−0.646 ms/round**, **+3.88%** aggregate C2 throughput, **100% bit-exact** across `{1, 7, 8, 17, 32}` in `unembed_fp8_tests` and `native C2 DFlash parity = 186/186`).
+
+### 9. Vectorized Long-Context NVFP4 Full-Attention Decode (`d248935`)
+- Added branchless `CopyAsyncFull` (`StageTile<128, true>`) for full 64-token tiles, paired `ScaleTwo` (`cvt.rn.f16x2.e4m3x2` + `__byte_perm`) to halve `sk`/`sv` shared loads and scale conversions, and 16-byte `uint4` `KeyFragmentPair` loads in `attn_nvfp4_common.cuh` + `attn_nvfp4_decode.cu` with unified `__maxnreg__(128)` (**0 B spills** on both `<false>` and `<true>`).
+- **Paired `forge ab` (`lab-t10-base` vs `lab-t10-nvfp4`, 5 rounds each, 100% bit-exact `max_abs_err = 0`, `rmse = 0`):**
+  - **4K ctx:** `10.5487 → 10.5479 ms` (`−0.001 ms`, neutral)
+  - **64K ctx:** `11.2074 → 11.1755 ms` (**−0.032 ms**, 5/5 rounds faster; `Nvfp4DecodeMma<1>` `0.827 → 0.795 ms`, **−3.9%**)
+  - **128K ctx:** `12.0634 → 11.9934 ms` (**−0.070 ms**, 5/5 rounds faster, crossing `< 12.0 ms/round` at 128K context)
+
 ---
 
 ## Rejected Dead Ends (Do Not Repeat)
@@ -79,7 +94,7 @@ Across seven verified optimization tracks on `codex/forge-creative-lab`, we redu
 
 ---
 
-## Final Acceptance Verification (`b957d65`)
+## Final Acceptance Verification (`d248935`)
 
 - `./bin/dev check --gpu --only ctest,ops-golden,e2e-golden,runtime-golden,forge-host,server`: **ALL 6/6 PASSED** (`ctest` 12/12, `ops-golden`, `e2e-golden` `288/288`, `runtime-golden` `288/288` + `native C2 DFlash parity = 186/186`, `forge-host` `0 B` leak, `server` chat golden + smoke).
 - `loader_tests` on real `flint-fp8-b128` + DFlash 2 weights: **PASSED** (`0 B` leak on repeated load, `weights_B = 12,605,924,608`).
