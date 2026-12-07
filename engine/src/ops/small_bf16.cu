@@ -9,8 +9,8 @@ namespace {
 using B = __nv_bfloat16;
 constexpr int Hidden = 2304, Rank = 64, Rel = 384, Heads = 24, Extent = 1024;
 constexpr int BatchedDownSplits = 15, RelSplits = 9, GateTile = 64, GateTiles = Hidden / GateTile;
-__host__ __device__ constexpr int DownSplits(int t) { return t == 1 ? 1 : BatchedDownSplits; }
-__host__ __device__ constexpr int RelativeSplits(int t) { return t == 1 ? 1 : RelSplits; }
+__host__ __device__ constexpr int DownSplits(int t) { return BatchedDownSplits; }
+__host__ __device__ constexpr int RelativeSplits(int t) { return RelSplits; }
 struct alignas(16) B8 {
   B v[8];
 };
@@ -75,7 +75,6 @@ struct alignas(16) Panel {
 struct BfRows {
   const B* x;
   int stride;
-  __device__ float Single(int k) const { return float(x[k]); }
   __device__ Pair Get(int row, int k) const {
     auto ptr = x + row * stride + k;
     return {Packed(ptr), Packed(ptr + 8)};
@@ -83,11 +82,6 @@ struct BfRows {
 };
 struct GateRows {
   const SmallMessageGate& g;
-  __device__ float Single(int k) const {
-    const bool message = k >= Hidden;
-    float x = message ? g.msg[k - Hidden] : g.x[k];
-    return float(__float2bfloat16_rn(x * (message ? *g.inv_rms_msg : *g.inv_rms_x)));
-  }
   __device__ Pair Get(int row, int k) const {
     bool msg = k >= Hidden;
     float inv = (msg ? g.inv_rms_msg : g.inv_rms_x)[row];
@@ -103,16 +97,6 @@ struct GateRows {
 template <int K, int Splits, bool Pipeline = false, class Rows, class Out>
 __device__ void Project(Rows rows, const void* weights, Out* parts, int tokens, int width,
                         int out) {
-  // The BF16-output GEMV accumulates every 32nd channel before the warp tree.
-  if (tokens == 1) {
-    int lane = threadIdx.x % 32, c = out + threadIdx.x / 32;
-    float dot = 0;
-    for (int k = lane; k < K; k += 32)
-      dot = fmaf(rows.Single(k), float(static_cast<const B*>(weights)[c * K + k]), dot);
-    for (int d = 16; d; d /= 2) dot += __shfl_down_sync(FullWarp, dot, d);
-    if (!lane) parts[c] = dot;
-    return;
-  }
   constexpr int panels_per_split = (K / 32 + Splits - 1) / Splits;
   static_assert(K % 32 == 0);
   __shared__ Panel panels[Pipeline ? 8 : 4];
@@ -176,23 +160,27 @@ __global__ void MsgGateDownSplit(MessageGateFusedParams p, float* z) {
         reinterpret_cast<B*>(z) + g * BatchedDownSplits * 8 * Rank, 8, Rank, 16 * blockIdx.x);
     return;
   }
+  if (p.tokens == 1) {
+    Project<2 * Hidden, BatchedDownSplits, true>(
+        GateRows{p.gates[g]}, p.gates[g].down_weight,
+        reinterpret_cast<B*>(z) + g * BatchedDownSplits * Rank, 1, Rank, 16 * blockIdx.x);
+    return;
+  }
   Project<2 * Hidden, BatchedDownSplits>(GateRows{p.gates[g]}, p.gates[g].down_weight,
                                          z + g * DownSplits(p.tokens) * p.tokens * Rank, p.tokens,
-                                         Rank, (p.tokens == 1 ? 4 : 16) * blockIdx.x);
+                                         Rank, 16 * blockIdx.x);
 }
 __global__ void KvWeightProjSplit(const __grid_constant__ KvWeightProjParams p) {
   int j = blockIdx.z;
   Project<Hidden, FLINT_KV_WEIGHT_SPLITS>(
       BfRows{static_cast<const B*>(p.input[j]), Hidden}, p.weight[j],
-      p.delta_parts + j * (p.tokens == 1 ? 1 : FLINT_KV_WEIGHT_SPLITS) * p.tokens * 32, p.tokens,
-      32, (p.tokens == 1 ? 4 : 16) * blockIdx.x);
+      p.delta_parts + j * (FLINT_KV_WEIGHT_SPLITS)*p.tokens * 32, p.tokens, 32, 16 * blockIdx.x);
 }
 __global__ void WrDuSinkSplit(AttnRelSinkParams p, float* rel, float* sink) {
-  bool is_sink = blockIdx.x >= Rel / (p.tokens == 1 ? 4 : 16);
+  bool is_sink = blockIdx.x >= Rel / 16;
   Project<Hidden, RelSplits>(BfRows{static_cast<const B*>(p.q), Hidden},
                              is_sink ? p.sink_proj : p.wr_du, is_sink ? sink : rel, p.tokens,
-                             is_sink ? Heads : Rel,
-                             (p.tokens == 1 ? 4 : 16) * blockIdx.x - (is_sink ? Rel : 0));
+                             is_sink ? Heads : Rel, 16 * blockIdx.x - (is_sink ? Rel : 0));
 }
 
 __global__ void MsgGateUpMix(MessageGateFusedParams p, const float* parts, float* tmp) {
@@ -214,6 +202,18 @@ __global__ void MsgGateUpMix(MessageGateFusedParams p, const float* parts, float
       }
       reinterpret_cast<__nv_bfloat162*>(z[i / (Rank / 2)])[i % (Rank / 2)] =
           __floats2bfloat162_rn(sum.x, sum.y);
+    }
+  } else if (tokens == 1) {
+    for (int i = threadIdx.x; i < Rank / 2; i += blockDim.x) {
+      float2 sum{};
+#pragma unroll
+      for (int split = 0; split < BatchedDownSplits; ++split) {
+        auto val = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(
+            parts)[(g * BatchedDownSplits + split) * Rank / 2 + i]);
+        sum.x += val.x;
+        sum.y += val.y;
+      }
+      reinterpret_cast<__nv_bfloat162*>(z[0])[i] = __floats2bfloat162_rn(sum.x, sum.y);
     }
   } else
     for (int i = threadIdx.x; i < tokens * Rank; i += blockDim.x) {
@@ -374,7 +374,7 @@ __global__ void RelClipLogits(AttnRelSinkParams p, const float* rel, const float
     // The batched BF16 GEMM rounds each 256-channel split before its FP32 reduction.
     for (int s = 0; s < RelativeSplits(p.tokens); ++s) {
       float part = rel[(s * p.tokens + t) * Rel + i];
-      sum += p.tokens == 1 ? part : float(__float2bfloat16_rn(part));
+      sum += float(__float2bfloat16_rn(part));
     }
     float value = float(__float2bfloat16_rn(sum)) * float(static_cast<const B*>(p.clip_scale)[i]);
     float ss = __fmul_rn(value, value);
@@ -425,8 +425,7 @@ int flint_message_gate_fused(MessageGateFusedParams p, void* scratch, void* stre
   auto s = static_cast<cudaStream_t>(stream);
   auto z = static_cast<float*>(scratch),
        tmp = z + p.num_gates * DownSplits(p.tokens) * p.tokens * Rank;
-  MsgGateDownSplit<<<dim3(Rank / (p.tokens == 1 ? 4 : 16), DownSplits(p.tokens), p.num_gates), 128,
-                     0, s>>>(p, z);
+  MsgGateDownSplit<<<dim3(Rank / 16, DownSplits(p.tokens), p.num_gates), 128, 0, s>>>(p, z);
   if (auto e = cudaGetLastError()) return e;
   dim3 grid(GateTiles, p.num_gates);
   MsgGateUpMix<<<grid, GateTile * 4, 0, s>>>(p, z, tmp);
@@ -447,17 +446,19 @@ int flint_attn_rel_sink_fused(AttnRelSinkParams p, void* scratch, void* stream) 
   if (p.tokens < 1 || p.tokens > 16 || !scratch) return cudaErrorInvalidValue;
   auto s = static_cast<cudaStream_t>(stream);
   auto rel = static_cast<float*>(scratch), sink = rel + RelativeSplits(p.tokens) * p.tokens * Rel;
-  WrDuSinkSplit<<<dim3(p.tokens == 1 ? (Rel + Heads) / 4 : 26, RelativeSplits(p.tokens)), 128, 0,
-                  s>>>(p, rel, sink);
+  WrDuSinkSplit<<<dim3(26, RelativeSplits(p.tokens)), 128, 0, s>>>(p, rel, sink);
   if (auto e = cudaGetLastError()) return e;
   int tile = p.tokens <= 3 ? 32 : 64;
   RelClipLogits<<<dim3(Extent / tile, p.tokens), tile * 4, 0, s>>>(p, rel, sink);
   return cudaGetLastError();
 }
-int flint_kv_weight_splits(int tokens) { return tokens == 1 ? 1 : FLINT_KV_WEIGHT_SPLITS; }
+int flint_kv_weight_splits(int tokens) {
+  (void)tokens;
+  return FLINT_KV_WEIGHT_SPLITS;
+}
 int flint_kv_weight_proj_fused(KvWeightProjParams p, void* stream) {
   if (p.tokens < 1 || p.tokens > 16 || !p.delta_parts) return cudaErrorInvalidValue;
-  KvWeightProjSplit<<<dim3(p.tokens == 1 ? 8 : 2, flint_kv_weight_splits(p.tokens), 2), 128, 0,
+  KvWeightProjSplit<<<dim3(2, flint_kv_weight_splits(p.tokens), 2), 128, 0,
                       static_cast<cudaStream_t>(stream)>>>(p);
   return cudaGetLastError();
 }

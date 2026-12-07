@@ -657,7 +657,7 @@ int LaunchFlash(Params p, int first, int splits, void* stream) {
   int rows = p.tokens < kQueryTile ? p.tokens : kQueryTile;
   dim3 grid(8, (p.tokens + kQueryTile - 1) / kQueryTile, splits);
   constexpr int group = mode == Mode::Draft ? 4 : 3;
-  if (mode != Mode::Prewritten && p.sliding && p.tokens >= 2 && p.tokens <= 8 && splits > 1 &&
+  if (mode != Mode::Prewritten && p.sliding && p.tokens >= 1 && p.tokens <= 8 && splits > 1 &&
       !first && !p.match_batched_reductions)
     if (mode == Mode::Target && p.tree)
       SwaDecodeMma<false, true><<<dim3(8, 1, splits), 128, 0, s>>>(p);

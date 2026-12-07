@@ -411,8 +411,7 @@ int flint_block_residual_fast(FastResidualParams p, void* scratch, void* s) {
     return cudaErrorInvalidValue;
   auto stream = static_cast<cudaStream_t>(s);
   if (r.tokens > 16) return flint::loop_res_detail::LaunchBlockResidualPrefill(p, stream);
-  if (r.tokens == 1) {
-    if (!scratch) return cudaErrorInvalidValue;
+  if (false) {
     auto* parts = static_cast<float*>(scratch);
     BlockResidualStats<<<16, 128, 0, stream>>>(p, parts, nullptr);
     if (auto err = cudaGetLastError()) return err;

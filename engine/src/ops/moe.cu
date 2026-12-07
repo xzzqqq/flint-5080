@@ -23,9 +23,21 @@ __device__ float SortDescending(float x) {
 // accumulates every 32nd BF16 channel in FP32, then the warp reduces from high lanes down.
 __device__ void RouterGemv(const B* x, const B* weights, float* logits) {
   const unsigned lane = threadIdx.x % 32, expert = blockIdx.x * 8 + threadIdx.x / 32;
+  const auto* xv = reinterpret_cast<const uint4*>(x);
+  const auto* wv = reinterpret_cast<const uint4*>(weights + expert * 2304);
   float sum = 0.f;
-  for (int k = lane; k < 2304; k += 32)
-    sum = fmaf(__bfloat162float(x[k]), __bfloat162float(weights[expert * 2304 + k]), sum);
+#pragma unroll
+  for (int k = lane; k < 2304 / 8; k += 32) {
+    uint4 a = xv[k], b = wv[k];
+    const auto* ah = reinterpret_cast<const __nv_bfloat162*>(&a);
+    const auto* bh = reinterpret_cast<const __nv_bfloat162*>(&b);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float2 fa = __bfloat1622float2(ah[j]), fb = __bfloat1622float2(bh[j]);
+      sum = fmaf(fa.x, fb.x, sum);
+      sum = fmaf(fa.y, fb.y, sum);
+    }
+  }
 #pragma unroll
   for (int offset = 16; offset; offset /= 2) sum += __shfl_down_sync(0xffffffff, sum, offset);
   if (!lane) logits[expert] = sum;
